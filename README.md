@@ -45,4 +45,4 @@ Linux(검증 환경: Rocky Linux 9.5, 커널 5.14), WireGuard 커널 모듈, 비
 | `lab/lab.sh` | 실험망 구성과 실행 |
 | `lab/judge.py` | 합격 판정과 결과 기록 |
 | `lab/measure.py` | `lab-measure`의 시나리오 실행과 집계 |
-| `lab/traffic.py` | `lab-measure`가 쓰는 송수신 도구(iperf3 대신). 표준 라이브러리만 사용 |
+| `lab/traffic.py` | `lab-measure`가 쓰는 송수신 도구(iperf3 대신). 송수신은 표준 라이브러리만, 비교용 WireGuard 설정은 pyroute2 |
