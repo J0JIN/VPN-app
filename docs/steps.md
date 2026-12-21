@@ -129,3 +129,4 @@ Windows 클라이언트(M5)를 앞당겨 M2와 함께 진행한다(사용자 결
 
 - 2026-12-21 3번 1항 제어 서버: 표준 라이브러리로 구현했다(계획서의 FastAPI 대신). TLS 1.3 상호 인증, SQLite. 실험망에서 `make lab-control`이 3회 합격했고, A07의 거부 경우는 `make test`에 들어 있다. 결과와 실서버 배포 전에 남은 일은 [m2-control-results.md](m2-control-results.md). 남은 2~8항은 그대로다.
 - 2026-12-22 집 직접 연결 ①(Rust 피어): 사용자 결정으로 어댑터와 Home Agent는 처음부터 Rust다. rtc-ice(ICE)와 rustls(제어 서버 TLS)로 만든 실험용 피어가 `make lab-rust`(fixed, control 3회, blocked)를 모두 통과했고, `make lab-measure-rust`에서 TCP 1,043.9~1,072.0Mbit/s(Python 어댑터 184.5~192.8)를 냈다. 결과는 [m2-home-results.md](m2-home-results.md). 남은 것: ② Home Agent(2·3항), ③ 클라이언트 `connect home`(4~6항), 7·8항.
+- 2026-12-22 집 직접 연결 ②(Home Agent, 2·3항과 4항의 후보 필터): `homevpn agent`가 실험망에서 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 폐기 뒤 끊기를 `make lab-agent` 3회로 통과했다. 폐기 → 끊김 1.97~2.07초(A07). 제어 서버에 `fresh` 세션과 `GET /peers`를 더했다(실서버 제어 서버도 갱신 필요). 남은 것: ③ 클라이언트 `connect home`(5·6항), 7·8항.
