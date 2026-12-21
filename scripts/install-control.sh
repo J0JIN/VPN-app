@@ -11,8 +11,14 @@ CODE=/opt/homevpn-control
 DATA=/var/lib/homevpn-control
 ACCOUNT=homevpn-control
 
+# admin init은 ca.key만 보고 재실행을 막는다. CA를 서버 밖으로 옮긴 뒤에도 기존 서버 키와 DB를 덮지 않게, 무엇도 바꾸기 전에 거부한다.
+if [ "${1:-}" = --init ] && { [ -e $DATA/control.db ] || [ -e $DATA/server.key ]; }; then
+  echo "이미 초기화됨: $DATA" >&2; exit 1
+fi
 id $ACCOUNT > /dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $ACCOUNT
 install -d -m 0755 $CODE $CODE/control
+# 원본이 없는 곳에서 실행해 설치된 코드만 지우는 일을 막는다.
+[ -f control/server.py ] && [ -f scripts/control-firewall.nft ] || { echo "저장소 사본의 최상위가 아님" >&2; exit 1; }
 # 저장소에서 지운 모듈이 남지 않게 비우고 다시 넣는다.
 rm -f $CODE/control/*.py
 install -m 0644 control/*.py $CODE/control/
@@ -25,4 +31,5 @@ fi
 systemctl daemon-reload
 systemctl enable homevpn-control
 systemctl restart homevpn-control
+sleep 2  # 시작 직후 죽는 경우도 바로는 active로 보인다
 systemctl is-active homevpn-control
