@@ -4,6 +4,7 @@
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
 use super::rules::{Condition, Layer, Rule, BLOCK_RULES, MAX_FILTERS};
+use super::wide;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
@@ -39,10 +40,6 @@ fn check_ignoring_missing(call: &str, code: u32, missing: i32) -> Result<(), Str
     } else {
         check(call, code)
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 struct Engine(HANDLE);

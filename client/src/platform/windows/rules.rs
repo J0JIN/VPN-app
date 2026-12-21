@@ -33,7 +33,7 @@ pub enum Condition {
     RemoteNetworkV6(Ipv6Addr, u8),
     /// 나가는 인터페이스(LUID)
     LocalInterface(u64),
-    /// 이 실행 파일이 연 소켓. WireGuardNT의 소켓은 어댑터를 올린 프로세스의 것이다.
+    /// 이 실행 파일이 연 소켓. WireGuardNT의 소켓도 어댑터를 올린 이 프로세스의 것으로 본다[추정, VM 검증 항목].
     OwnApplication,
 }
 

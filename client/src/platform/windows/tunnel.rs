@@ -1,6 +1,7 @@
 //! WireGuardNT(wireguard.dll)를 부른다. DLL은 실행 파일 옆에 둔다(scripts/fetch-wireguard-nt.ps1).
 //! 구조체와 상수는 wireguard.h(GPL-2.0 OR MIT)에서 옮겼다. 키 교환과 암호화는 드라이버가 한다.
 
+use super::wide;
 use crate::config::Exit;
 use std::ffi::{c_void, CStr};
 use std::mem::size_of;
@@ -79,10 +80,6 @@ struct Library {
     set_configuration: unsafe extern "system" fn(Handle, *const c_void, u32) -> BOOL,
     get_configuration: unsafe extern "system" fn(Handle, *mut c_void, *mut u32) -> BOOL,
     set_adapter_state: unsafe extern "system" fn(Handle, i32) -> BOOL,
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 fn last_error() -> std::io::Error {
@@ -212,7 +209,12 @@ impl Adapter {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize)
                 };
-                return Ok(peer_handshake_done(bytes, public_key));
+                let done = peer_handshake_done(bytes, public_key);
+                // 드라이버가 개인키도 채워 주므로 놓기 전에 지운다.
+                for word in buffer.iter_mut() {
+                    unsafe { std::ptr::write_volatile(word, 0) };
+                }
+                return Ok(done);
             }
             let error = last_error();
             if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {

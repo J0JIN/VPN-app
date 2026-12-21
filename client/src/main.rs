@@ -171,9 +171,9 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         .exits
         .get(name)
         .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
-    // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 그 프로세스가 있으면 건드리지 않는다.
+    // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 다른 connect가 있으면 건드리지 않는다.
     #[cfg(windows)]
-    net::refuse_if_held()?;
+    net::claim_connection()?;
     let mut saved = match load_saved(config)? {
         Some(saved) if saved.exit != name => {
             return Err(format!(
@@ -204,6 +204,13 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     store(config, &saved)?;
 
     let result = apply(config, exit);
+    // 연결하는 동안 disconnect가 왔으면 그쪽이 차단표와 상태 파일을 정리한다. 여기서 상태를 쓰면 지운 것을 되살린다.
+    #[cfg(windows)]
+    if net::disconnect_requested() {
+        net::remove_tunnel()?;
+        log(&format!("{name}: disconnect 요청으로 연결을 중단함"));
+        return Ok(ExitCode::from(1));
+    }
     saved.last_checked_unix = Some(now_unix());
     match result {
         Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
@@ -218,7 +225,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
                 log(
                     "이 프로세스가 터널을 유지한다. 끊으려면 다른 관리자 창에서 homevpn disconnect",
                 );
-                net::hold_until_disconnect();
+                net::hold_until_disconnect()?;
                 log(&format!("{name}: 터널을 내림(disconnect 요청)"));
             }
             Ok(ExitCode::SUCCESS)
@@ -305,8 +312,9 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
+    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다.
     #[cfg(windows)]
-    net::stop_holder()?;
+    net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 10))?;
     net::remove_tunnel()?;
     #[cfg(target_os = "linux")]
     restore_dns(config)?;
