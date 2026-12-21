@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `f0fdf8a`(2026-12-21). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `9609551`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -10,7 +10,8 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 
 | 출구 또는 기능 | 상태 | 검증 범위 |
 |---|---|---|
-| 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망에서만 검증. 실서버와 실제 노트북에서는 실행하지 않았다 |
+| 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
+| 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 격리 실험망과 루프백에서만 검증 |
 | 집 출구(`connect home`, Home Agent) | 준비 중 | 집 직접 연결 작업이 병합되면 채운다 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
@@ -56,7 +57,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
 
 - 확인 서버가 게이트웨이와 같은 IP면 항상 BLOCKED가 된다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다.
-- 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다. 실험망은 `lab/exit_servers.py http`를 쓴다. 실서버에서 쓸 확인 서버는 아직 정하지 않았다([m1-results.md](m1-results.md)의 "실제 호스트 적용 전에 남은 일").
+- 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다. 실험망은 `lab/exit_servers.py http`를 쓰고, 실서버 검증(`lab/real_exit.sh`)은 `checkip.amazonaws.com`을 썼다. 실사용에 쓸 확인 서비스는 아직 정하지 않았다(아래 "알려진 제약").
 - 오류 메시지는 키 값을 출력하지 않는다.
 
 ## 명령
@@ -179,7 +180,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `설정 파일 ... 읽기 실패`, `설정 해석 실패`, `exits.<이름>.<항목>: ...` | 설정 파일 경로(`HOMEVPN_CONFIG`)와 형식. 메시지가 틀린 항목을 가리킨다 |
 | `설정에 없는 출구: <이름>` | `exits`의 이름과 명령의 이름이 다르다 |
 | `개인키 파일 ... 읽기 실패` 또는 `키가 base64가 아님` | `private_key_file` 경로와 내용 |
-| `게이트웨이 핸드셰이크 시간 초과(...)` | ① 게이트웨이에 UDP가 닿는가(서버 방화벽의 UDP 포트, `endpoint` 주소·포트) ② 게이트웨이가 올라와 있는가(서버에서 `ip -d link show wg0`) ③ 키 짝: 설정의 `public_key`가 게이트웨이 공개키인가, 게이트웨이 `PEERS`에 이 기기의 공개키가 있는가(폐기한 기기면 여기서 실패) |
+| `게이트웨이 핸드셰이크 시간 초과(...)` | ① 게이트웨이에 UDP가 닿는가(서버 방화벽의 UDP 포트, `endpoint` 주소·포트) ② 게이트웨이가 올라와 있는가(서버에서 `systemctl status homevpn-gateway`, `ip -d link show wg0`) ③ 키 짝: 설정의 `public_key`가 게이트웨이 공개키인가, 게이트웨이 `PEERS`에 이 기기의 공개키가 있는가(폐기한 기기면 여기서 실패) |
 | `터널 내부 응답 없음(<주소>)` | `tunnel_check_ip`가 게이트웨이 터널 주소인가, `tunnel_address`가 게이트웨이 `PEERS`의 허용 주소와 같은가 |
 | `송신 IP 불일치: 확인 서버가 본 주소 A, 기대한 주소 B` | `expected_egress_ip`가 게이트웨이 공인 IPv4인가. 실서버는 사설 주소 뒤 1:1 변환이라 인스턴스의 주소가 아니라 공인 주소를 적는다 |
 | `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, 게이트웨이와 다른 IP인가, `egress_check` 포트 |
@@ -293,19 +294,43 @@ $ .venv/bin/python -m control.admin --dir <디렉터리> revoke homepc
 
 ### 게이트웨이 쪽 폐기
 
-제어 서버의 폐기는 서울 게이트웨이의 WireGuard 피어를 지우지 않는다. 서울 출구를 쓰던 기기를 폐기할 때는 게이트웨이 설정의 `PEERS`에서 그 기기의 공개키를 빼고 `scripts/gateway.sh up <설정 파일>`을 다시 실행한다. `up`은 인터페이스를 새로 만들어 `PEERS`에 있는 피어만 남긴다(다른 기기의 연결도 잠깐 끊긴다).
+**제어 서버의 폐기만으로는 서울 게이트웨이의 피어가 남는다.** 서울 출구를 쓰던 기기를 폐기할 때는 서버에서 따로 한다.
+
+```
+sudoedit /etc/homevpn-gateway/gateway.conf      # PEERS에서 그 기기의 "<공개키>,<터널 주소>/32" 항목을 지운다
+sudo systemctl restart homevpn-gateway
+```
+
+유닛이 인터페이스를 새로 만들어 `PEERS`에 남은 피어만 둔다. 폐기한 기기는 핸드셰이크가 거부되어 `connect`가 BLOCKED(`게이트웨이 핸드셰이크 시간 초과`)로 끝난다. 다른 기기의 연결은 잠깐 끊겼다가 다시 붙는다. 실서버에서 확인했다.
+
+## 서울 게이트웨이 운영 중 확인
+
+서버에서 실행한다. 설치는 [porting-manual.md](porting-manual.md)의 4장.
+
+| 확인 | 명령 | 정상 |
+|---|---|---|
+| 유닛 상태 | `systemctl status homevpn-gateway` | `active (exited)`, enabled |
+| 터널 | `ip -d link show wg0` | wireguard, mtu 1420, UP |
+| 필터 | `sudo nft list table inet homevpn_gateway` | 표가 있음 |
+| 차단 카운터 | 위 출력의 `ip daddr @blocked_destinations counter packets N ...` | 터널에서 메타데이터, 사설망, 서버 자신의 공인 IP로 가려다 막힌 패킷 수. 늘었다면 연결된 기기가 그쪽으로 보내려 했다는 뜻이다 |
+| 전달 | `sysctl net.ipv4.ip_forward` | 1 |
+
+- **손으로 `nft flush ruleset`을 했을 때:** 게이트웨이의 필터와 주소 변환만 사라지고 wg0와 `ip_forward=1`은 남는다. 터널 트래픽이 필터 없이 전달될 수 있으므로 바로 `sudo systemctl restart homevpn-gateway`를 부른다. `nftables.service`를 재시작한 경우에는 유닛이 따라 다시 올라간다.
+- **유닛이 failed일 때:** `journalctl -u homevpn-gateway`로 원인을 보고 고친 뒤 `sudo systemctl restart homevpn-gateway`. `up`이 중간에 실패하면 `ip_forward`는 켜지지 않는다(전달 없음).
+- **설정을 바꿨을 때(피어 추가·삭제):** `sudo systemctl restart homevpn-gateway`.
 
 ## 알려진 제약
 
 실제 호스트에서 검증하지 않은 것과 아직 없는 것이다. 자세한 목록은 [m1-results.md](m1-results.md)의 "실제 호스트 적용 전에 남은 일"과 [m2-control-results.md](m2-control-results.md)의 "실서버 배포 전에 남은 일"에 있다.
 
-- 모든 검증은 Target PC의 격리 실험망 안에서 했다. 실서버(서울 리전), 실제 노트북, 실제 회선에서는 실행하지 않았다.
+- 클라이언트는 실제 노트북에서 실행하지 않았다. 실서버 검증의 클라이언트도 집 PC의 격리 네임스페이스였고, 바깥 캡처는 slirp4netns의 `tap0`에서 했다(호스트 바깥의 실제 패킷은 아니다). 실제 회선의 경로 MTU가 1500보다 작은 경우는 시험하지 않았다.
 - 차단표가 DHCP 갱신(UDP 67/68)과 IPv6 RA/ND도 막는다. 연결이 길어지면 주소 임대가 끝나 바깥 연결이 끊길 수 있다.
 - `/etc/resolv.conf`가 심볼릭 링크(systemd-resolved)면 연결을 거부한다. NetworkManager가 연결 중에 `resolv.conf`를 다시 쓰면 DNS가 실패한다(누수는 아님).
 - 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
 - 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
-- 송신 IP 확인은 평문 HTTP다. 게이트웨이와 확인 서버 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다.
+- 송신 IP 확인 서비스가 정해지지 않았다. 실서버 검증에 쓴 `checkip.amazonaws.com`은 주소가 여럿이고 바뀐다(실행마다 다른 주소를 받았다). 설정의 `egress_check`에는 IPv4 하나만 넣을 수 있어, 그 주소가 바뀌면 연결이 BLOCKED가 된다. 또 평문 HTTP라 게이트웨이와 확인 서비스 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다. 확인 엔드포인트를 게이트웨이나 별도 서버에 직접 둘지 미정이다.
+- 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - 제어 서버는 아직 클라이언트(`homevpn`)와 연결되지 않았다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
