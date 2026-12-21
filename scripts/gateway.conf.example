@@ -11,3 +11,6 @@ PEERS="<클라이언트 공개키>,10.66.0.2/32"
 BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 <게이트웨이 공인 IPv4>/32"
 PYTHON=/usr/bin/python3
 STATE_DIR=/var/lib/homevpn-gateway
+# 송신 IP 확인 엔드포인트(homevpn-egress.service). 클라이언트 설정의 egress_check는 "10.66.0.1:8080"
+# systemd도 이 파일을 읽으므로(EnvironmentFile) 값 뒤에 주석을 붙이지 않는다.
+EGRESS_CHECK_PORT=8080

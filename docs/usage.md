@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `5420013`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `605aa90`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -16,7 +16,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 집 출구(`connect home`, Home Agent) | 준비 중 | `connect home`과 Home Agent는 다음 PR. 지금은 격리 실험망에서 실험 전용 `homevpn peer`가 두 NAT 뒤 직접 경로로 터널을 맺는 것까지 검증했다(`make lab-rust`) |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
-| Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 아직 병합된 것이 없다 |
+| Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 지금은 빌드만 되고 모든 명령이 "아직 지원하지 않음"(종료 코드 2)이다. 진행: [m5-results.md](m5-results.md) |
 | 실제 노트북 적용(DHCP 예외, NetworkManager·systemd-resolved 연동) | 준비 중 | 실제 기기 적용 작업이 병합되면 채운다 |
 
 ## 설정 파일
@@ -35,7 +35,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
       "tunnel_address": "10.66.0.2/32",
       "tunnel_check_ip": "10.66.0.1",
       "dns": ["<공용 DNS IPv4>"],
-      "egress_check": "<확인 서버 IPv4>:80",
+      "egress_check": "10.66.0.1:8080",
       "expected_egress_ip": "<게이트웨이 공인 IPv4>"
     }
   }
@@ -53,11 +53,20 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `tunnel_address` | 이 기기의 터널 주소 | `IPv4/길이`. 게이트웨이 `PEERS`에 적은 주소와 같아야 한다 |
 | `tunnel_check_ip` | 터널 안에서 ping으로 응답을 확인할 주소 | 보통 게이트웨이의 터널 주소(`TUNNEL_ADDRESS`의 주소 부분) |
 | `dns` | 연결 중 `/etc/resolv.conf`에 쓸 DNS 서버 | IPv4 1개 이상. 터널 안으로 질의한다. 사설 대역은 게이트웨이가 막으므로 공용 DNS를 쓴다 |
-| `egress_check` | 접속한 출발지 IP를 HTTP 본문으로 돌려주는 확인 서버 | `IPv4:포트`. 게이트웨이와 다른 IP여야 한다(아래 참고) |
+| `egress_check` | 송신 IP를 HTTP 본문으로 돌려주는 확인 서버 | `IPv4:포트`. 게이트웨이의 확인 엔드포인트(`10.66.0.1:8080`)나 공용 확인 서비스(아래 참고) |
 | `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
 
-- 확인 서버가 게이트웨이와 같은 IP면 항상 BLOCKED가 된다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다.
-- 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다. 실험망은 `lab/exit_servers.py http`를 쓰고, 실서버 검증(`lab/real_exit.sh`)은 `checkip.amazonaws.com`을 썼다. 실사용에 쓸 확인 서비스는 아직 정하지 않았다(아래 "알려진 제약").
+- 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다.
+- 게이트웨이의 **공인** IP를 확인 서버로 쓰면 항상 BLOCKED가 된다. 게이트웨이 공인 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다. 터널 주소(`10.66.0.1`)는 터널 안으로 가므로 괜찮다.
+
+`egress_check`에 넣을 수 있는 것은 둘이다. **어느 쪽을 기본으로 할지는 사용자 결정을 기다리고 있다.**
+
+| 방식 | 값 | 확인하는 것 | 확인하지 못하는 것과 제약 |
+|---|---|---|---|
+| 게이트웨이의 확인 엔드포인트 | `"10.66.0.1:8080"` | 연결한 게이트웨이(피어 인증으로 확인)가 아는 자기 송신 공인 IP가 `expected_egress_ip`와 같다. 다른 서버를 잘못 넣었거나 고정 IP가 바뀐 경우를 잡는다. 터널 안이라 구간 위조가 안 된다 | **내 트래픽이 실제로 전달되어 그 주소로 나가는지는 확인하지 못한다.** 게이트웨이의 전달이 고장 나면(`ip_forward` 꺼짐, forward 규칙) CONNECTED인데 통신이 안 될 수 있다. 이때도 평문으로 새지는 않는다(차단표) |
+| 공용 확인 서비스 | 예: `checkip.amazonaws.com`의 IPv4와 80 | 내 트래픽의 실제 출발지. 전달 고장도 잡는다 | 주소가 여럿이고 바뀐다(IPv4 하나만 넣을 수 있어 바뀌면 BLOCKED). 평문 HTTP라 게이트웨이와 서비스 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다 |
+
+서울 서버의 확인 엔드포인트는 2026-12-22부터 8080(터널 안에서만)으로 가동 중이다. 실험망은 `lab/exit_servers.py http`를 쓴다(실제 출발지를 보는 방식).
 - 오류 메시지는 키 값을 출력하지 않는다.
 
 ## 명령
@@ -183,7 +192,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `게이트웨이 핸드셰이크 시간 초과(...)` | ① 게이트웨이에 UDP가 닿는가(서버 방화벽의 UDP 포트, `endpoint` 주소·포트) ② 게이트웨이가 올라와 있는가(서버에서 `systemctl status homevpn-gateway`, `ip -d link show wg0`) ③ 키 짝: 설정의 `public_key`가 게이트웨이 공개키인가, 게이트웨이 `PEERS`에 이 기기의 공개키가 있는가(폐기한 기기면 여기서 실패) |
 | `터널 내부 응답 없음(<주소>)` | `tunnel_check_ip`가 게이트웨이 터널 주소인가, `tunnel_address`가 게이트웨이 `PEERS`의 허용 주소와 같은가 |
 | `송신 IP 불일치: 확인 서버가 본 주소 A, 기대한 주소 B` | `expected_egress_ip`가 게이트웨이 공인 IPv4인가. 실서버는 사설 주소 뒤 1:1 변환이라 인스턴스의 주소가 아니라 공인 주소를 적는다 |
-| `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, 게이트웨이와 다른 IP인가, `egress_check` 포트 |
+| `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, `egress_check` 주소와 포트. 게이트웨이 엔드포인트를 쓰면: 서버에서 `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress`에 `메타데이터 조회 실패`가 있는가(그때 엔드포인트는 503으로 답한다. 기록되는 오류는 `확인 서버 응답 코드가 200이 아님: HTTP/1.0 503 ...` 또는 마감 직전이면 `확인 서버 응답 읽기 실패: ...`), 터널 대역을 바꿨다면 유닛의 `IPAddressAllow`도 바꿨는가 |
 | `/etc/resolv.conf가 심볼릭 링크라 DNS를 바꾸지 않음(DNS 관리자 연동 미구현)` | systemd-resolved 등이 관리하는 기기. 지금은 지원하지 않는다(준비 중) |
 | `hv0가 WireGuard가 아닌 인터페이스로 이미 있음` | 다른 프로그램이 같은 이름을 쓴다. 앱은 지우지 않는다 |
 
@@ -215,7 +224,7 @@ rm -r <state_dir>
 nft delete table inet homevpn
 ```
 
-- 각 줄은 앱이 만드는 항목과 하나씩 대응한다(`client/src/net.rs`의 `tunnel_rules`, `plan.rs`의 `INTERFACE`·`FWMARK`·`NFT_TABLE`). 경로표 18518의 기본 경로는 `hv0`를 지우면 함께 사라진다.
+- 각 줄은 앱이 만드는 항목과 하나씩 대응한다(`client/src/platform/linux.rs`의 `tunnel_rules`, `plan.rs`의 `INTERFACE`·`FWMARK`·`NFT_TABLE`). 경로표 18518의 기본 경로는 `hv0`를 지우면 함께 사라진다.
 - 규칙은 같은 내용으로 여러 번 들어 있을 수 있다. 규칙 줄은 오류가 날 때까지 반복해 지운다(앱의 `disconnect`도 그렇게 한다).
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
@@ -320,10 +329,11 @@ sudo systemctl restart homevpn-gateway
 | 필터 | `sudo nft list table inet homevpn_gateway` | 표가 있음 |
 | 차단 카운터 | 위 출력의 `ip daddr @blocked_destinations counter packets N ...` | 터널에서 메타데이터, 사설망, 서버 자신의 공인 IP로 가려다 막힌 패킷 수. 늘었다면 연결된 기기가 그쪽으로 보내려 했다는 뜻이다 |
 | 전달 | `sysctl net.ipv4.ip_forward` | 1 |
+| 확인 엔드포인트 | `systemctl is-active homevpn-egress` | active. `journalctl -u homevpn-egress`에는 메타데이터 조회 실패만 찍힌다 |
 
 - **손으로 `nft flush ruleset`을 했을 때:** 게이트웨이의 필터와 주소 변환만 사라지고 wg0와 `ip_forward=1`은 남는다. 터널 트래픽이 필터 없이 전달될 수 있으므로 바로 `sudo systemctl restart homevpn-gateway`를 부른다. `nftables.service`를 재시작한 경우에는 유닛이 따라 다시 올라간다.
 - **유닛이 failed일 때:** `journalctl -u homevpn-gateway`로 원인을 보고 고친 뒤 `sudo systemctl restart homevpn-gateway`. `up`이 중간에 실패하면 `ip_forward`는 켜지지 않는다(전달 없음).
-- **설정을 바꿨을 때(피어 추가·삭제):** `sudo systemctl restart homevpn-gateway`.
+- **설정을 바꿨을 때(피어 추가·삭제):** `sudo systemctl restart homevpn-gateway`. 확인 엔드포인트도 함께 다시 올라온다. 터널 대역을 바꿨다면 `homevpn-egress.service`의 `IPAddressAllow`도 바꾼다.
 
 ## 알려진 제약
 
@@ -335,7 +345,7 @@ sudo systemctl restart homevpn-gateway
 - 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
 - 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
-- 송신 IP 확인 서비스가 정해지지 않았다. 실서버 검증에 쓴 `checkip.amazonaws.com`은 주소가 여럿이고 바뀐다(실행마다 다른 주소를 받았다). 설정의 `egress_check`에는 IPv4 하나만 넣을 수 있어, 그 주소가 바뀌면 연결이 BLOCKED가 된다. 또 평문 HTTP라 게이트웨이와 확인 서비스 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다. 확인 엔드포인트를 게이트웨이나 별도 서버에 직접 둘지 미정이다.
+- 송신 IP 확인의 기본 방식이 정해지지 않았다(사용자 결정 대기). 게이트웨이 엔드포인트는 전달 고장을 잡지 못하고(CONNECTED인데 통신이 안 될 수 있음, 누수는 아님), 공용 확인 서비스는 주소가 바뀌고 평문이다. 위 "설정 파일"의 표.
 - 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
