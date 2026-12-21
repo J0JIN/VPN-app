@@ -1,6 +1,7 @@
 """M1 실험망의 보조 서버. 표준 라이브러리만 쓴다.
 
   http <포트> <로그 파일>             접속자의 출발지 IP를 본문으로 돌려준다(IPv4, IPv6 모두)
+  fixed <주소> <포트> <IPv4>            늘 같은 IP를 본문으로 돌려준다. 게이트웨이의 터널 안 송신 IP 엔드포인트 역할
   dns <주소> <이름> <IPv4> <로그 파일>   <이름>의 A 질의에만 답한다. 질의마다 출발지를 기록한다
   capture <인터페이스> <출력 파일> <준비 표시 파일>
                                       나가는 패킷의 헤더 요약. tcpdump는 사용자 네임스페이스에서
@@ -37,6 +38,22 @@ def serve_http(port, log_path):
             pass
 
     DualStackServer(("::", int(port)), EchoSource).serve_forever()
+
+
+def serve_fixed(address, port, answer):
+    class Fixed(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = (answer + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    HTTPServer((address, int(port)), Fixed).serve_forever()
 
 
 def serve_dns(address, name, answer, log_path):
@@ -110,6 +127,8 @@ def capture(interface, out_path, ready_path):
 if __name__ == "__main__":
     if sys.argv[1] == "http":
         serve_http(*sys.argv[2:4])
+    elif sys.argv[1] == "fixed":
+        serve_fixed(*sys.argv[2:5])
     elif sys.argv[1] == "dns":
         serve_dns(*sys.argv[2:6])
     elif sys.argv[1] == "capture":

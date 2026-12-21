@@ -75,7 +75,11 @@ fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Result<String,
 }
 
 pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
-    run("nft", &["-f", "-"], Some(&plan::killswitch_ruleset(exit))).map(drop)
+    apply_killswitch_rules(&plan::killswitch_ruleset(exit))
+}
+
+pub fn apply_killswitch_rules(ruleset: &str) -> Result<(), String> {
+    run("nft", &["-f", "-"], Some(ruleset)).map(drop)
 }
 
 /// 재부팅이나 외부의 `nft flush ruleset`으로 표가 사라졌을 수 있어 보고 전에 실제로 확인한다.
@@ -273,6 +277,99 @@ fn parse_egress_response(response: &str) -> Result<Ipv4Addr, String> {
     body.trim()
         .parse()
         .map_err(|_| "확인 서버 본문이 IPv4 주소가 아님".to_string())
+}
+
+/// 소켓에 표시(FWMARK)를 단다. 표시된 소켓은 터널 경로표를 거치지 않고 차단표의 허용 목록으로만 나간다.
+pub fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> Result<(), String> {
+    // SAFETY: fd는 호출자가 가진 열린 소켓이고, 값은 길이를 맞춘 u32다.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const u32).cast(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "소켓 표시 실패: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// 연결 전에 표시를 단 TCP 연결. std는 연결 전 소켓 옵션을 줄 수 없어 소켓을 직접 만든다.
+pub fn tcp_connect_marked(
+    address: SocketAddrV4,
+    timeout: Duration,
+    mark: u32,
+) -> std::io::Result<TcpStream> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: 반환값을 확인하고, 성공하면 바로 TcpStream이 소유해 닫는다.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd는 방금 만든 소켓이고 다른 곳에서 쓰지 않는다.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    set_socket_mark(fd, mark).map_err(std::io::Error::other)?;
+    let socket_address = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: address.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(*address.ip()).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: socket_address는 크기를 맞춘 sockaddr_in이고 호출 동안 살아 있다.
+    let result = unsafe {
+        libc::connect(
+            fd,
+            (&socket_address as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: poll_fd 하나짜리 배열이고 호출 동안 살아 있다.
+        match unsafe { libc::poll(&mut poll_fd, 1, milliseconds) } {
+            0 => return Err(std::io::ErrorKind::TimedOut.into()),
+            count if count < 0 => return Err(std::io::Error::last_os_error()),
+            _ => {}
+        }
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// 터널 인터페이스의 WireGuard가 듣는 UDP 포트. 어댑터가 루프백에서 온 데이터그램의 출처를 확인하는 데 쓴다.
+pub fn tunnel_listen_port() -> Result<u16, String> {
+    WgSocket::connect()
+        .map_err(|error| format!("WireGuard netlink 연결 실패: {error}"))?
+        .get_device(DeviceInterface::from_name(INTERFACE))
+        .map(|device| device.listen_port)
+        .map_err(|error| format!("WireGuard 상태 조회 실패: {error}"))
 }
 
 // ---- Home Agent(homevpn agent) ----

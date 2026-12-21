@@ -60,6 +60,8 @@ pub struct Offer {
 pub struct ControlClient {
     address: SocketAddrV4,
     config: Arc<ClientConfig>,
+    /// 클라이언트의 차단표 아래에서는 표시된 소켓만 제어 서버에 닿는다.
+    mark: Option<u32>,
 }
 
 fn unreachable(context: &str) -> impl Fn(std::io::Error) -> ControlError + '_ {
@@ -100,7 +102,15 @@ impl ControlClient {
         Ok(Self {
             address,
             config: Arc::new(config),
+            mark: None,
         })
+    }
+
+    pub fn with_mark(self, mark: u32) -> Self {
+        Self {
+            mark: Some(mark),
+            ..self
+        }
     }
 
     fn request(
@@ -112,8 +122,11 @@ impl ControlClient {
         let server_name = ServerName::IpAddress((*self.address.ip()).into());
         let connection = ClientConnection::new(self.config.clone(), server_name)
             .map_err(|error| ControlError::Unreachable(format!("TLS 시작 실패: {error}")))?;
-        let socket = TcpStream::connect_timeout(&self.address.into(), TIMEOUT)
-            .map_err(unreachable("연결 실패"))?;
+        let socket = match self.mark {
+            Some(mark) => crate::net::tcp_connect_marked(self.address, TIMEOUT, mark),
+            None => TcpStream::connect_timeout(&self.address.into(), TIMEOUT),
+        }
+        .map_err(unreachable("연결 실패"))?;
         socket
             .set_read_timeout(Some(TIMEOUT))
             .and_then(|()| socket.set_write_timeout(Some(TIMEOUT)))
