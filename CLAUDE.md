@@ -4,9 +4,11 @@
 
 ## 세션 역할
 
-- 마스터 세션은 직접 작업하지 않는다. 합의, worktree 생성, 하위 세션 지시, 리뷰 등급 확정, PR 생성을 맡는다.
+- 마스터 세션은 직접 작업하지 않는다. 합의, worktree 생성, 하위 세션 지시, 리뷰 등급 확정, PR 생성과 병합을 맡는다.
 - 코드·문서 수정, 검증 실행, 리뷰와 반영, 커밋, push는 worktree마다 사용자가 열어 주는 전담 하위 세션이 한다.
 - 하위 세션의 보고와 질문은 마스터로 보낸다. 막히면 멈추기 전에 마스터에게 한 줄을 보낸다.
+- 하위 세션의 일이 끝나면 마스터가 그 세션에 종료를 알린다. 하위 세션은 사용자에게 "이 세션(<worktree 이름>)의 작업이 끝났고 닫아도 된다"고 한 줄로 알린다.
+- 마스터가 사용자에게 세션을 가리킬 때는 세션 이름만 쓰지 않고 worktree 폴더와 맡은 일을 함께 말한다.
 
 ## 작업 흐름
 
@@ -20,7 +22,7 @@
 | 6 | 리뷰: push 전에 한 번, 브랜치 전체 범위를 분리된 맥락의 리뷰 에이전트로 본다. 스스로 하는 리뷰로 대신하지 않는다 | 리뷰와 반영은 하위 세션, 등급 확정은 마스터 |
 | 7 | 병합 전 확인: 브랜치를 `main` 최신에 맞추고 `make test`와 lab 전체를 다시 돌린다 | 하위 세션 |
 | 8 | 브랜치 push 후 `gh pr create -B main` | push는 하위 세션, PR은 마스터 |
-| 9 | 병합은 사용자가 한다. 병합 뒤 로컬 `main` 갱신, worktree와 브랜치 정리, 문서 최신화, 개발 일지 기록(Obsidian 볼트의 `01. 프로젝트\HomeVPN\개발 일지\YYYY-MM-DD.md`) | 병합은 사용자, 나머지는 마스터 |
+| 9 | 리뷰에 Critical이 남아 있지 않으면 사용자에게 묻지 않고 `gh pr merge`로 병합한다. Critical이 남아 있으면 병합하지 않고 사용자에게 올린다. 병합 뒤 로컬 `main` 갱신, worktree와 브랜치 정리, 문서 최신화, 개발 일지 기록(Obsidian 볼트의 `01. 프로젝트\HomeVPN\개발 일지\YYYY-MM-DD.md`), 하위 세션에 종료 통보 | 마스터 |
 
 로직 변경이 없는 수정(문구, 오타, 주석)은 worktree와 리뷰를 생략하고 작은 브랜치에서 고쳐 PR을 올린다.
 
@@ -55,11 +57,12 @@ PR이 열린 뒤에는 브랜치를 rebase·amend하지 않는다. 추가 수정
 | 행동 | 승인 |
 |---|---|
 | 작업 브랜치 커밋, push, PR 생성 | 묻지 않고 진행 |
-| `main` 병합, `main` 직접 커밋·push | 사용자 |
+| PR로 `main` 병합 (리뷰 등급 표의 처리를 마치고 Critical이 없을 때) | 묻지 않고 진행 |
+| Critical이 남은 PR 병합, `main` 직접 커밋·push | 사용자 |
 | Target PC의 격리된 네임스페이스 안 실험, 홈 디렉터리의 작업 폴더 | 묻지 않고 진행 |
 | Target PC 호스트의 기본 경로, DNS, 방화벽 변경, sudo가 필요한 작업, 시스템 패키지 설치 | 사용자 승인 |
 | 유료 AWS 리소스 생성 | 사용자 승인 |
-| Python 패키지 추가·삭제 | 사용자 승인 |
+| Python 패키지, Rust 크레이트 추가·삭제 | 사용자 승인 |
 
 - 커밋 메시지에 Co-authored-by 트레일러를 넣지 않는다. PR 본문에 Claude 표기를 넣지 않는다.
 - 키, 토큰, `.env`, Target PC의 주소와 계정은 커밋하지 않는다.
@@ -70,12 +73,15 @@ PR이 열린 뒤에는 브랜치를 rebase·amend하지 않는다. 추가 수정
 - 선택한 출구는 사용자가 바꿀 때까지 유지한다. 실패는 다른 출구로 넘기지 않고 차단으로 처리한다.
 - 암호화 프로토콜과 패킷 인증을 새로 만들지 않는다.
 - 의존성은 uv로 관리한다(`pyproject.toml`, `uv.lock`, `uv sync --locked`). `requirements.txt`를 쓰지 않는다.
+- 클라이언트(CLI와 서비스)는 계획서대로 Rust로 쓴다. `Cargo.lock`을 커밋하고, 수정할 때마다 `cargo fmt --check`, `cargo clippy`, `cargo test`를 돌린다. Target PC에는 홈 디렉터리에 rustup으로 설치한다(sudo 없음, 사용자 승인됨).
 - 변수명을 축약하지 않는다. 주석은 짧게, 코드로 드러나지 않는 이유만 쓴다. 죽은 코드를 남기지 않는다.
 - 보고는 결론부터 쓴다. 한 것, 확인한 것, 확인하지 못한 것을 구분한다.
 
 ## 환경
 
-- 개발 PC는 Windows다. Linux 전용 검증은 SSH로 Target PC(집 PC, Home Agent 역할)에서 한다. 작업 폴더는 Target PC의 `~/VPN-app`.
+- 개발 PC는 Windows다. Linux 전용 검증은 SSH로 Target PC(집 PC, Home Agent 역할)에서 한다.
+- 여러 worktree가 동시에 Target PC를 쓴다. 작업 폴더는 worktree마다 따로 둔다: `~/VPN-app-<worktree 이름>`.
+- CPU나 처리량 측정은 다른 세션의 빌드와 겹치면 값이 흔들린다. 실행 전에 Target PC의 부하를 확인하고 결과에 함께 적는다.
 - Target PC의 주소와 계정은 저장소에 적지 않는다.
 - Target PC에서 프로세스를 `pkill -f <패턴>`으로 죽이지 않는다. 패턴이 ssh로 넘긴 명령줄과 일치해 자기 셸이 죽은 일이 있었다.
-- 동기화: worktree에서 `tar cf - --exclude=.git --exclude=.venv --exclude=.lab . | ssh <Target PC> 'cd ~/VPN-app && tar xf -'`
+- 동기화: worktree에서 `tar cf - --exclude=.git --exclude=.venv --exclude=.lab . | ssh <Target PC> 'mkdir -p ~/VPN-app-<worktree 이름> && cd ~/VPN-app-<worktree 이름> && tar xf -'`
