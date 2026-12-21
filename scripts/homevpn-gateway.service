@@ -1,0 +1,18 @@
+# 부팅 때 게이트웨이를 올린다. 필터(nft) → 터널 → ip_forward 순서는 gateway.sh up 안에서 지킨다.
+# 부팅 기본값이 ip_forward=0이므로 이 유닛 전에는 전달이 없다.
+# nftables.service가 ruleset을 비우면(부팅, 재시작) 그 뒤에 다시 올라가야 표가 남는다(After, PartOf).
+# 손으로 `nft flush ruleset`을 했으면 `systemctl restart homevpn-gateway`로 다시 올린다.
+[Unit]
+Description=HomeVPN exit gateway (WireGuard, nftables)
+Wants=network-online.target
+After=network-online.target nftables.service
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/homevpn-gateway/gateway.sh up /etc/homevpn-gateway/gateway.conf
+ExecStop=/usr/local/lib/homevpn-gateway/gateway.sh down /etc/homevpn-gateway/gateway.conf
+
+[Install]
+WantedBy=multi-user.target
