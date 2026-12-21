@@ -70,7 +70,7 @@ homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, 
 
 `state_dir`는 필수다. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`)를 쓴다. 확인 서버는 게이트웨이와 다른 IP여야 한다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가 차단표에 막히므로 항상 BLOCKED가 된다. 실서버 게이트웨이 설정의 `BLOCKED_DESTINATIONS`에는 게이트웨이 자신의 공인 IPv4(/32)도 넣는다.
 
-`connect`는 ① 출력 차단표(nft `inet homevpn`) ② 커널 WireGuard 인터페이스 `hv0` ③ 정책 라우팅(fwmark·경로표 18518, 규칙 31999~32001) ④ `/etc/resolv.conf` 순서로 적용하고, 핸드셰이크(피어 인증)·터널 내부 ping·확인 서버가 본 송신 IP를 모두 확인해야 CONNECTED가 된다. 상주 서비스는 없다.
+`connect`는 ① 차단표(nft `inet homevpn`, 출력·전달 훅) ② 커널 WireGuard 인터페이스 `hv0` ③ 정책 라우팅(fwmark·경로표 18518, 규칙 31999~32001) ④ `/etc/resolv.conf` 순서로 적용하고, 핸드셰이크(피어 인증)·터널 내부 ping·확인 서버가 본 송신 IP를 모두 확인해야 CONNECTED가 된다. 상주 서비스는 없다.
 
 ### 명령
 
