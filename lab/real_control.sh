@@ -7,6 +7,7 @@
 # <디렉터리>: ca.pem, 그리고 쌍으로 승인된 기기 cli(client)와 home(home)의 cli.pem·cli.key·home.pem·home.key.
 # 기기 키는 이 PC에서 만들고 서버에서는 CSR만 승인한다(docs/control-deploy-results.md).
 # 마지막 항목은 서버의 출발지별 새 연결 제한을 일부러 넘긴 뒤 1분 기다려 풀리는지 본다(약 70초).
+# 그동안 같은 공인 IP(같은 NAT) 뒤의 실제 기기도 제어 서버에 새 연결을 잠깐 맺지 못한다.
 # 필요: unshare, slirp4netns, python3, openssl. 기기 이름은 인증서의 CN에서 읽는다. 결과는 .lab/results/real-control-*.txt.
 set -u
 cd "$(dirname "$0")/.."
@@ -23,11 +24,11 @@ if [ -z "${HV_INNER:-}" ]; then
   slirp4netns --configure --mtu=1500 --disable-host-loopback "$inner_pid" tap0 > .lab/slirp-control.log 2>&1 &
   slirp_pid=$!
   wait $unshare_pid
-  rc=$?
+  exit_code=$?
   kill $slirp_pid 2> /dev/null
   wait $slirp_pid 2> /dev/null
   rm -f $READY
-  exit $rc
+  exit $exit_code
 fi
 
 # ---- 여기부터 격리된 네임스페이스 안 ----
@@ -62,14 +63,6 @@ def check(label, condition):
     print(("PASS  " if condition else "FAIL  ") + label)
 
 
-def rejected_by_tls(function):
-    try:
-        function()
-    except ssl.SSLError:
-        return True
-    except OSError:  # 핸드셰이크 뒤 서버가 끊은 경우도 TLS 단계의 거부다
-        return True
-    return False
 
 
 started = time.monotonic()
@@ -81,7 +74,7 @@ check("인터넷 경유: 등록된 기기(cli)가 세션 발급, 상대(home)도
 check("인터넷 경유: cli가 올린 후보를 home이 그대로 읽음", client("home").get_offer(session) == offer)
 check("인터넷 경유: 집계 조회", "rejections" in client("home").stats())
 status = client("home").request("GET", f"/peers/{cli_name}")
-check("인터넷 경유: GET /peers/<이름>이 활성 세션을 돌려주고 세션을 만들지 않음",
+check("인터넷 경유: GET /peers/<이름>이 활성 세션 ID를 돌려주고, 그 뒤 발급 요청도 같은 세션",
       status["session"] == session and client("cli").open_session(home_name)["session"] == session)
 fresh = client("cli").request("POST", "/sessions", {"peer": home_name, "fresh": True})["session"]
 check("인터넷 경유: fresh 발급은 새 세션이고 상대의 조회에도 새 세션이 보임",
@@ -94,15 +87,19 @@ except ControlRejected as rejected:
 check("인터넷 경유: fresh 뒤 이전 세션의 후보 읽기는 session_expired", old_refused)
 
 
-def without_certificate():
+def rejected_without_certificate():
     context = ssl.create_default_context(cafile=f"{directory}/ca.pem")
-    with context.wrap_socket(socket.create_connection((server, 8443), timeout=5), server_hostname=server) as tls:
-        tls.sendall(b"GET /stats HTTP/1.0\r\n\r\n")
-        if not tls.recv(100):
-            raise OSError("closed")
+    # 연결 자체가 안 되는 경우(시간 초과, 연결 제한)를 거부로 세지 않게 TCP 연결은 try 밖에서 맺는다.
+    connection = socket.create_connection((server, 8443), timeout=5)
+    try:
+        with context.wrap_socket(connection, server_hostname=server) as tls:
+            tls.sendall(b"GET /stats HTTP/1.0\r\n\r\n")
+            return not tls.recv(100)  # 서버가 TLS 경고 없이 닫은 경우
+    except (ssl.SSLError, ConnectionResetError):
+        return True
 
 
-check("인터넷 경유: 클라이언트 인증서 없이는 TLS 단계에서 거부", rejected_by_tls(without_certificate))
+check("인터넷 경유: 클라이언트 인증서 없이는 TLS 단계에서 거부", rejected_without_certificate())
 try:
     ControlClient(server, 8443, f"{directory}/cli.pem", f"{directory}/cli.key", f"{directory}/cli.pem").stats()
     impersonation_refused = False
