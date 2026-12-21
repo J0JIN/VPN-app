@@ -8,7 +8,7 @@
 # 실험망, 프로세스, 임시 키(/run tmpfs)는 이 스크립트가 끝나면 네임스페이스와 함께 사라진다.
 set -u
 cd "$(dirname "$0")/.."
-MODE=${1:?사용법: lab.sh fixed|direct|blocked|exit|exit-blocked|clean}
+MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|clean}
 SELF=$PWD/lab/lab.sh
 PY=$PWD/.venv/bin/python
 TIMEOUT=${HV_TIMEOUT:-15}
@@ -113,7 +113,7 @@ direct_link() { # direct_link <단말 ns> <공용 구간 IP>
   ip -n $1 addr add $2/24 dev eth0
   ip -n $1 link set eth0 up
 }
-if [ "$MODE" = fixed ]; then  # NAT 없이 고정 주소로 붙여 어댑터와 터널만 따로 확인한다
+if [ "$MODE" = fixed ] || [ "$MODE" = measure ]; then  # NAT 없이 고정 주소로 붙여 어댑터와 터널만 따로 확인한다
   direct_link cli 203.0.113.11
   direct_link home 203.0.113.12
 else
@@ -129,6 +129,15 @@ for n in cli home; do  # 실행할 때마다 새 키를 만든다
   ip -n $n link add wg0 type wireguard
 done
 printf '{"cli": "%s", "home": "%s"}' "$(cat $R/cli.pub)" "$(cat $R/home.pub)" > $R/peers.json
+
+if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마다 다시 띄워야 해서 measure.py가 직접 띄운다
+  set +e
+  "$PY" -m lab.measure --run-dir $R --server $SERVER --timeout "$TIMEOUT" \
+    --out ".lab/results/measure-$(date +%Y%m%dT%H%M%S).json"
+  rc=$?
+  if [ $rc -ne 0 ]; then tail -n 20 $R/*.log; fi
+  exit $rc
+fi
 
 ip netns exec pub "$PY" -m lab.server --peers $R/peers.json 2> $R/server.log &
 for i in $(seq 50); do

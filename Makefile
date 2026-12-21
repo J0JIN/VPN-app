@@ -1,4 +1,4 @@
-.PHONY: doctor test client-check lab-fixed lab-direct lab-blocked lab-exit lab-exit-blocked lab-clean
+.PHONY: doctor test client-check lab-fixed lab-direct lab-blocked lab-measure lab-exit lab-exit-blocked lab-clean
 
 doctor:
 	@sh scripts/doctor.sh
@@ -29,6 +29,13 @@ lab-direct: .venv
 
 lab-blocked: .venv
 	@bash lab/lab.sh blocked
+
+# 3회 반복해 흔들림을 본다. 같은 기기의 빌드(cargo, rustc)가 측정값을 흔들지 않게 끝나기를 기다린다.
+lab-measure: .venv
+	@for i in 1 2 3; do \
+	  while pgrep -x 'cargo|rustc' > /dev/null; do echo "빌드 진행 중: 30초 대기"; sleep 30; done; \
+	  echo "== lab-measure $$i/3 =="; bash lab/lab.sh measure || exit 1; \
+	done
 
 # M1: 클라우드 출구. 게이트웨이 설정에 pyroute2(.venv)를 쓴다.
 lab-exit: .venv client/target/release/homevpn
