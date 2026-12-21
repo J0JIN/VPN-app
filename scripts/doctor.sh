@@ -1,5 +1,5 @@
 #!/bin/sh
-# make doctor: M0 실험 환경 진단. 읽기 전용이며 호스트 설정을 바꾸지 않는다.
+# make doctor: M0·M1 실험 환경 진단. 읽기 전용이며 호스트 설정을 바꾸지 않는다.
 fail=0
 ok()   { printf 'OK    %s\n' "$1"; }
 warn() { printf 'WARN  %s\n' "$1"; }
@@ -9,7 +9,7 @@ printf 'OS    %s\n' "$(uname -srm)"
 [ -r /etc/os-release ] && . /etc/os-release && printf 'DIST  %s\n' "$PRETTY_NAME"
 [ "$(uname -s)" = Linux ] || bad "Linux가 아님: lab-* 실행 불가"
 
-for c in ip nft ping python3 make bash openssl unshare bc uv; do
+for c in ip nft ping python3 make bash openssl unshare bc uv curl dig cargo; do
   if command -v "$c" >/dev/null 2>&1; then ok "명령 $c"; else bad "명령 $c 없음"; fi
 done
 command -v python3 >/dev/null 2>&1 && printf 'VER   %s\n' "$(python3 --version 2>&1)"

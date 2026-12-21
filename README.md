@@ -1,8 +1,8 @@
 # HomeVPN
 
-외부 노트북에서 집 회선 또는 도쿄 서버를 출구로 골라 쓰는 개인용 VPN. 설계와 단계별 계획은 [HomeVPN-Plan.md](HomeVPN-Plan.md)에 있다.
+외부 노트북에서 집 회선 또는 AWS 서울 리전의 서버(서울 서버 출구)를 출구로 골라 쓰는 개인용 VPN. 설계와 단계별 계획은 [HomeVPN-Plan.md](HomeVPN-Plan.md)에 있다.
 
-현재 상태: **M0(기술 실험) 완료.** 결과는 [docs/m0-results.md](docs/m0-results.md). 실사용 기능(출구 전환, 누수 방지, 중계)은 아직 없다.
+현재 상태: **M0(기술 실험) 완료**([결과](docs/m0-results.md)). **M1(서울 서버 출구)은 격리 실험망까지 구현·검증**([결과](docs/m1-results.md)). 실서버 연결, 실제 호스트 적용, 집 모드, 중계는 아직 없다.
 
 ## M0 실험
 
@@ -46,3 +46,67 @@ Linux(검증 환경: Rocky Linux 9.5, 커널 5.14), WireGuard 커널 모듈, 비
 | `lab/judge.py` | 합격 판정과 결과 기록 |
 | `lab/measure.py` | `lab-measure`의 시나리오 실행과 집계 |
 | `lab/traffic.py` | `lab-measure`가 쓰는 송수신 도구(iperf3 대신). 송수신은 표준 라이브러리만, 비교용 WireGuard 설정은 pyroute2 |
+
+## M1 서울 서버 출구(격리 실험망)
+
+`homevpn`(Rust CLI)이 클라우드 게이트웨이에 WireGuard로 연결해 모든 IPv4를 터널로 보내고, 터널 밖 IPv4·IPv6와 DNS를 막는다. 지금은 실험망의 클라이언트 네임스페이스 안에서만 실행해 검증했다. 실제 노트북 적용 전에 남은 일은 [docs/m1-results.md](docs/m1-results.md)에 있다.
+
+```
+cli(eth0 198.51.100.2, 2001:db8:1::2) - isp(라우터, ISP DNS) -+- gw(wan 203.0.113.10, wg0 10.66.0.1)
+                                                             +- web(확인 서버 192.0.2.10, 공용 DNS 192.0.2.53)
+```
+
+```
+homevpn connect <출구 이름>   # 설정에 적힌 출구. 실패하면 BLOCKED로 남고 다른 출구로 넘기지 않는다
+homevpn status --json         # 선택한 출구, 경로, 상태, 차단표 유무, 마지막 확인 시각, 오류. 미측정 값(RTT 등)은 null
+homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, DNS만 되돌린다. 반복해도 된다
+```
+
+설정은 `HOMEVPN_CONFIG`(기본 `/etc/homevpn/config.json`)에서 읽는다. 출구 이름은 코드에 없다. 실험망이 쓰는 설정은 `lab/exit.sh`가 만든다.
+
+```json
+{"private_key_file": "/etc/homevpn/private.key", "state_dir": "/var/lib/homevpn", "connect_timeout_seconds": 10,
+ "exits": {"seoul": {"endpoint": "<게이트웨이 IPv4>:51820", "public_key": "<게이트웨이 공개키>",
+   "tunnel_address": "10.66.0.2/32", "tunnel_check_ip": "10.66.0.1", "dns": ["<공용 DNS IPv4>"],
+   "egress_check": "<확인 서버 IPv4>:80", "expected_egress_ip": "<게이트웨이 공인 IPv4>"}}}
+```
+
+`state_dir`는 필수다. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`)를 쓴다. 확인 서버는 게이트웨이와 다른 IP여야 한다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가 차단표에 막히므로 항상 BLOCKED가 된다. 실서버 게이트웨이 설정의 `BLOCKED_DESTINATIONS`에는 게이트웨이 자신의 공인 IPv4(/32)도 넣는다.
+
+`connect`는 ① 차단표(nft `inet homevpn`, 출력·전달 훅) ② 커널 WireGuard 인터페이스 `hv0` ③ 정책 라우팅(fwmark·경로표 18518, 규칙 31999~32001) ④ `/etc/resolv.conf` 순서로 적용하고, 핸드셰이크(피어 인증)·터널 내부 ping·확인 서버가 본 송신 IP를 모두 확인해야 CONNECTED가 된다. 상주 서비스는 없다.
+
+### 명령
+
+| 명령 | 하는 일 |
+|---|---|
+| `make client-check` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`(설정 해석, 상태 전이, 규칙 생성, 상태 출력). 권한 필요 없음 |
+| `make lab-exit` | 연결, 송신 IP(전달 트래픽 포함), status 재확인, 차단표 외부 삭제 보고, 다른 상태 디렉터리 설정 거부, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 다른 출구 거부, 해제 전후 비교, connect 강제 종료(세 단계) 뒤 정리, 손 복구, 게이트웨이 스크립트 반복 실행과 down |
+| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 게이트웨이 키, 폐기한 피어, 송신 IP 불일치가 제한 시간 안에 BLOCKED로 끝나고 평문이 나가지 않는지 |
+
+추가 요구 사항: Rust(`cargo`, 검증 환경 1.100.1), `curl`, `dig`. 결과는 `.lab/results/exit-*.txt`에 남는다.
+
+| 파일 | 역할 |
+|---|---|
+| `client/src/main.rs` | 명령 처리, 상태 파일, 연결 검증 |
+| `client/src/config.rs` | 설정 해석과 검증 |
+| `client/src/plan.rs` | 부작용 없는 로직: 상태 전이, 차단표, resolv.conf 내용, 상태 출력 |
+| `client/src/net.rs` | nft, ip, WireGuard netlink, resolv.conf, 확인 서버 요청 |
+| `scripts/gateway.sh` | 게이트웨이 설정(실험망과 실서버 공용). `up`/`down` |
+| `lab/exit.sh` | M1 실험망 구성과 판정 |
+| `lab/exit_servers.py` | 실험망의 확인 서버, DNS, 바깥 인터페이스 캡처(표준 라이브러리만) |
+
+### 잠겼을 때의 복구 절차(앱 없이)
+
+앱이 비정상으로 끝나 네트워크가 막혔고 `homevpn disconnect`도 쓸 수 없을 때 root로 실행한다. `<state_dir>`는 설정의 값(예: `/var/lib/homevpn`), `<게이트웨이>`는 설정의 endpoint IPv4다. 없는 항목에서 나는 오류는 무시해도 된다.
+
+```
+ip -4 rule del pref 31999 to <게이트웨이> table main
+ip -4 rule del pref 32000 table main suppress_prefixlength 0
+ip -4 rule del pref 32001 not fwmark 18518 table 18518
+ip link del hv0
+cp <state_dir>/resolv.conf.original /etc/resolv.conf   # 파일이 있을 때만
+rm -r <state_dir>
+nft delete table inet homevpn
+```
+
+`make lab-exit`가 연결된 상태에서 이 명령만으로 연결 전 상태(경로, 규칙, nft, DNS)가 되는지 확인한다. 게이트웨이 쪽은 `scripts/gateway.sh down <설정 파일>`로 되돌린다.
