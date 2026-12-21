@@ -19,6 +19,10 @@ def poll(client, peer, limit_seconds=30.0):
             client.get_offer(session)
             result["last_ok_at"] = sent_at
         except ControlRejected as rejected:
+            if rejected.reason == "rate_limited":  # 폐기가 늦어져 빈도 제한에 먼저 걸리면 기다렸다 다시 묻는다
+                result["rate_limited"] = result.get("rate_limited", 0) + 1
+                time.sleep(1.0)
+                continue
             result.update(rejected_at=time.time(), reason=rejected.reason)
             break
         finally:
