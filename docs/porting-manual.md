@@ -45,12 +45,12 @@ flowchart LR
 | Python 패키지 | `aioice==0.10.2`, `pyroute2==0.9.8`(`uv.lock` 고정) | - |
 | uv | `uv sync --locked`가 되는 버전 | 0.14.0 |
 | Rust | `cargo`, edition 2021 | rustc·cargo 1.100.1 |
-| C 컴파일러 | `cc`. 클라이언트 의존성 ring을 빌드한다. `make doctor`는 확인하지 않는다 | GCC 11.5.0 |
+| C 컴파일러 | `cc`. 클라이언트 의존성 ring을 빌드한다 | GCC 11.5.0 |
 | 명령 | `ip`, `nft`, `ping`, `python3`, `make`, `bash`, `openssl`, `unshare`, `bc`, `uv`, `curl`, `dig`, `cargo` | nftables 1.0.9, iproute2 6.2.0, curl 7.76.1, dig 9.16.23 |
 | openssl | 제어 서버 관리 CLI와 루프백 TLS 시험은 3.0 이상(`-noenc`, `x509 -req -subj`) | 3.5.5 |
 | 권한 | 일반 사용자. root와 sudo 필요 없음 | - |
 
-`make doctor`가 위 명령, 사용자 네임스페이스, WireGuard 모듈, 가상환경을 확인한다.
+`make doctor`가 위 명령, 사용자 네임스페이스, WireGuard 모듈, 가상환경을 확인한다. 실서버 검증(4.9)에만 쓰는 `slirp4netns`는 없으면 FAIL이 아니라 WARN으로 알린다.
 
 ### 외부 클라이언트
 
@@ -329,7 +329,7 @@ sudo systemctl enable --now homevpn-gateway.service
 
 필요한 것:
 
-- 명령: `unshare`, `slirp4netns`(검증 환경 1.3.3), `curl`, `dig`, `openssl`, `ping`, `ss`, `pgrep`, `bc`, `python3`. `make doctor`는 `slirp4netns`를 확인하지 않는다.
+- 명령: `unshare`, `slirp4netns`(검증 환경 1.3.3), `curl`, `dig`, `openssl`, `ping`, `ss`, `pgrep`, `bc`, `python3`. `make doctor`가 `slirp4netns`를 확인한다(없으면 WARN).
 - 빌드한 클라이언트 `client/target/release/homevpn`(3장 6단계).
 - 클라이언트 개인키 파일. 공개키가 게이트웨이 `PEERS`에 `<공개키>,10.66.0.2/32`로 들어 있어야 한다. 네임스페이스 안의 `/run`은 비우므로 키는 `/run` 밖(예: 작업 폴더의 저장소 밖 경로)에 둔다.
 - 저장소 밖의 서버 값: 게이트웨이 공인 IPv4, 게이트웨이 공개키. 저장소에 넣지 않는다.
