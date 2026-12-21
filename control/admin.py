@@ -2,13 +2,18 @@
 
   init     --server-name 주소   사설 CA와 서버 인증서를 만든다
   approve  NAME ROLE CSR WG_PUBKEY --expect 지문 --out 인증서
-           기기가 보여 준 공개키 지문(--expect)과 CSR의 공개키가 같을 때만 서명하고 등록한다.
+           기기가 보여 준 공개키 지문(--expect)과 CSR의 공개키가 같을 때만 서명하고 등록한다(sign + register).
            기기 쪽 지문: openssl pkey -in device.key -pubout -outform DER | sha256sum
+  CA 키를 서버 밖에 둘 때는 승인을 둘로 나눈다:
+  sign     NAME CSR --expect 지문 --out 인증서     CA 키가 있는 곳에서. --dir에는 ca.key, ca.pem. DB를 쓰지 않는다
+  register NAME ROLE 인증서 WG_PUBKEY             서버에서. --dir의 ca.pem으로 인증서를 확인하고 지문을 등록한다
+  sign-server CSR --server-name 주소 --out 인증서  CA 키가 있는 곳에서 서버 인증서(CN=control)를 서명한다
   pair     CLIENT HOME
   revoke   NAME                 새 세션 발급을 멈추고 활성 세션을 끝낸다. 폐기 시각(epoch 초)을 출력한다
   list | stats                  stats는 DB의 세션 수만 보인다. 거부 수는 서버 메모리에 있어 서버의 /stats로 본다
 
-openssl 3.0 이상이 필요하다(-noenc, x509 -req -subj).
+init은 openssl 3.0 이상(-noenc)이 필요하다. sign, sign-server, register는 1.1.1에서도 된다(Windows의 Git 동봉 openssl).
+CSR의 주체는 CN=<이름>이어야 한다. 서명은 CSR의 주체가 CA가 정한 이름과 같을 때만 하고, 확장은 CA가 정한 것만 넣는다.
 """
 import argparse
 import hashlib
@@ -37,16 +42,74 @@ def public_key_sha256(csr_path):
     return hashlib.sha256(openssl("pkey", "-pubin", "-outform", "DER", input=public_pem)).hexdigest()
 
 
-def sign(directory, csr_path, common_name, extensions, out_path):
-    """CSR의 주체와 확장은 버리고 CA가 정한 이름과 확장으로 서명한다."""
-    with tempfile.NamedTemporaryFile("w", suffix=".ext") as extension_file:
-        extension_file.write(extensions)
-        extension_file.flush()
-        openssl("x509", "-req", "-in", csr_path, "-CA", f"{directory}/ca.pem", "-CAkey", f"{directory}/ca.key",
-                "-days", CERT_DAYS, "-set_serial", "0x" + secrets.token_hex(16), "-subj", f"/CN={common_name}",
-                "-extfile", extension_file.name, "-out", out_path)
-    with open(out_path) as certificate:
+def subject(kind, path):
+    """CSR(kind=req)이나 인증서(kind=x509)의 주체. 예: CN=cli"""
+    return openssl(kind, "-in", path, "-noout", "-subject", "-nameopt", "RFC2253").decode().strip().removeprefix("subject=")
+
+
+def certificate_sha256(path):
+    with open(path) as certificate:
         return hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read())).hexdigest()
+
+
+def sign(directory, csr_path, common_name, extensions, out_path):
+    """CSR의 주체가 CA가 정한 이름일 때만, CA가 정한 확장으로 서명한다(CSR이 요청한 확장은 x509 -req가 버린다).
+    주체를 덮어쓰는 x509 -subj는 openssl 1.1.1에 없어 대조로 대신한다."""
+    if subject("req", csr_path) != f"CN={common_name}":
+        raise SystemExit(f"CSR의 주체가 CN={common_name}이 아님: 서명하지 않음")
+    # Windows에서는 열린 임시 파일을 다른 프로세스가 열 수 없어 디렉터리를 쓴다.
+    with tempfile.TemporaryDirectory() as temporary:
+        extension_path = os.path.join(temporary, "extensions")
+        with open(extension_path, "w") as extension_file:
+            extension_file.write(extensions)
+        openssl("x509", "-req", "-in", csr_path, "-CA", f"{directory}/ca.pem", "-CAkey", f"{directory}/ca.key",
+                "-days", CERT_DAYS, "-set_serial", "0x" + secrets.token_hex(16),
+                "-extfile", extension_path, "-out", out_path)
+    return certificate_sha256(out_path)
+
+
+def server_extensions(server_name):
+    try:
+        ipaddress.ip_address(server_name)
+        alternative_name = f"IP:{server_name}"
+    except ValueError:
+        alternative_name = f"DNS:{server_name}"
+    return (f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            f"extendedKeyUsage=serverAuth\nsubjectAltName={alternative_name}\n")
+
+
+def sign_device(directory, name, csr_path, expected_fingerprint, out_path):
+    check_name(name)
+    if public_key_sha256(csr_path) != expected_fingerprint.lower().replace(":", ""):
+        raise SystemExit("CSR의 공개키가 확인한 지문과 다름: 승인하지 않음")
+    return sign(directory, csr_path, name, DEVICE_EXTENSIONS, out_path)
+
+
+def check_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):  # 인증서 주체에 그대로 들어간다
+        raise SystemExit("NAME은 영문자, 숫자, _, - 1~32자")
+
+
+def check_new_device(store, name, role):
+    if role not in ("client", "home"):
+        raise SystemExit("ROLE은 client 또는 home")
+    check_name(name)
+    if any(device["name"] == name for device in store.devices()):
+        raise SystemExit(f"이미 등록된 이름: {name}")
+
+
+def register(store, directory, name, role, certificate_path, wg_pubkey):
+    """CA 키 없이 등록한다. 이 CA가 서명한 기기 인증서이고 이름이 같을 때만 지문을 넣는다."""
+    check_new_device(store, name, role)
+    try:
+        openssl("verify", "-CAfile", f"{directory}/ca.pem", "-purpose", "sslclient", certificate_path)
+    except subprocess.CalledProcessError:
+        raise SystemExit("이 CA가 서명한 기기 인증서가 아님: 등록하지 않음") from None
+    if subject("x509", certificate_path) != f"CN={name}":
+        raise SystemExit(f"인증서의 주체가 CN={name}이 아님: 등록하지 않음")
+    fingerprint = certificate_sha256(certificate_path)
+    store.approve_device(name, role, fingerprint, wg_pubkey)
+    return fingerprint
 
 
 def init(directory, server_name):
@@ -59,14 +122,7 @@ def init(directory, server_name):
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
             "-keyout", f"{directory}/server.key", "-out", f"{directory}/server.csr", "-subj", "/CN=control")
-    try:
-        ipaddress.ip_address(server_name)
-        alternative_name = f"IP:{server_name}"
-    except ValueError:
-        alternative_name = f"DNS:{server_name}"
-    sign(directory, f"{directory}/server.csr", "control",
-         f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-         f"extendedKeyUsage=serverAuth\nsubjectAltName={alternative_name}\n", f"{directory}/server.pem")
+    sign(directory, f"{directory}/server.csr", "control", server_extensions(server_name), f"{directory}/server.pem")
     os.remove(f"{directory}/server.csr")
     Store(f"{directory}/control.db")
     # CA 키가 새면 임의 기기 인증서를 만들 수 있다(등록 대조로 거부되지만). DB에는 후보 주소가 있다.
@@ -85,6 +141,18 @@ def main():
         approve.add_argument(name)
     approve.add_argument("--expect", required=True, help="기기 화면에서 확인한 공개키 SHA-256")
     approve.add_argument("--out", required=True)
+    sign_command = commands.add_parser("sign")
+    sign_command.add_argument("name")
+    sign_command.add_argument("csr")
+    sign_command.add_argument("--expect", required=True, help="기기 화면에서 확인한 공개키 SHA-256")
+    sign_command.add_argument("--out", required=True)
+    register_command = commands.add_parser("register")
+    for name in ("name", "role", "certificate", "wg_pubkey"):
+        register_command.add_argument(name)
+    sign_server = commands.add_parser("sign-server")
+    sign_server.add_argument("csr")
+    sign_server.add_argument("--server-name", required=True)
+    sign_server.add_argument("--out", required=True)
     pair = commands.add_parser("pair")
     pair.add_argument("client")
     pair.add_argument("home")
@@ -97,6 +165,14 @@ def main():
     if args.command == "init":
         init(args.dir, args.server_name)
         return
+    # CA 키가 있는 곳의 명령은 DB를 만들지 않는다.
+    if args.command == "sign":
+        print(f"서명: {args.name}, 인증서 SHA-256 {sign_device(args.dir, args.name, args.csr, args.expect, args.out)}")
+        return
+    if args.command == "sign-server":
+        print(f"서버 인증서 서명: {args.server_name}, SHA-256 "
+              f"{sign(args.dir, args.csr, 'control', server_extensions(args.server_name), args.out)}")
+        return
     store = Store(f"{args.dir}/control.db")
     try:
         run(args, store)
@@ -106,17 +182,13 @@ def main():
 
 def run(args, store):
     if args.command == "approve":
-        if args.role not in ("client", "home"):
-            raise SystemExit("ROLE은 client 또는 home")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.name):  # 인증서 주체(-subj)에 그대로 들어간다
-            raise SystemExit("NAME은 영문자, 숫자, _, - 1~32자")
-        if any(device["name"] == args.name for device in store.devices()):
-            raise SystemExit(f"이미 등록된 이름: {args.name}")
-        if public_key_sha256(args.csr) != args.expect.lower().replace(":", ""):
-            raise SystemExit("CSR의 공개키가 확인한 지문과 다름: 승인하지 않음")
-        fingerprint = sign(args.dir, args.csr, args.name, DEVICE_EXTENSIONS, args.out)
-        store.approve_device(args.name, args.role, fingerprint, args.wg_pubkey)
+        check_new_device(store, args.name, args.role)
+        sign_device(args.dir, args.name, args.csr, args.expect, args.out)
+        fingerprint = register(store, args.dir, args.name, args.role, args.out, args.wg_pubkey)
         print(f"승인: {args.name} ({args.role}), 인증서 SHA-256 {fingerprint}")
+    elif args.command == "register":
+        fingerprint = register(store, args.dir, args.name, args.role, args.certificate, args.wg_pubkey)
+        print(f"등록: {args.name} ({args.role}), 인증서 SHA-256 {fingerprint}")
     elif args.command == "pair":
         store.approve_pair(args.client, args.home)
         print(f"쌍 승인: {args.client} ↔ {args.home}")

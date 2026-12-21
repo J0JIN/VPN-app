@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 
-from control.admin import init, public_key_sha256, sign, DEVICE_EXTENSIONS, openssl
+from control.admin import init, public_key_sha256, register, sign, sign_device, DEVICE_EXTENSIONS, openssl
 from control.client import ControlClient, ControlRejected
 import control.server
 from control.server import ControlServer, tls_context
@@ -20,11 +20,15 @@ OFFER = {"ufrag": "u", "pwd": "p", "candidates": ["candidate:1 1 UDP 2130706431 
 FAILED_TLS = (ssl.SSLError, ConnectionError, OSError)
 
 
-def make_key_and_csr(directory, name):
+def make_key_and_csr(directory, name, common_name=None):
     key, csr = f"{directory}/{name}.key", f"{directory}/{name}.csr"
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
-            "-keyout", key, "-out", csr, "-subj", f"/CN={name}")
+            "-keyout", key, "-out", csr, "-subj", f"/CN={common_name or name}")
     return key, csr
+
+
+def key_sha256(key):
+    return hashlib.sha256(openssl("pkey", "-in", key, "-pubout", "-outform", "DER")).hexdigest()
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl 명령 없음")
@@ -45,7 +49,7 @@ class ControlTlsTest(unittest.TestCase):
         cls.store.approve_pair("revoked", "home")
         cls.store.revoke_device("revoked")
         # CA가 서명했지만 등록하지 않은 인증서: CA 키가 유출돼 만든 인증서와 같은 처지다
-        _, csr = make_key_and_csr(directory, "unregistered")
+        _, csr = make_key_and_csr(directory, "unregistered", common_name="cli")
         sign(f"{directory}/server", csr, "cli", DEVICE_EXTENSIONS, f"{directory}/unregistered.pem")
         # CA와 무관한 자체 서명 인증서
         openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
@@ -223,6 +227,34 @@ class ControlTlsTest(unittest.TestCase):
             for connection in (holder, extra):
                 if connection:
                     connection.close()
+
+    def test_sign_refuses_csr_with_other_subject(self):
+        key, csr = make_key_and_csr(self.dir, "asks-other", common_name="home")
+        with self.assertRaises(SystemExit):
+            sign_device(f"{self.dir}/server", "asks-other", csr, key_sha256(key), f"{self.dir}/asks-other.pem")
+        self.assertFalse(os.path.exists(f"{self.dir}/asks-other.pem"))
+
+    def test_split_sign_and_register_without_ca_key(self):
+        """CA 키가 있는 곳에서 서명하고, CA 키가 없는 서버 쪽 디렉터리에서 ca.pem만으로 확인해 등록한다."""
+        key, csr = make_key_and_csr(self.dir, "split")
+        sign_device(f"{self.dir}/server", "split", csr, key_sha256(key), f"{self.dir}/split.pem")
+        server_side = f"{self.dir}/server-side"
+        os.makedirs(server_side, exist_ok=True)
+        shutil.copy(f"{self.dir}/server/ca.pem", server_side)
+        register(self.store, server_side, "split", "client", f"{self.dir}/split.pem", "E" * 43 + "=")
+        self.store.approve_pair("split", "home")
+        self.assertEqual(self.client("split").open_session("home")["peer"], "home")
+
+    def test_register_refuses_other_ca_name_mismatch_and_server_certificate(self):
+        key, csr = make_key_and_csr(self.dir, "stranger")
+        sign_device(f"{self.dir}/fake", "stranger", csr, key_sha256(key), f"{self.dir}/stranger.pem")
+        cases = (("stranger", f"{self.dir}/stranger.pem"),  # 다른 CA
+                 ("not-cli", f"{self.dir}/cli.pem"),  # 인증서의 이름과 다름
+                 ("control", f"{self.dir}/server/server.pem"))  # 기기용이 아닌 서버 인증서
+        for name, certificate in cases:
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                register(self.store, f"{self.dir}/server", name, "client", certificate, "F" * 43 + "=")
+            self.assertNotIn(name, [device["name"] for device in self.store.devices()])
 
     def test_csr_fingerprint_matches_device_key(self):
         key, csr = make_key_and_csr(self.dir, "check")
