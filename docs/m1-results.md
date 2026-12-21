@@ -290,7 +290,7 @@ MTU: 터널(1420)에서 DF 1420바이트 ICMP가 게이트웨이 터널 주소�
 
 ### 서버에서 한 변경과 되돌리는 명령
 
-되돌리는 명령은 [porting-manual.md](porting-manual.md) 4.10에 있다. 바꾼 것: `python3-pyroute2` 설치(apt), `/etc/homevpn-gateway/`(키, 설정), `/usr/local/lib/homevpn-gateway/gateway.sh`, `/etc/systemd/system/homevpn-gateway.service`(enabled), `/var/lib/homevpn-gateway/`(ip_forward 원래 값 0), 실행 중인 wg0·nft 표·ip_forward=1. sshd, 사용자, ufw, Lightsail 방화벽은 바꾸지 않았다.
+되돌리는 명령은 [porting-manual.md](porting-manual.md) 4.11에 있다. 바꾼 것: `python3-pyroute2` 설치(apt), `/etc/homevpn-gateway/`(키, 설정), `/usr/local/lib/homevpn-gateway/gateway.sh`, `/etc/systemd/system/homevpn-gateway.service`(enabled), `/var/lib/homevpn-gateway/`(ip_forward 원래 값 0), 실행 중인 wg0·nft 표·ip_forward=1. sshd, 사용자, ufw, Lightsail 방화벽은 바꾸지 않았다.
 
 ### 배포 절차
 
