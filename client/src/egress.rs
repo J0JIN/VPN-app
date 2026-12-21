@@ -2,19 +2,24 @@
 
 use crate::config::Exit;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::Duration;
 
 /// 확인 서버가 본문으로 돌려주는 출발지 IP. 터널이 기본 경로이므로 터널 안으로 나간다.
 /// 연결과 읽기에 각각 timeout까지 쓴다. 응답이 조금씩 오면 읽기 호출마다 다시 기다리므로 합계가 조금 넘을 수 있다.
 pub fn egress_ip(exit: &Exit, timeout: Duration) -> Result<Ipv4Addr, String> {
-    let mut stream = TcpStream::connect_timeout(&exit.egress_check.into(), timeout)
+    egress_ip_at(exit.egress_check, timeout)
+}
+
+/// 확인 서버(check)가 본 이 기기의 출발지 IP. 경로는 라우팅이 정한다.
+pub fn egress_ip_at(check: SocketAddrV4, timeout: Duration) -> Result<Ipv4Addr, String> {
+    let mut stream = TcpStream::connect_timeout(&check.into(), timeout)
         .map_err(|error| format!("확인 서버 연결 실패: {error}"))?;
     stream
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|error| format!("확인 서버 시간 제한 설정 실패: {error}"))?;
-    let request = format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", exit.egress_check.ip());
+    let request = format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", check.ip());
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("확인 서버 요청 실패: {error}"))?;

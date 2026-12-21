@@ -42,6 +42,14 @@ pub struct Session {
     pub peer_wg_pubkey: String,
 }
 
+/// `GET /peers/<이름>`: 쌍이 승인돼 있을 때의 응답. 세션을 만들지 않는다.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PeerStatus {
+    pub peer_wg_pubkey: String,
+    /// 활성 세션. 상대가 새 연결 시도를 시작하면 바뀐다.
+    pub session: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub ufrag: String,
@@ -133,14 +141,21 @@ impl ControlClient {
         })
     }
 
-    pub fn open_session(&self, peer: &str) -> Result<Session, ControlError> {
+    /// fresh면 활성 세션을 버리고 새 세션을 받는다(연결 시도마다 새 세션을 쓰는 쪽).
+    pub fn open_session(&self, peer: &str, fresh: bool) -> Result<Session, ControlError> {
         let value = self.request(
             "POST",
             "/sessions",
-            Some(&serde_json::json!({ "peer": peer })),
+            Some(&serde_json::json!({ "peer": peer, "fresh": fresh })),
         )?;
         serde_json::from_value(value)
             .map_err(|_| ControlError::Unreachable("세션 응답 형식이 다름".into()))
+    }
+
+    pub fn peer_status(&self, peer: &str) -> Result<PeerStatus, ControlError> {
+        let value = self.request("GET", &format!("/peers/{peer}"), None)?;
+        serde_json::from_value(value)
+            .map_err(|_| ControlError::Unreachable("상대 조회 응답 형식이 다름".into()))
     }
 
     pub fn put_offer(&self, session: &str, offer: &Offer) -> Result<(), ControlError> {

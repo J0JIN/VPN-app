@@ -7,6 +7,8 @@
 //! 설정 파일은 HOMEVPN_CONFIG(기본 /etc/homevpn/config.json)에서 읽는다.
 //! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
+#[cfg(target_os = "linux")]
+mod agent;
 mod config;
 mod egress;
 // 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
@@ -22,6 +24,8 @@ mod net;
 #[cfg(target_os = "linux")]
 mod peer;
 mod plan;
+#[cfg(target_os = "linux")]
+mod signals;
 
 use config::{Config, Exit};
 use plan::{Event, Saved, State};
@@ -390,6 +394,9 @@ fn main() -> ExitCode {
             // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
             #[cfg(target_os = "linux")]
             ["peer", rest @ ..] => peer::run(rest),
+            // 집 PC의 Home Agent. 설정은 HOMEVPN_AGENT_CONFIG(기본 /etc/homevpn/agent.json).
+            #[cfg(target_os = "linux")]
+            ["agent"] => agent::run(),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),

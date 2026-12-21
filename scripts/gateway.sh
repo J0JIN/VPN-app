@@ -14,6 +14,8 @@
 #   BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
 #   PYTHON=python3                       pyroute2가 있는 파이썬(wg 명령 없이 키를 설정한다)
 #   STATE_DIR=/var/lib/homevpn-gateway   ip_forward 원래 값을 남기는 곳
+#   EGRESS_CHECK_PORT=8080               선택. 송신 IP 확인 엔드포인트(egress_check.py)의 TCP 포트.
+#                                        터널에서 터널 주소로 오는 것만 받고, 다른 인터페이스에서 터널 주소로 오면 막는다
 set -eu
 ACTION=${1:?사용법: gateway.sh up|down <설정 파일>}
 CONFIG=${2:?사용법: gateway.sh up|down <설정 파일>}
@@ -51,6 +53,12 @@ mkdir -p "$STATE_DIR"
 
 # 필터와 주소 변환을 터널보다 먼저, 전달은 맨 마지막에 켠다. 중간에 실패해도 필터 없는 전달이 남지 않는다.
 blocked=$(echo $BLOCKED_DESTINATIONS | tr ' ' ',')
+egress_check_rules=
+if [ -n "${EGRESS_CHECK_PORT:-}" ]; then
+  # 약한 호스트 모델이라 바깥 인터페이스로 터널 주소를 겨냥해 와도 받아들이므로, 터널 주소는 터널에서 온 것만 받는다.
+  egress_check_rules="iifname \"$WG_INTERFACE\" ip daddr ${TUNNEL_ADDRESS%/*} tcp dport $EGRESS_CHECK_PORT accept
+    iifname != \"$WG_INTERFACE\" ip daddr ${TUNNEL_ADDRESS%/*} drop"
+fi
 # 같은 이름의 표를 한 트랜잭션 안에서 지우고 다시 만든다. 게이트웨이 자신이 내보내는 트래픽(output)은 건드리지 않는다.
 nft -f - << EOF
 add table inet $TABLE
@@ -59,8 +67,9 @@ table inet $TABLE {
   set blocked_destinations { type ipv4_addr; flags interval; elements = { $blocked } }
   chain input {
     type filter hook input priority 0; policy accept;
-    # 터널에서 게이트웨이 자신으로는 터널 확인용 ping만 받는다(SSH 등 관리 포트 차단).
+    # 터널에서 게이트웨이 자신으로는 터널 확인용 ping과 송신 IP 확인만 받는다(SSH 등 관리 포트 차단).
     iifname "$WG_INTERFACE" icmp type echo-request accept
+    $egress_check_rules
     iifname "$WG_INTERFACE" drop
   }
   chain forward {
