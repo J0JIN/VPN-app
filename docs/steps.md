@@ -126,3 +126,4 @@ PR #1로 `main`에 병합됐다(2026-12-21). 결과는 `docs/m0-results.md`.
 ## M2 진행 기록
 
 - 2026-12-21 3번 1항 제어 서버: 표준 라이브러리로 구현했다(계획서의 FastAPI 대신). TLS 1.3 상호 인증, SQLite. 실험망에서 `make lab-control`이 3회 합격했고, A07의 거부 경우는 `make test`에 들어 있다. 결과와 실서버 배포 전에 남은 일은 [m2-control-results.md](m2-control-results.md). 남은 2~8항은 그대로다.
+- 2026-12-22 집 직접 연결 ①(Rust 피어): 사용자 결정으로 어댑터와 Home Agent는 처음부터 Rust다. rtc-ice(ICE)와 rustls(제어 서버 TLS)로 만든 실험용 피어가 `make lab-rust`(fixed, control 3회, blocked)를 모두 통과했고, `make lab-measure-rust`에서 TCP 959.7~998.9Mbit/s(Python 어댑터 184.5~192.8)를 냈다. 결과는 [m2-home-results.md](m2-home-results.md). 남은 것: ② Home Agent(2·3항), ③ 클라이언트 `connect home`(4~6항), 7·8항.
