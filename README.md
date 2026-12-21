@@ -4,6 +4,8 @@
 
 현재 상태: **M0(기술 실험) 완료**([결과](docs/m0-results.md)). **M1(서울 서버 출구)은 격리 실험망까지 구현·검증**([결과](docs/m1-results.md)). 실서버 연결, 실제 호스트 적용, 집 모드, 중계는 아직 없다.
 
+사용법은 [docs/usage.md](docs/usage.md), 새 환경에 설치·배포하는 순서는 [docs/porting-manual.md](docs/porting-manual.md)에 있다.
+
 ## M0 실험
 
 서로 다른 NAT 뒤의 두 기기가 ICE로 검증한 UDP 경로 위에서 WireGuard 터널을 맺을 수 있는지 확인한다.
