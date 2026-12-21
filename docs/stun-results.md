@@ -5,9 +5,10 @@
 ## 결론
 
 - `scripts/stun_responder.py`: 표준 라이브러리로 쓴 응답기(76줄). RFC 5389 Binding 요청에 `XOR-MAPPED-ADDRESS` 하나만 담은 32바이트 응답을 보낸다. 그 밖의 데이터그램은 버린다.
-- 실험망의 STUN을 이 응답기와 nft 규칙으로 바꾼 `make lab-stun`(lab-rust 5회 + lab-agent 3회)이 모두 합격했다. 후보 교환은 `lab/server.py`가 그대로 맡는다.
+- 실험망의 STUN을 이 응답기와 nft 규칙으로 바꾼 `make lab-stun`(lab-rust 5회, lab-agent 3회, lab-home 1회)이 모두 합격했다. 후보 교환은 `lab/server.py`가 그대로 맡는다.
   - Rust 피어는 NAT 뒤에서 이 응답기로 srflx 후보를 얻었다. 양쪽 모두 상대의 srflx 후보(203.0.113.10/20)로 연결됐다.
   - Home Agent는 이 응답기로 얻은 자기 공인 주소(srflx 203.0.113.20)를 터널 차단 목록에 넣었다.
+  - `connect home`(lab-home)도 이 응답기로 집에 직접 연결했다. Agent 쪽 경로는 상대의 srflx 후보였다.
 - 출발지별 nft 제한을 격리 네임스페이스에서 쟀다. 한 출발지가 50개를 몰아서 보내면 10개에 응답했다. 1.2초 뒤 다시 50개를 보내면 7개에 응답했다.
 
 ## 구성
@@ -55,11 +56,12 @@ Lightsail 방화벽의 UDP 3478도 닫는다. 응답기는 데이터를 남기�
 
 | 항목 | 방법 | 결과 |
 |---|---|---|
-| 단위 시험 `tests/test_stun_responder.py` 5개 | `make test`(57개, 리뷰 반영 뒤 같은 수) | 통과. 응답이 32바이트이고 RFC 5389대로 풀면 요청자 주소와 포트가 나온다. 속성이 붙은 요청에는 속성 없이 답한다. 짧음, 응답, 지시, RFC 3489, 길이 필드 불일치(큼, 작음), 4바이트 정렬 아님, STUN 아님에는 답하지 않는다. 전체 상한이 동작한다. 실제 소켓에서 STUN 아닌 것과, 잘린 크기에 길이 필드를 맞춘 긴 요청에는 답하지 않고 Binding에는 답한다 |
+| 단위 시험 `tests/test_stun_responder.py` 5개 | `make test`(57개, 리뷰 반영과 main 병합 뒤 같은 수) | 통과. 응답이 32바이트이고 RFC 5389대로 풀면 요청자 주소와 포트가 나온다. 속성이 붙은 요청에는 속성 없이 답한다. 짧음, 응답, 지시, RFC 3489, 길이 필드 불일치(큼, 작음), 4바이트 정렬 아님, STUN 아님에는 답하지 않는다. 전체 상한이 동작한다. 실제 소켓에서 STUN 아닌 것과, 잘린 크기에 길이 필드를 맞춘 긴 요청에는 답하지 않고 Binding에는 답한다 |
 | `make lab-stun` | 실험망 `pub`에서 `stun-firewall.nft`를 걸고 응답기를 띄운다. `lab.server --no-stun`이 후보 교환만 맡는다 | lab-rust(fixed, control 3회, blocked)와 lab-agent 3회(통과 36, 실패 0) 모두 합격. control에서 새 판정 "STUN 응답기로 얻은 srflx 후보로 연결"이 통과했다(NAT 뒤라 srflx는 이 응답기에서만 나온다) |
 | lab-agent의 새 판정 | "Agent가 STUN으로 얻은 자기 공인 주소(srflx 203.0.113.20)를 막음". 전에는 값만 적었다 | 기존 STUN(`lab.server`)과 응답기 양쪽에서 통과 |
 | nft 출발지별 제한 | Target PC의 격리 네임스페이스(`unshare -rn`)의 lo에서 nft 파일을 걸고 한 출발지로 Binding 50개 | 응답 10개. 1.2초 뒤 다시 50개를 보내면 7개. 다시 읽기(`nft -f` 두 번)에서 표 하나만 남음 |
-| 기존 실험망 | `make lab-fixed`, `lab-direct`, `lab-blocked`, `lab-control`, `lab-rust`, `lab-agent`, `make client-check` | 모두 합격 |
+| 기존 실험망 | main `d6c4991` 병합 뒤 `make lab-fixed`, `lab-direct`, `lab-blocked`, `lab-control`, `lab-rust`, `lab-agent`, `lab-home`, `lab-home-blocked`, `make client-check` | 모두 합격 |
+| 잘린 긴 요청 시험이 결함을 잡는지 | 고치기 전 코드(`recvfrom(548)`)로 같은 소켓 시험을 돌림 | 실패(잘린 요청에 답함). 고친 코드는 통과 |
 | 유닛 파일 | Target PC(Rocky 9)의 `systemd-analyze verify` | 서버에 없는 경로(`/opt/homevpn-stun`) 말고는 경고 없음. Ubuntu 24.04의 systemd로는 확인하지 못했다(서버 설치 때 확인) |
 
 실행하지 못한 것:
@@ -73,7 +75,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다. 응답기는 데이터를 남기�
 
 - Home Agent: 설정 파일의 `stun_server`(`IPv4:포트`)가 이미 있다(`client/src/agent.rs`). 서울 서버의 공인 IP와 3478을 넣는다.
 - `homevpn peer`(실험용 피어): 별도 STUN 설정이 없다. `--server` 주소의 3478 고정이다(`client/src/peer.rs`의 `STUN_PORT`). 실서버에서는 `--server`가 STUN 서버를 가리켜야 한다.
-- 노트북 쪽 `connect home`은 m2-home-direct가 만든다. 그 설정에 STUN 주소 항목이 있는지는 그 브랜치에서 확인할 일이다.
+- 노트북 쪽 `connect home`: 설정의 `stun_server`가 있다(`client/src/home.rs`, `lab/home.sh`). 킬 스위치가 이 주소로 가는 STUN만 허용한다.
 
 ## 매뉴얼에 넣을 내용
 
@@ -83,5 +85,5 @@ Lightsail 방화벽의 UDP 3478도 닫는다. 응답기는 데이터를 남기�
   - 설치, 갱신, 되돌리기는 위 절을 옮긴다.
   - "실서버용 STUN 서버: 아직 없다"는 설치 뒤 지운다.
   - 용어표의 STUN 서버 행에 실서버는 `scripts/stun_responder.py`라고 적는다.
-- `docs/usage.md`: Home Agent 설정의 `stun_server`에 서울 서버의 공인 IP와 3478을 넣는다. 설치 뒤 "실서버용 STUN 서버가 아직 없다"를 지운다.
+- `docs/usage.md`: Home Agent 설정과 `connect home` 설정의 `stun_server`에 서울 서버의 공인 IP와 3478을 넣는다. 설치 뒤 "실서버용 STUN 서버가 아직 없다"를 지운다.
 - 점검: `systemctl is-active homevpn-stun`, `sudo nft list table inet homevpn_stun`(counter가 출발지별 제한으로 버린 수). 표가 없으면 누가 `nftables.service`를 시작해 ruleset이 비워진 것이다(`PartOf`는 start를 전파하지 않는다). `sudo systemctl reload homevpn-stun`으로 다시 건다.
