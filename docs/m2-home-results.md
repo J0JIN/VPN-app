@@ -332,16 +332,9 @@ push 전에 분리된 맥락의 리뷰 에이전트로 브랜치 범위(`origin/
 
 판단: Critical은 없다. High 1건은 반영했다.
 
-### 매뉴얼에 넣을 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`에 들어갈 내용이다(그 문서는 docs-manual 작업이 고친다).
-
-- 제어 서버 API 변경 두 가지(위 표). 실서버 제어 서버를 이 버전으로 올려야 Home Agent가 동작한다.
-- Home Agent 실행: `HOMEVPN_AGENT_CONFIG=/etc/homevpn/agent.json homevpn agent`(root 필요: nft, 인터페이스, `ip_forward`). SIGTERM으로 끝내면 만든 것을 되돌린다. 상태는 `status_file`의 JSON.
-- 설정 항목: `peer`(클라이언트 기기 이름), `peer_public_key`(관리자가 확인한 클라이언트 WireGuard 공개키), `peer_tunnel_address`, `private_key_file`, `interface`(Agent가 새로 만들 이름. 이미 있는 이름은 거부), `tunnel_address`(주소/길이, 피어 주소가 그 대역 안), `listen_port`, `wan_interface`, `blocked_destinations`(늘 막는 대역에 더할 것. 집 LAN이 사설 대역이 아니면 여기에 적는다), `control_server`, `control_certificate`, `control_key`, `control_ca`, `stun_server`, `diagnostic_port`, `status_file`, 선택 항목 `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60).
-- 기기 등록: home 역할로 등록하고(`control.admin approve <이름> home ...`), 클라이언트와 쌍을 승인한다(`pair`). 클라이언트를 폐기하면 2초 안팎에 터널이 끊긴다.
-- 막힌 시도 보기: `nft list table inet homevpn_agent`의 카운터.
-- 손으로 정리(Agent가 SIGKILL로 죽은 뒤): `nft delete table inet homevpn_agent`, `ip link del <interface>`, `sysctl -w net.ipv4.ip_forward=<상태 디렉터리의 ip_forward.original 값>`, 표시 파일 두 개(`ip_forward.original`, `interface.created`) 삭제.
+제어 서버 API 변경, Agent 실행·설정 항목·기기 등록·막힌 시도 보기·손 정리는 [porting-manual.md](porting-manual.md) 7장(7.3~7.7)과 [home-agent-install.md](home-agent-install.md)로 옮겼다. 사용법은 [usage.md](usage.md)의 "집 PC의 Home Agent".
 
 ### 되돌리는 방법
 
@@ -505,39 +498,9 @@ push 전에 분리된 맥락의 리뷰 에이전트로 이 PR의 변경(`d8dd849
 
 판단: Critical은 없다. Middle 4건과 Low 3건을 반영했다. 그 뒤 실서버 제어 서버의 연결 제한에 맞춰 상대 후보 조회 간격을 0.5초로 늘렸다(리뷰 범위 밖, 병합한 main의 배포 문서를 보고 고침).
 
-### 매뉴얼에 넣을 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`에 들어갈 내용이다.
-
-- 명령: `homevpn connect <집 이름> [--path direct]`. 앞에서 계속 돈다(끝내려면 `homevpn disconnect`). `--path`는 지금 `direct`만 받는다. 클라우드 출구에도 `--path direct`를 붙일 수 있다(같은 동작).
-- 설정 `homes.<이름>`(선택 섹션. `exits`와 이름이 겹치면 거부. 둘 다 비면 거부):
-
-| 항목 | 뜻 |
-|---|---|
-| `peer` | 제어 서버에 등록된 Home Agent의 기기 이름 |
-| `public_key` | Home Agent의 WireGuard 공개키(관리자가 확인한 값). 제어 서버가 다른 값을 주면 연결하지 않는다 |
-| `tunnel_address` | 이 기기의 터널 주소(`IPv4/길이`). Agent 설정의 `peer_tunnel_address`와 같은 주소 |
-| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트에 쓴다 |
-| `diagnostic_port` | Agent의 진단 포트(Agent 설정과 같게) |
-| `dns` | 연결 중 쓸 DNS(IPv4 1개 이상). 집 LAN과 사설 대역은 Agent가 막으므로 공용 DNS |
-| `reach_check` | 필수. 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(`IPv4:포트`) |
-| `control_server`, `control_certificate`, `control_key`, `control_ca` | 제어 서버 주소와 이 기기의 인증서·키, 사설 CA |
-| `stun_server` | STUN 서버(`IPv4:포트`) |
-
-- 클라우드 출구 설정 `exits.<이름>.reach_check`(선택): 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상. 게이트웨이의 터널 안 엔드포인트(`10.66.0.1:8080`)를 쓸 때 넣기를 권한다. 엔드포인트는 게이트웨이 자신이 답해 전달 고장을 잡지 못한다. 확인 범위: 연결 때 한 번, TCP 연결 성립만. 대상이 막혀 있으면 BLOCKED가 된다.
-- 오류 문구와 확인할 것:
-
-| 오류 | 볼 것 |
-|---|---|
-| `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent), 대상이 그 포트를 듣는지 |
-| `ICE 연결성 검사 시간 초과` | 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계 필요), Agent가 떠 있는지 |
-| `Home Agent 응답 없음(후보 교환 시간 초과)` | Agent가 떠 있고 WAITING인지, 쌍 승인 |
-| `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 값 |
-| `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지 |
-| `경로 단절(ICE 동의 확인 실패)` | 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 connect |
-| status의 `연결 프로세스 없음` | 연결 프로세스가 죽음. 다시 connect하거나 disconnect |
-
-- 손으로 정리(연결 프로세스와 함께 앱이 없을 때): 클라우드 출구의 손 복구 명령에서 게이트웨이 주소 자리에 `state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 상태 디렉터리의 `connect.pid`도 지운다.
+`connect <집 이름> [--path direct]`, `homes`·`reach_check` 설정, 오류 문구, 손 정리는 [usage.md](usage.md)의 "설정 파일", "명령", "문제 해결"로, 클라이언트 설치와 Agent 설정의 짝은 [porting-manual.md](porting-manual.md) 5장으로 옮겼다.
 
 ### 되돌리는 방법
 
