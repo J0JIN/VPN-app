@@ -348,6 +348,14 @@ else
   block_gateway delete
   blocked_case wrong-gateway-key wrongkey "핸드셰이크 시간 초과"
   blocked_case wrong-egress wrongegress "송신 IP 불일치"
+  # 피어를 설정에서 빼고 게이트웨이를 다시 올리면 그 기기는 더 연결되지 않아야 한다(기기 폐기).
+  sed 's/^PEERS=.*/PEERS=""/' $R/gateway.conf > $R/gateway-revoked.conf
+  ip netns exec gw bash scripts/gateway.sh up $R/gateway-revoked.conf
+  blocked_case revoked-peer seoul "핸드셰이크 시간 초과"
+  ip netns exec gw bash scripts/gateway.sh up $R/gateway.conf
+  hv connect seoul; rc=$?
+  check "revoked-peer: 피어를 되돌려 다시 올리면 CONNECTED" test $rc = 0
+  hv disconnect
 fi
 
 check "로그, 상태 파일, 상태 출력에 개인키 없음" fails grep -rqF "$(cat $R/client.key)" $R/cli.log $R/status-last.json $RESULTS

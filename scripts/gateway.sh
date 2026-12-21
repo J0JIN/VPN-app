@@ -35,7 +35,10 @@ mkdir -p "$STATE_DIR"
 # 원래 값은 처음 올릴 때만 남긴다. 다시 올릴 때 덮으면 우리가 켠 값을 원래 값으로 착각한다.
 [ -f "$STATE_DIR/ip_forward" ] || sysctl -n net.ipv4.ip_forward > "$STATE_DIR/ip_forward"
 
-ip link show dev "$WG_INTERFACE" > /dev/null 2>&1 || ip link add "$WG_INTERFACE" type wireguard
+# 인터페이스를 새로 만들어 PEERS에 있는 피어만 남긴다. 설정에서 뺀 피어(폐기한 기기)가 남으면 안 된다.
+# 대가로 다시 올릴 때 연결이 잠깐 끊긴다.
+if ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then ip link del "$WG_INTERFACE"; fi
+ip link add "$WG_INTERFACE" type wireguard
 "$PYTHON" - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
 import sys
 from pyroute2 import WireGuard
