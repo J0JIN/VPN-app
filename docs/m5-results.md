@@ -1,0 +1,146 @@
+# M5 Windows 클라이언트: 설계와 진행 기록
+
+기준일: 2026-12-22. 첫 목표는 M1과 같은 기능의 Windows판이다. `homevpn connect <출구>`, `status --json`, `disconnect`로 서울 서버 출구에 연결한다. 집 모드, Tauri UI, 설치 프로그램은 이번 범위가 아니다.
+
+표기: **[확인]** 공식 문서·소스·실행으로 확인함, **[추정]** 확인하지 않음.
+
+## 확정된 결정 (사용자, 2026-12-22)
+
+| 항목 | 결정 |
+|---|---|
+| 터널 | WireGuardNT(`wireguard.dll`)를 직접 쓴다. 공식 WireGuard 앱과 embeddable `tunnel.dll`은 쓰지 않는다 |
+| 차단(누수 방지) | WFP(Windows Filtering Platform) 영구 필터. 프로세스가 죽어도, 재부팅 뒤에도 차단이 남는다. `disconnect`가 앱의 provider에 속한 필터만 지운다 |
+| 차단 예외 | 앱 프로세스가 게이트웨이로 보내는 WireGuard UDP, 루프백, 터널 인터페이스의 IPv4, 터널 DNS(53), DHCPv4·DHCPv6, NDP |
+| 연결 중 내부망 | 차단한다. 집 PC SSH를 포함한 사설 대역은 연결 중에 닿지 않는다 |
+| 프로세스 구조 | 관리자 권한의 상주 프로세스가 어댑터를 쥐고, CLI는 이름 있는 파이프로 명령한다. Windows 서비스 등록은 W4에서 한다 |
+| 첫 시험 환경 | 이 PC 안의 Oracle VirtualBox 가상 머신. 이 PC의 방화벽·경로·DNS를 바꾸는 실행은 하지 않는다 |
+| 추가 승인 | `windows-sys` 0.101, `wireguard.dll` 1.1(수정 없이 함께 배포), `windows-service` 0.8.1(W4). 이 밖의 추가는 다시 승인받는다 |
+
+## 설계 요약
+
+### 터널: WireGuardNT
+
+- 배포본: `wireguard-nt-1.1.zip`(download.wireguard.com). 소스는 GPLv2다. zip 안의 서명된 `wireguard.dll`은 별도 라이선스로, `wireguard.h`의 API만 쓰는 소프트웨어와 함께라면 수정하지 않은 채 재배포할 수 있다 **[확인]**.
+- 키는 `WireGuardSetConfiguration`으로 드라이버에 넘긴다. 개인키 파일은 `%ProgramData%\HomeVPN`에 SYSTEM과 Administrators만 읽을 수 있게 둔다.
+- 피어별 `LastHandshake`를 읽을 수 있다 **[확인]**. M1의 "핸드셰이크 → 터널 응답 → 송신 IP" 검증 순서를 그대로 쓴다.
+- `WireGuardCloseAdapter`는 `WireGuardCreateAdapter`로 만든 어댑터를 제거하고, 소켓은 어댑터 상태를 up으로 바꾼 프로세스의 소유다 **[확인]**. 그래서 어댑터를 쥘 상주 프로세스가 필요하다. 프로세스가 비정상으로 끝났을 때 어댑터가 어떻게 되는지는 문서에 없다. W2·W3 시험에서 확인한다.
+- 경로 루프: WireGuardNT가 경로표를 감시해 자기 자신으로 되돌아가지 않는 경로로 보낸다(`IP_PKTINFO`) **[확인: wireguard-windows `docs/netquirk.md`]**. 그래서 Linux의 게이트웨이 주소 규칙(31999)에 해당하는 항목은 두지 않는다.
+- 라이브러리 바인딩: `wireguard-nt` 크레이트(0.5.0, 마지막 릴리스 2024-08, `windows-sys` 0.59 중복)는 쓰지 않는다. `wireguard.h`에서 필요한 함수만 `windows-sys`로 직접 불러 쓴다. 암호화는 드라이버가 한다.
+- `wireguard.dll`은 저장소에 커밋하지 않는다. DLL을 쓰는 PR에서 스크립트가 공식 URL에서 zip을 받아, 아래의 고정 sha256과 서명자(WireGuard LLC)를 확인한 뒤 실행 파일 옆에 둔다.
+
+### 차단: WFP 영구 필터
+
+- Windows 방화벽 규칙으로는 "이것 말고 전부 차단"을 표현하기 어려워 WFP를 직접 쓴다.
+- 공식 앱의 차단은 dynamic 세션이라(`FWPM_SESSION_FLAG_DYNAMIC`) 프로세스가 끝나면 사라진다 **[확인: wireguard-windows `tunnel/firewall/blocker.go`]**. 요구사항(죽어도 차단 유지)에 맞지 않는다.
+- 앱 전용 provider·sublayer GUID 아래 `FWPM_FILTER_FLAG_PERSISTENT` 필터를 둔다. 영구 필터는 BFE를 멈췄다 다시 시작해도, 재부팅 뒤에도 남는다 **[확인: Microsoft Learn]**.
+- 재부팅 직후 BFE가 뜨기 전까지는 필터가 적용되지 않는 공백이 있다. 이 공백은 `BOOTTIME` 플래그로 막을 수 있지만, `PERSISTENT`와 함께 쓸 수 없다 **[확인]**. 그래서 이 공백은 감수한다 **[추정]**.
+- 허용 규칙의 모양은 공식 앱을 따른다: 서비스 자신, 루프백, 터널 인터페이스, DHCP, NDP, 지정 DNS. 나머지 IPv4·IPv6는 모두 차단한다.
+
+### 경로와 DNS
+
+- 터널 인터페이스에 `0.0.0.0/1`, `128.0.0.0/1`을 둔다.
+- DNS는 터널 어댑터에만 `SetInterfaceDnsSettings`(Windows 10 Build 19041 이상 **[확인]**)로 넣는다. 다른 어댑터로 가는 DNS와 스마트 다중 홈 이름 확인은 WFP의 53번 포트 차단이 막는다. 다른 어댑터의 DNS 설정을 바꾸지 않으므로 Linux의 resolv.conf처럼 원본을 저장했다 되돌릴 일이 없다.
+- IPv6는 터널에 싣지 않고 WFP로 전부 차단한다.
+
+### 권한과 상태
+
+- 어댑터 생성, WFP, 경로 변경에는 관리자 권한이 필요하다.
+- 설정, 상태, 키는 `%ProgramData%\HomeVPN`에 둔다.
+- `disconnect`는 상주 프로세스 없이도 앱의 provider 필터를 지울 수 있게 한다(손 복구 경로).
+
+## 코드 구조 (W1에서 반영)
+
+- `client/src/platform/linux.rs`(이전 `net.rs`)와 `client/src/platform/windows.rs`를 `#[cfg_attr(..., path = ...)] mod net;`으로 고른다. 모듈 이름이 `net`으로 남아 `ice.rs`, `peer.rs`의 `crate::net` 호출을 고치지 않는다.
+- 상태 파일을 쓰는 부분(0700 디렉터리, 0600 파일, fsync)은 `std::os::unix`를 쓰므로 `platform/linux.rs`의 `write_private_durable`로 옮겼다.
+- `plan.rs`의 nft 차단표와 Linux 상수(`INTERFACE`, `FWMARK`, `NFT_TABLE`, 규칙 우선순위)는 `cfg(target_os = "linux")`로 가렸다. 내용과 위치는 그대로다.
+- 집 직접 연결 모듈(`ice`, `peer`, `control`)과 그 의존성(`bytes`, `libc`, `rtc-*`, `rustls`, `sansio`, `wireguard-uapi`)은 Linux에서만 빌드한다. 모듈 선언과 `Cargo.toml`만 바꿨고 모듈 내용은 그대로다. `Cargo.lock`은 바뀌지 않았다.
+- Windows 빌드의 `connect`, `status`, `disconnect`(와 `peer`)는 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 낸다.
+- 앞으로 Windows 시스템 적용 코드는 `platform/windows/` 아래에 둔다(터널, 방화벽, 경로, DNS). OS 호출은 `platform/` 밖에 두지 않는다.
+
+### W1 검증 (2026-12-22)
+
+| 기기 | 명령 | 결과 |
+|---|---|---|
+| 이 PC | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | 통과. 단위 테스트 8개(Linux 전용인 차단표 테스트는 빠짐) |
+| 이 PC | 빌드한 실행 파일로 `connect seoul`, `disconnect`, `status --json`, `peer` | 모두 "아직 지원하지 않음", 종료 코드 2 |
+| Target PC | `make client-check` | 통과. 단위 테스트 15개 |
+| Target PC | `make test` | 38개 통과 |
+| Target PC | `make lab-exit`, `make lab-exit-blocked` | 53개, 37개 모두 통과. 호스트 기본 경로와 DNS 변경 없음 |
+| Target PC | `make lab-rust` | fixed, control 3회, blocked 모두 합격 |
+
+## PR 나누기
+
+| PR | 내용 | 완료 기준 | 실행 시험 위치 |
+|---|---|---|---|
+| W1 | 플랫폼 분리. 동작 변화 없음 | Target PC에서 `make client-check`, `make test`, `make lab-exit`, `make lab-exit-blocked`, `make lab-rust`. 이 PC에서 `cargo fmt --check`, `cargo clippy`, `cargo test` | Target PC, 이 PC(빌드만) |
+| W2 | WFP 차단표와 `disconnect`(빈 허용 목록) | 차단·해제·반복·강제 종료 뒤 차단 유지, 앱 필터만 삭제 | 가상 머신 |
+| W3 | 터널·경로·DNS·검증, 상주 프로세스와 파이프 | `connect`, `status --json`, BLOCKED 처리, 송신 IP 검증 | 가상 머신 |
+| W4 | 서비스 등록·해제, 재부팅 복구, 손 복구 스크립트, pktmon 누수 시험 | 재부팅·비정상 종료 뒤 복구, 바깥 NIC 캡처에서 누수 없음 | 가상 머신 |
+
+## 확인한 것 (2026-12-22)
+
+### 이 PC (읽기 전용 조사와 승인된 설치)
+
+| 항목 | 결과 |
+|---|---|
+| OS | Windows 11 Home 26300, 64비트 |
+| 가상화 | VBS와 메모리 무결성(HVCI)이 동작 중이라 Windows 하이퍼바이저가 켜져 있음. Windows Hypervisor Platform 기능은 꺼져 있음. Hyper-V와 Windows Sandbox는 Home에서 쓸 수 없음 **[확인: Microsoft Learn]** |
+| WSL | 설치돼 있지 않음 |
+| 기존 VPN 어댑터 | 다른 VPN 소프트웨어의 어댑터가 둘 있음. A08(다른 VPN 설정 보존) 시험 대상 |
+| 네트워크 | 유선 DHCP, IPv4만(전역 IPv6 없음) |
+| Rust | rustup으로 stable-x86_64-pc-windows-msvc 설치(사용자 승인). rustc 1.100.1(Target PC와 같음). `~/.rustup` 1,339MB, `~/.cargo` 172MB. rustup-init은 서명이 없어 공식 sha256과 대조한 뒤 실행 |
+| Build Tools | VS Build Tools 2022의 C++ 워크로드(`--includeRecommended`, Windows SDK 10.0.26100 포함) 설치(사용자 승인). BuildTools 3.35GB, Windows Kits 1.69GB, 설치 캐시 1.23GB |
+| 빌드 | `cargo build`, `cargo test` 동작 확인. 빌드 산출물은 `CARGO_TARGET_DIR`로 OneDrive 밖에 둔다(세션 환경 변수) |
+
+### wireguard-nt 1.1
+
+내려받아 서명만 확인했고 로드하지 않았다. 공식 체크섬은 공개돼 있지 않다.
+
+| 파일 | 크기 | sha256 | 서명 |
+|---|---|---|---|
+| `wireguard-nt-1.1.zip` | 1,372,955 | `DCEB30A9BC4BE48CCE0F74160FC88A585A2C2627366E8F846FC6658F9038DACE` | - |
+| `bin/amd64/wireguard.dll` | 1,352,800 | `B1B85E072C45D81358BE29D94C599DC76652F912BE8C0F0A41E2D5D89A6461D3` | WireGuard LLC, 유효 |
+
+arm64·x86 DLL도 WireGuard LLC 서명이 유효했다.
+
+## 다음: VirtualBox 가상 머신 준비 (2026-12-23 예정)
+
+### 조사 결과
+
+- VirtualBox 7.2.24(2026-12-15). 설치 파일 `VirtualBox-7.2.24-175303-Win.exe` 178,092,640바이트, 공식 `SHA256SUMS`의 값은 `689ce8e01977ebbc083ff2b7ba330f827d96e4a2d571738ef7882edf2a454bb5` **[확인]**. 기본 패키지는 GPLv3. 확장 팩(PUEL)은 쓰지 않는다.
+- 하이퍼바이저가 켜진 호스트에서는 Windows Hypervisor Platform 위에서 돌고, 성능이 크게 떨어질 수 있다 **[확인: VirtualBox 매뉴얼]**. 이 PC는 그 기능이 꺼져 있어 켜고 재부팅해야 한다. 메모리 무결성을 끄는 방법은 보안을 낮추므로 쓰지 않는다.
+- 설치 기능 중 브리지(VBoxNetworkFlt), 호스트 전용(VBoxNetworkAdp), USB, Python은 고를 수 있다 **[확인]**. NAT만 쓰므로 빼서 이 PC의 네트워크 스택에 붙는 드라이버를 줄인다.
+- NAT는 TCP·UDP를 통과시킨다 **[확인]**. UDP 51820이 실제로 나가는지는 설치 직후 확인한다.
+- Windows 11 게스트: EFI, TPM, 보안 부팅 설정이 있다 **[확인]**. 템플릿이 TPM 2.0을 켜는지는 **[추정]**.
+- 파일 옮기기: 공유 폴더(Guest Additions 필요) **[확인]**. 빌드 폴더를 읽기 전용으로 공유한다.
+- 스냅샷: `VBoxManage snapshot <vm> take <이름>`, `restore <이름>` **[확인]**.
+- pktmon: VM 게스트에 대한 제한은 문서에 없다 **[확인]**. 권한 요건, WFP가 버린 패킷이 캡처에 보이는지는 문서에 없다. 일부러 누수를 낸 대조 시험으로 판정 방법부터 확인한다.
+- 평가판 ISO: Windows 11 Enterprise 26H2, 90일, 제품 키 불필요, 등록 양식 제출과 Microsoft 계정 로그인 필요 **[확인]**. 크기는 문서에 없다.
+
+### 설치 순서
+
+| 순서 | 담당 | 내용 | 예상 시간 |
+|---|---|---|---|
+| 1 | 세션 | VirtualBox 설치 파일을 받아 sha256 대조 | 5분 |
+| 2 | 사용자 | 관리자 PowerShell에서 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, 재부팅(모든 세션이 끊긴다) | 10분 |
+| 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기 | 10분 |
+| 4 | 사용자 | 평가 센터 등록 양식 제출, ISO 내려받기 | 10분 + 내려받기 |
+| 5 | 세션 | `VBoxManage`로 VM 생성: Windows 11 템플릿, EFI·TPM·보안 부팅, 메모리 8GB, vCPU 4, 디스크 64GB 동적, NAT | 5분 |
+| 6 | 사용자 | 게스트에 Windows 설치(계정 입력 등) | 30~40분 |
+| 7 | 세션 | Guest Additions, 읽기 전용 공유 폴더, 게스트에서 UDP 51820과 pktmon 확인, 스냅샷 `clean` | 15분 |
+
+디스크는 약 30GB가 든다(VirtualBox 0.5GB, ISO 6~7GB **[추정]**, VM 20~25GB **[추정]**). 게스트 계정 비밀번호 같은 값은 저장소에 남기지 않는다.
+
+## 출처
+
+[확인] 표기의 근거다. 2026-12-22에 읽었다.
+
+- WireGuardNT: `git.zx2c4.com/wireguard-nt`의 `README.md`, `api/wireguard.h`, `prebuilt-binaries-license.txt`, `download.wireguard.com/wireguard-nt/`
+- 공식 앱 동작: `git.zx2c4.com/wireguard-windows`의 `docs/netquirk.md`, `tunnel/firewall/blocker.go`, `tunnel/firewall/helpers.go`
+- WFP: Microsoft Learn "Object Management"(Windows Filtering Platform), `FWPM_FILTER0` 구조체 문서
+- DNS: Microsoft Learn `SetInterfaceDnsSettings`(netioapi.h)
+- Hyper-V, Windows Sandbox: Microsoft Learn "Install Hyper-V", "Windows Sandbox"
+- pktmon: Microsoft Learn "Packet Monitor (Pktmon)", "pktmon syntax", "pktmon pcapng support"
+- VirtualBox: `virtualbox.org/wiki/Downloads`, `wiki/Changelog`, `download.virtualbox.org/virtualbox/7.2.24/SHA256SUMS`, 매뉴얼 7.2(installation, networkingdetails, AdvancedTopics, guestadditions, create-vm)
+- 평가판: `microsoft.com/evalcenter/evaluate-windows-11-enterprise`
+- 크레이트: crates.io API(`wireguard-nt`, `windows-sys`, `windows-service`)
