@@ -1,0 +1,311 @@
+# HomeVPN 사용법
+
+기준: `main` `f0fdf8a`(2026-12-21). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+
+## 이 도구가 하는 일
+
+HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구 하나로만 내보내는 개인용 VPN이다. 출구는 집 회선(집 PC)이나 AWS 서울 리전의 게이트웨이 서버다. 고른 출구에 연결하지 못하면 다른 출구로 넘어가지 않고 트래픽을 막는다.
+
+### 지금 되는 것과 안 되는 것
+
+| 출구 또는 기능 | 상태 | 검증 범위 |
+|---|---|---|
+| 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망에서만 검증. 실서버와 실제 노트북에서는 실행하지 않았다 |
+| 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 격리 실험망과 루프백에서만 검증 |
+| 집 출구(`connect home`, Home Agent) | 준비 중 | 집 직접 연결 작업이 병합되면 채운다 |
+| 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
+| 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
+| Windows 앱 | 없음 | M5 |
+| 실제 노트북 적용(DHCP 예외, NetworkManager·systemd-resolved 연동) | 준비 중 | 실제 기기 적용 작업이 병합되면 채운다 |
+
+## 설정 파일
+
+`homevpn`은 환경 변수 `HOMEVPN_CONFIG`가 가리키는 JSON 파일을 읽는다. 없으면 `/etc/homevpn/config.json`이다. 모르는 항목이 있으면 거부한다(오타 방지).
+
+```json
+{
+  "private_key_file": "/etc/homevpn/private.key",
+  "state_dir": "/var/lib/homevpn",
+  "connect_timeout_seconds": 10,
+  "exits": {
+    "seoul": {
+      "endpoint": "<게이트웨이 공인 IPv4>:51820",
+      "public_key": "<게이트웨이 공개키>",
+      "tunnel_address": "10.66.0.2/32",
+      "tunnel_check_ip": "10.66.0.1",
+      "dns": ["<공용 DNS IPv4>"],
+      "egress_check": "<확인 서버 IPv4>:80",
+      "expected_egress_ip": "<게이트웨이 공인 IPv4>"
+    }
+  }
+}
+```
+
+| 항목 | 뜻 | 형식과 검사 |
+|---|---|---|
+| `private_key_file` | 이 기기의 WireGuard 개인키 파일 | base64 32바이트 한 줄. 차단표를 건 뒤에 읽는다 |
+| `state_dir` | 상태 파일(`state.json`)과 DNS 원본(`resolv.conf.original`)을 두는 디렉터리 | 필수. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`). 앱이 0700으로 만든다 |
+| `connect_timeout_seconds` | 핸드셰이크, 터널 응답, 송신 IP 확인을 모두 마쳐야 하는 시간(초) | 1 이상 |
+| `exits` | 출구 이름 → 출구 설정. 이름은 자유(코드에 없다) | 비어 있으면 거부 |
+| `endpoint` | 게이트웨이의 WireGuard 주소 | `IPv4:포트`. 도메인과 IPv6는 받지 않는다(터널 전에 DNS를 쓰지 않으려고) |
+| `public_key` | 게이트웨이의 WireGuard 공개키 | base64 32바이트 |
+| `tunnel_address` | 이 기기의 터널 주소 | `IPv4/길이`. 게이트웨이 `PEERS`에 적은 주소와 같아야 한다 |
+| `tunnel_check_ip` | 터널 안에서 ping으로 응답을 확인할 주소 | 보통 게이트웨이의 터널 주소(`TUNNEL_ADDRESS`의 주소 부분) |
+| `dns` | 연결 중 `/etc/resolv.conf`에 쓸 DNS 서버 | IPv4 1개 이상. 터널 안으로 질의한다. 사설 대역은 게이트웨이가 막으므로 공용 DNS를 쓴다 |
+| `egress_check` | 접속한 출발지 IP를 HTTP 본문으로 돌려주는 확인 서버 | `IPv4:포트`. 게이트웨이와 다른 IP여야 한다(아래 참고) |
+| `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
+
+- 확인 서버가 게이트웨이와 같은 IP면 항상 BLOCKED가 된다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다.
+- 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다. 실험망은 `lab/exit_servers.py http`를 쓴다. 실서버에서 쓸 확인 서버는 아직 정하지 않았다([m1-results.md](m1-results.md)의 "실제 호스트 적용 전에 남은 일").
+- 오류 메시지는 키 값을 출력하지 않는다.
+
+## 명령
+
+모든 명령은 root로 실행한다(nft, 경로 규칙, WireGuard 인터페이스, `/etc/resolv.conf`를 바꾼다). 상주 서비스는 없다. 연결은 커널 WireGuard와 규칙이 유지한다.
+
+```
+homevpn connect <출구 이름>
+homevpn status [--json]
+homevpn disconnect
+```
+
+인자가 틀리면 아래를 출력하고 종료 코드 2로 끝난다(Target PC에서 실행해 확인).
+
+```
+homevpn: 사용법: homevpn connect <출구 이름> | status [--json] | disconnect
+```
+
+### `homevpn connect <출구 이름>`
+
+설정의 `exits`에서 그 이름을 찾아 연결한다. 순서는 다음과 같다.
+
+1. `state_dir/state.json`에 CONNECTING을 먼저 쓴다.
+2. 차단표: nft `table inet homevpn`. 출력과 전달 모두 기본 차단. 허용은 루프백, `hv0`의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP뿐이다.
+3. 터널: 커널 WireGuard 인터페이스 `hv0`(fwmark 18518, keepalive 25초, 허용 대역 0.0.0.0/0).
+4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
+5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 처음 한 번만 저장하고, 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
+6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지. 셋 다 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
+
+성공했을 때 표준 오류(실험망에서 실제 관측):
+
+```
+homevpn: 차단표 적용
+homevpn: 터널과 정책 라우팅 적용
+homevpn: DNS 설정
+homevpn: 피어 인증(핸드셰이크) 확인
+homevpn: 터널 내부 응답 확인
+homevpn: 송신 IP 확인
+homevpn: seoul: CONNECTED
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | CONNECTED |
+| 1 | BLOCKED. 터널은 내렸고 차단표는 남아 있다 |
+| 2 | 설정·인자 오류, 다른 출구의 연결 상태가 남아 있음, 또는 BLOCKED인데 차단표가 없음(보호되지 않음) |
+
+- 같은 출구로 다시 `connect`해도 된다(규칙이 겹치지 않는다).
+- 다른 출구의 상태가 남아 있으면 거부한다: `출구 seoul의 연결 상태가 남아 있음. 출구를 바꾸려면 먼저 homevpn disconnect`.
+
+### `homevpn status [--json]`
+
+CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인하고 `last_checked`를 갱신한다. 터널은 바꾸지 않는다. 응답이 없으면 그 조회 결과만 BLOCKED로 보고하고, 회복되면 다음 조회에서 CONNECTED로 돌아온다. 종료 코드는 조회에 성공하면 항상 0이다.
+
+연결된 상태의 출력(실험망에서 실제 관측):
+
+```json
+{
+  "exit": "seoul",
+  "path": "direct",
+  "endpoint": "203.0.113.10:51820",
+  "state": "CONNECTED",
+  "killswitch_active": true,
+  "last_checked": "2026-12-21T14:56:02Z",
+  "error": null,
+  "rtt_ms": null,
+  "jitter_ms": null,
+  "loss_percent": null,
+  "relay_bytes": null
+}
+```
+
+| 항목 | 뜻 |
+|---|---|
+| `exit` | 연결한 출구 이름. 연결 상태가 없으면 `null` |
+| `path` | 경로. 클라우드 출구는 항상 `direct` |
+| `endpoint` | 게이트웨이 주소. 저장된 연결이 아니라 **현재 설정**에서 읽는다. 연결 중 설정을 바꾸면 실제와 다를 수 있다 |
+| `state` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `BLOCKED` |
+| `killswitch_active` | 앱의 nft 차단표가 지금 실제로 있는지 |
+| `last_checked` | 마지막 확인 시각(UTC, ISO 8601) |
+| `error` | 마지막 오류. 차단표가 없으면 상태와 관계없이 "보호되지 않음" 문구 |
+| `rtt_ms`, `jitter_ms`, `loss_percent`, `relay_bytes` | 아직 측정하지 않는다. 항상 `null` |
+
+`--json` 없이 부르면 `상태 출구 오류` 한 줄을 출력한다. 이 형식의 상태 이름은 JSON과 달리 `Connected`처럼 첫 글자만 대문자다(코드로 확인, 실행하지 않음).
+
+### `homevpn disconnect`
+
+앱이 만든 것만 되돌린다: 정책 규칙 → `hv0` → `/etc/resolv.conf` → 차단표 → 상태 파일. 다른 프로그램의 경로·규칙·nft 표는 건드리지 않는다.
+
+- 반복해도 된다. 상태 파일이 없어도 차단표, `hv0`, 규칙 32000·32001은 지운다. 이때 `이미 해제된 상태(남은 항목 확인 후 정리)`를 출력한다.
+- 중간 단계가 실패하면 차단표를 남긴 채 멈춘다. 원인을 고치고 다시 부르면 이어서 정리한다.
+- 연결 중에 다른 프로그램이 `/etc/resolv.conf`를 바꿨으면 덮어쓰지 않고 그대로 둔다.
+- 연결할 때와 같은 설정(`HOMEVPN_CONFIG`)으로 불러야 한다. 다른 `state_dir`의 설정으로 부르면 DNS 원본을 찾을 수 없어 아무것도 바꾸지 않고 멈춘다(종료 코드 2).
+
+## 상태와 할 일
+
+| 상태 | 뜻 | 트래픽 | 할 일 |
+|---|---|---|---|
+| DISCONNECTED | 연결 상태 파일이 없다 | 앱이 관여하지 않음 | 쓰려면 `connect` |
+| CONNECTING | `connect`가 진행 중이거나, 진행 중에 죽었다 | 차단표가 걸렸다면 막힘 | 진행 중이 아니면 `connect`를 다시 하거나 `disconnect` |
+| CONNECTED | 세 가지 검증을 통과했다 | 터널로만 나감 | 없음 |
+| BLOCKED | 검증 실패, 또는 조회 때 터널 응답 없음 | 막힘(평문 없음) | 아래 "연결이 안 될 때" |
+
+**BLOCKED는 고장이 아니라 보호 동작이다.** 고른 출구를 확인하지 못했으므로 트래픽을 내보내지 않는다. 다른 출구로 자동으로 넘기지 않는다. 인터넷을 다시 쓰려면 원인을 고쳐 `connect`하거나, VPN 없이 쓰기로 하고 `disconnect`한다.
+
+BLOCKED 때의 출력(실험망에서 실제 관측):
+
+```
+homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트웨이에 닿지 않거나 피어 인증 실패)). 차단 상태를 유지한다. 해제하려면 homevpn disconnect
+```
+
+## 문제 해결
+
+### 연결이 안 될 때 확인 순서
+
+`homevpn status --json`의 `error`를 먼저 본다. 메시지별 원인:
+
+| `error` 또는 출력 | 원인과 확인 |
+|---|---|
+| `설정 파일 ... 읽기 실패`, `설정 해석 실패`, `exits.<이름>.<항목>: ...` | 설정 파일 경로(`HOMEVPN_CONFIG`)와 형식. 메시지가 틀린 항목을 가리킨다 |
+| `설정에 없는 출구: <이름>` | `exits`의 이름과 명령의 이름이 다르다 |
+| `개인키 파일 ... 읽기 실패` 또는 `키가 base64가 아님` | `private_key_file` 경로와 내용 |
+| `게이트웨이 핸드셰이크 시간 초과(...)` | ① 게이트웨이에 UDP가 닿는가(서버 방화벽의 UDP 포트, `endpoint` 주소·포트) ② 게이트웨이가 올라와 있는가(서버에서 `ip -d link show wg0`) ③ 키 짝: 설정의 `public_key`가 게이트웨이 공개키인가, 게이트웨이 `PEERS`에 이 기기의 공개키가 있는가(폐기한 기기면 여기서 실패) |
+| `터널 내부 응답 없음(<주소>)` | `tunnel_check_ip`가 게이트웨이 터널 주소인가, `tunnel_address`가 게이트웨이 `PEERS`의 허용 주소와 같은가 |
+| `송신 IP 불일치: 확인 서버가 본 주소 A, 기대한 주소 B` | `expected_egress_ip`가 게이트웨이 공인 IPv4인가. 실서버는 사설 주소 뒤 1:1 변환이라 인스턴스의 주소가 아니라 공인 주소를 적는다 |
+| `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, 게이트웨이와 다른 IP인가, `egress_check` 포트 |
+| `/etc/resolv.conf가 심볼릭 링크라 DNS를 바꾸지 않음(DNS 관리자 연동 미구현)` | systemd-resolved 등이 관리하는 기기. 지금은 지원하지 않는다(준비 중) |
+| `hv0가 WireGuard가 아닌 인터페이스로 이미 있음` | 다른 프로그램이 같은 이름을 쓴다. 앱은 지우지 않는다 |
+
+시간이 부족해서 실패하는 것으로 보이면 `connect_timeout_seconds`를 늘린다.
+
+### 차단표가 없다는 경고
+
+`error`가 아래 문구이고 `killswitch_active`가 `false`이면, 상태 파일은 연결을 말하지만 앱의 차단표가 없다.
+
+```
+차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 nft 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
+```
+
+- 원인: 재부팅(nft 표는 재부팅하면 사라지지만 상태 파일과 바뀐 `resolv.conf`는 디스크에 남는다), 다른 프로그램의 `nft flush ruleset`, 또는 `connect` 중 차단표 적용 실패.
+- 이 상태에서는 트래픽이 터널 밖으로 나갈 수 있다.
+- 할 일: `homevpn disconnect` 뒤 다시 `connect`. 재부팅 뒤 자동 정리는 아직 없다.
+
+### 네트워크가 잠겼을 때의 복구(앱 없이)
+
+앱이 비정상으로 끝나 네트워크가 막혔고 `homevpn disconnect`도 쓸 수 없을 때 root로 실행한다. 먼저 `homevpn disconnect`를 시도하고, 안 될 때만 쓴다. `<state_dir>`는 설정의 값(예: `/var/lib/homevpn`), `<게이트웨이>`는 설정의 `endpoint` IPv4다. 없는 항목에서 나는 오류는 무시해도 된다.
+
+```
+ip -4 rule del pref 31999 to <게이트웨이> table main
+ip -4 rule del pref 32000 table main suppress_prefixlength 0
+ip -4 rule del pref 32001 not fwmark 18518 table 18518
+ip link del hv0
+cp <state_dir>/resolv.conf.original /etc/resolv.conf   # 파일이 있을 때만
+rm -r <state_dir>
+nft delete table inet homevpn
+```
+
+- 각 줄은 앱이 만드는 항목과 하나씩 대응한다(`client/src/net.rs`의 `tunnel_rules`, `plan.rs`의 `INTERFACE`·`FWMARK`·`NFT_TABLE`). 경로표 18518의 기본 경로는 `hv0`를 지우면 함께 사라진다.
+- 규칙은 같은 내용으로 여러 번 들어 있을 수 있다. 규칙 줄은 오류가 날 때까지 반복해 지운다(앱의 `disconnect`도 그렇게 한다).
+- 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
+- 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
+
+## 제어 서버 관리 명령
+
+제어 서버 기기에서 실행하는 로컬 명령이다. 원격 관리 API는 없다. 저장소 루트에서 `uv sync --locked`로 만든 가상환경의 파이썬으로 부른다. openssl 3.0 이상이 필요하다. `<디렉터리>`는 `init`이 만든 디렉터리다(설치는 [porting-manual.md](porting-manual.md#6-제어-서버-설치)).
+
+```
+.venv/bin/python -m control.admin --dir <디렉터리> <명령> ...
+```
+
+| 명령 | 하는 일 |
+|---|---|
+| `init --server-name <주소 또는 도메인>` | 사설 CA와 서버 인증서를 만든다. 이미 있으면 멈춘다 |
+| `approve <이름> <client\|home> <CSR 파일> <WireGuard 공개키> --expect <공개키 지문> --out <인증서 파일>` | 기기 승인과 인증서 발급 |
+| `pair <client 이름> <home 이름>` | 이 클라이언트가 이 집 PC와 세션을 열 수 있게 한다 |
+| `revoke <이름>` | 기기 폐기. 폐기 시각(epoch 초)을 출력한다 |
+| `list` | 등록 기기(이름, 역할, 인증서 지문, 승인·폐기 시각) |
+| `stats` | DB의 세션 수(발급, 폐기로 끝남, 만료) |
+
+### 기기 승인
+
+1. 기기에서 키와 CSR을 만들고 공개키 지문을 확인한다. 개인키는 기기 밖으로 보내지 않는다.
+
+   ```
+   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout device.key -out device.csr -subj /CN=<이름>
+   openssl pkey -in device.key -pubout -outform DER | sha256sum
+   ```
+
+2. CSR 파일과 기기의 WireGuard 공개키를 서버로 옮긴다. 지문은 기기 화면에서 읽어 따로 전달한다(CSR과 같은 경로로 받지 않는다).
+3. 서버에서 승인한다. 지문이 CSR과 다르면 서명하지 않는다.
+
+   ```
+   .venv/bin/python -m control.admin --dir <디렉터리> approve <이름> client device.csr <WireGuard 공개키> --expect <지문> --out device.pem
+   ```
+
+4. `device.pem`과 `<디렉터리>/ca.pem`을 기기로 돌려준다.
+
+이름은 영문자, 숫자, `_`, `-` 1~32자다. 같은 이름은 다시 승인하지 않는다. 출력(격리 네임스페이스에서 실제 관측, 지문은 가렸다):
+
+```
+승인: laptop (client), 인증서 SHA-256 <지문>
+CSR의 공개키가 확인한 지문과 다름: 승인하지 않음
+이미 등록된 이름: laptop
+```
+
+### 쌍 승인, 폐기, 목록, 집계
+
+```
+$ .venv/bin/python -m control.admin --dir <디렉터리> pair laptop homepc
+쌍 승인: laptop ↔ homepc
+$ .venv/bin/python -m control.admin --dir <디렉터리> stats
+{"sessions_issued": 1, "sessions_ended_by_revoke": 0, "sessions_expired": 0, "rejections": {}}
+$ .venv/bin/python -m control.admin --dir <디렉터리> revoke homepc
+1797865302.202129
+```
+
+- 폐기는 다음 요청부터 반영된다. 서버가 요청마다 인증서 지문을 DB와 대조한다. 폐기한 기기의 요청은 `{"error": "revoked_device"}`(403)로 거부된다. 그 기기가 속한 활성 세션도 끝난다.
+- `pair`는 첫 인자가 client 역할, 둘째가 home 역할 기기여야 한다. `revoke`는 없거나 이미 폐기한 기기면 실패한다. 두 경우 모두 지금은 정리된 메시지 대신 Python 오류(`ValueError`)가 출력된다(코드로 확인).
+- 쌍 승인을 되돌리는 명령은 없다. 지금은 기기 폐기로만 끊는다.
+- 관리 CLI의 `stats`의 `rejections`는 항상 비어 있다. 거부 수는 서버 프로세스 메모리에 있고, 서버를 다시 시작하면 0부터 센다. 거부 수는 등록 기기의 인증서로 서버의 `GET /stats`를 불러 본다. 예(격리 네임스페이스에서 실제 관측):
+
+  ```
+  $ curl -s --cacert ca.pem --cert device.pem --key device.key https://<제어 서버>:8443/stats
+  {"sessions_issued": 1, "sessions_ended_by_revoke": 1, "sessions_expired": 0, "rejections": {"tls_handshake_failed": 1, "revoked_device": 1}}
+  ```
+
+- 서버 로그(표준 오류)는 요청마다 한 줄이다. 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 거부 사유만 남고 키, 지문 전체, 후보 주소, 접속 IP는 남지 않는다.
+
+  ```
+  2026-12-22T00:01:42 device=- op=tls status=rejected error=SSLError
+  2026-12-22T00:01:42 device=laptop op=open_session session=<앞 8자> status=200
+  2026-12-22T00:01:42 device=- op=GET ? session=- status=403 reason=revoked_device
+  ```
+
+### 게이트웨이 쪽 폐기
+
+제어 서버의 폐기는 서울 게이트웨이의 WireGuard 피어를 지우지 않는다. 서울 출구를 쓰던 기기를 폐기할 때는 게이트웨이 설정의 `PEERS`에서 그 기기의 공개키를 빼고 `scripts/gateway.sh up <설정 파일>`을 다시 실행한다. `up`은 인터페이스를 새로 만들어 `PEERS`에 있는 피어만 남긴다(다른 기기의 연결도 잠깐 끊긴다).
+
+## 알려진 제약
+
+실제 호스트에서 검증하지 않은 것과 아직 없는 것이다. 자세한 목록은 [m1-results.md](m1-results.md)의 "실제 호스트 적용 전에 남은 일"과 [m2-control-results.md](m2-control-results.md)의 "실서버 배포 전에 남은 일"에 있다.
+
+- 모든 검증은 Target PC의 격리 실험망 안에서 했다. 실서버(서울 리전), 실제 노트북, 실제 회선에서는 실행하지 않았다.
+- 차단표가 DHCP 갱신(UDP 67/68)과 IPv6 RA/ND도 막는다. 연결이 길어지면 주소 임대가 끝나 바깥 연결이 끊길 수 있다.
+- `/etc/resolv.conf`가 심볼릭 링크(systemd-resolved)면 연결을 거부한다. NetworkManager가 연결 중에 `resolv.conf`를 다시 쓰면 DNS가 실패한다(누수는 아님).
+- 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
+- 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
+- 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
+- 송신 IP 확인은 평문 HTTP다. 게이트웨이와 확인 서버 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다.
+- 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
+- 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
+- 제어 서버는 아직 클라이언트(`homevpn`)와 연결되지 않았다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
