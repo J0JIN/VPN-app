@@ -61,8 +61,8 @@ class Rejected(Exception):
 def validate_candidate(line):
     """ICE 후보 SDP 한 줄의 형식만 본다. 어떤 주소가 터널 주소인지는 서버가 알 수 없어 거르지 않는다."""
     fields = line.split()
-    if (len(line) > MAX_CANDIDATE_LENGTH or len(fields) < 8 or not fields[0].startswith("candidate:")
-            or fields[2].lower() != "udp" or fields[6] != "typ" or fields[7] not in CANDIDATE_TYPES):
+    # 형식: [candidate:]foundation component transport priority address port typ type ...
+    if (len(line) > MAX_CANDIDATE_LENGTH or len(fields) < 8 or fields[2].lower() != "udp" or fields[6] != "typ" or fields[7] not in CANDIDATE_TYPES):
         raise Rejected("bad_offer", 400)
     try:
         ipaddress.IPv4Address(fields[4])
