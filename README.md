@@ -110,3 +110,20 @@ nft delete table inet homevpn
 ```
 
 `make lab-exit`가 연결된 상태에서 이 명령만으로 연결 전 상태(경로, 규칙, nft, DNS)가 되는지 확인한다. 게이트웨이 쪽은 `scripts/gateway.sh down <설정 파일>`로 되돌린다.
+
+## M2 제어 서버
+
+기기 승인과 폐기, 만료 시간이 있는 세션 발급, 세션 안에서의 후보 교환을 맡는다. TLS 1.3 상호 인증을 쓴다. 사설 CA가 서명한 기기 인증서만 받고, 요청마다 인증서 지문을 등록 목록과 대조한다. 표준 라이브러리만 쓴다. 설계와 결과: [docs/m2-control-results.md](docs/m2-control-results.md).
+
+| 명령 | 하는 일 |
+|---|---|
+| `make test` | 위 단위 테스트에 더해 제어 서버의 승인·세션·권한 로직과 루프백 TLS 거부 시험(A07). 루프백 시험은 `openssl`이 없으면 건너뛴다 |
+| `make lab-control` | `lab-direct`와 같은 망에서 후보 교환을 제어 서버로 하고, 연결 뒤 home을 폐기해 활성 세션이 거부되기까지의 시간을 잰다. 3회 |
+
+| 파일 | 역할 |
+|---|---|
+| `control/store.py` | 승인, 폐기, 세션 발급·만료, 후보 교환 권한, 후보 형식 검사, 빈도 제한. SQLite |
+| `control/server.py` | TLS 상호 인증 HTTP 서버 |
+| `control/admin.py` | 서버 기기의 로컬 관리 CLI: `init`, `approve`, `pair`, `revoke`, `list`, `stats` |
+| `control/client.py` | 실험용 Python 클라이언트 |
+| `lab/control.sh`, `lab/control_probe.py` | `lab-control`의 실험망 절차와 폐기 지연 측정 |
