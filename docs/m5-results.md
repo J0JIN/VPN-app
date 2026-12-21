@@ -197,7 +197,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
    - 차단 유지.
    - 그 뒤 `disconnect`로 기준과 같음.
 7. 차단표의 게이트웨이 허용(앱 ID 조건)이 커널 소켓인 WireGuardNT의 패킷에도 맞는지. 맞지 않으면 핸드셰이크 시간 초과로 드러난다.
-8. 연결 중 재부팅
+8. 터널을 거친 실제 전달 확인(m2-home-direct PR③에서 더하는 단계). 병합되면 Windows 연결 흐름에도 같은 확인이 도는지, 실패하면 BLOCKED인지 본다.
+9. 연결 중 재부팅
    - 터널은 없고 차단 유지.
    - `status`가 보호 상태를 맞게 보고.
    - `disconnect`로 복구.
