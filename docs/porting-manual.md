@@ -1,8 +1,8 @@
 # HomeVPN 포팅 매뉴얼(설치·배포 안내서)
 
-기준: `main` `5a7f5b8`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
+기준: `main` `cf3767e`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
-**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`)과 Home Agent(`make lab-agent`). 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 실제 집 PC의 Home Agent 설치, 실서버용 STUN 서버(아직 없음). 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
+**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`), Home Agent(`make lab-agent`), 집 출구 연결(`make lab-home`, `make lab-home-blocked`). 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 실제 집 PC의 Home Agent 설치, 실제 회선의 집 출구 연결(실서버용 STUN 서버가 아직 없다). 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
 ## 1. 구성
 
@@ -16,19 +16,19 @@ flowchart LR
   seoul -- "masquerade" --> internet
   laptop -. "TLS 1.3 상호 인증 TCP 8443<br/>(후보 교환, 집 출구용)" .-> seoul
   home -. "TLS 1.3 상호 인증 TCP 8443" .-> seoul
-  laptop -. "WireGuard 직접 경로(준비 중)" .-> home
-  home -. "집 출구(준비 중)" .-> internet
+  laptop -. "WireGuard 직접 경로<br/>(실험망에서만)" .-> home
+  home -. "집 출구(실험망에서만)" .-> internet
 ```
 
 | 기기 | 역할 | 지금 있는 코드 |
 |---|---|---|
-| 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`). 집 직접 연결용 ICE·어댑터·제어 서버 클라이언트(`ice.rs`, `control.rs`)는 실험 전용 `homevpn peer`에서만 쓴다 |
+| 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`). 집 출구 연결은 `home.rs`(ICE·어댑터·제어 서버 클라이언트는 `ice.rs`, `control.rs`). Linux 전용 |
 | 서울 서버 | ① 클라우드 출구 게이트웨이: WireGuard 종단, 인터넷 방향 전달과 송신 주소 변환 ② 제어 서버: 기기 승인·폐기, 세션 발급, 후보 교환. 계획서는 한 대에 함께 두는 것을 허용한다 | `scripts/gateway.sh`, `control/` |
 | 집 PC(Linux) | 집 출구(Home Agent). 개발 중에는 Linux 검증 기기(Target PC)도 겸한다 | `homevpn agent`(`client/src/agent.rs`). 실험망에서만 실행했다(7장) |
 | Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중. 빌드는 되지만 모든 명령이 "아직 지원하지 않음"(5.1, [m5-results.md](m5-results.md)) |
 | 개발 PC | 저장소 편집. Linux 전용 검증은 SSH로 Linux 기기에서 한다 | - |
 
-서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 서울 서버에 배포되어 있고(6장), 집 직접 연결의 후보 교환과 Home Agent의 승인 조회에 쓰인다. 클라이언트 쪽 `connect home`은 아직 없다.
+서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 서울 서버에 배포되어 있고(6장), 집 직접 연결의 후보 교환과 Home Agent의 승인 조회에 쓰인다. 클라이언트의 `homevpn connect <집 이름> --path direct`는 실험망에서만 확인했다. 실제 회선에는 실서버용 STUN 서버가 필요하다(아직 없음, 사용자 승인 대기).
 
 ## 2. 기기별 요구 사항
 
@@ -117,7 +117,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 
    ```
    make test           # Python 단위 테스트(2026-12-22 실행: Ran 38 tests ... OK)
-   make client-check   # cargo fmt --check, cargo clippy -D warnings, cargo test(2026-12-22 실행: 15개 통과)
+   make client-check   # cargo fmt --check, cargo clippy -D warnings, cargo test(2026-12-22 실행: 23개 통과)
    ```
 
 6. 클라이언트를 빌드한다. 결과는 `client/target/release/homevpn`이다.
@@ -136,11 +136,13 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-direct` | 두 NAT 뒤에서 직접 연결, 양방향 ping 100개. 3회 연속 |
 | `make lab-blocked` | 피어 간 UDP만 막았을 때 제한 시간(기본 15초, `HV_TIMEOUT`) 안에 차단 상태로 끝나는지 |
 | `make lab-measure` | 어댑터 비용(RTT, 지연, 처리량, CPU), MTU, 루프백 접근 제한. 3회, 회차당 약 4분 30초. 같은 기기의 빌드가 끝나기를 기다린다 |
-| `make lab-exit` | 서울 출구: 연결, 송신 IP, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. 2026-12-21 실행: 53개 항목 통과 |
-| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치가 BLOCKED로 끝나고 평문이 나가지 않는지. 2026-12-21 실행: 37개 항목 통과 |
+| `make lab-exit` | 서울 출구(엔드포인트 + `reach_check` 설정): 연결, 송신 IP, 전달 확인, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. PR #21 결과: 54개 항목 통과 |
+| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장(`reach_check` 없으면 CONNECTED, 있으면 BLOCKED)이 기대대로 끝나고 평문이 나가지 않는지. PR #21 결과: 48개 항목 통과 |
 | `make lab-control` | `lab-direct`의 망에서 후보 교환을 제어 서버로 하고, 폐기 뒤 활성 세션이 거부되기까지의 시간. 3회 |
 | `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`)로 `lab-fixed` 1회, `lab-control` 3회, `lab-blocked` 1회와 같은 판정. 후보 교환은 모두 제어 서버로 한다. 2026-12-22 실행: 5개 모두 합격, 47초 |
 | `make lab-agent` | home에 Home Agent를 띄우고 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 폐기 뒤 끊기까지의 시간. 3회. 결과 `.lab/results/agent-*.txt`, `agent-*.json` |
+| `make lab-home` | cli에서 `homevpn connect home --path direct`, home에서 Home Agent. 연결, 송신 IP, 중계 0, DNS, 단계별 누수 캡처, Ctrl+C·강제 종료 뒤, 해제, 폐기. 1회. 2026-12-22 실행: 36개 항목 통과, 76초 |
+| `make lab-home-blocked` | 직접 UDP 차단, 집 PC의 전달 고장, 잘못된 Home Agent 공개키가 BLOCKED로 끝나는지, 검증 중 해제. 2026-12-22 실행: 30개 항목 통과, 59초 |
 | `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
 
@@ -323,7 +325,7 @@ sudo systemctl enable --now homevpn-gateway.service
 - 게이트웨이 터널 주소(`TUNNEL_ADDRESS`의 주소 부분)에만 바인드한다. `EGRESS_CHECK_PORT`가 있으면 `gateway.sh`가 nft `input`에 두 규칙을 더한다: 터널에서 터널 주소의 그 포트로 오는 TCP는 받고, 터널이 아닌 인터페이스에서 터널 주소로 오는 것은 포트와 상관없이 막는다. Lightsail 방화벽은 8080을 열지 않는다.
 - 응답 본문은 공인 IPv4 한 줄뿐이다. 요청자 주소는 응답에도 로그에도 남기지 않는다.
 
-**확인하는 것과 못 하는 것.** 이 엔드포인트는 "연결한 게이트웨이(WireGuard 피어 인증으로 확인)가 아는 자기 송신 공인 IP가 기대값이다"를 확인한다. 다른 서버의 키·주소를 넣었거나 고정 IP가 바뀐 경우를 잡는다. **"내 트래픽이 실제로 전달되어 그 주소로 나간다"는 확인하지 못한다.** 게이트웨이 자신이 답하므로 `ip_forward`가 꺼졌거나 forward 규칙이 막아도 CONNECTED가 된다. 그때는 통신이 안 될 뿐 평문으로 새지는 않는다(클라이언트 차단표). 공용 확인 서비스는 클라이언트 트래픽의 실제 출발지를 보므로 전달 고장도 잡지만 주소가 바뀌고 평문이다. 어느 방식을 기본으로 할지는 사용자 결정을 기다리고 있다.
+**확인하는 것과 못 하는 것.** 이 엔드포인트는 "연결한 게이트웨이(WireGuard 피어 인증으로 확인)가 아는 자기 송신 공인 IP가 기대값이다"를 확인한다. 다른 서버의 키·주소를 넣었거나 고정 IP가 바뀐 경우를 잡는다. **"내 트래픽이 실제로 전달되어 그 주소로 나간다"는 확인하지 못한다.** 게이트웨이 자신이 답하므로 `ip_forward`가 꺼졌거나 forward 규칙이 막아도 CONNECTED가 된다. 그때는 통신이 안 될 뿐 평문으로 새지는 않는다(클라이언트 차단표). 공용 확인 서비스는 클라이언트 트래픽의 실제 출발지를 보므로 전달 고장도 잡지만 주소가 바뀌고 평문이다. 사용자 결정(2026-12-22): 기본은 이 엔드포인트이고, 클라이언트 설정의 `reach_check`(연결 전 전달 확인, 터널을 거친 TCP 연결)로 전달 고장을 잡는다. 실험망에서 `ip_forward=0`일 때 `reach_check` 없는 설정은 CONNECTED, 있는 설정은 BLOCKED였다(`make lab-exit-blocked`).
 
 설치(개발 PC에서 두 파일을 서버 `/tmp`로 옮긴 뒤, 4.2와 같은 방법):
 
@@ -436,7 +438,7 @@ sudo apt-get remove -y python3-pyroute2
 1. 빌드한다(3장 6단계). 실행 파일 `client/target/release/homevpn`을 root만 쓸 수 있는 경로에 둔다(예: `/usr/local/bin/homevpn`).
 2. 클라이언트 키를 만든다. 4.3과 같은 명령으로 `/etc/homevpn/private.key`(0600, root 소유)와 공개키를 만든다. 앱은 키 파일 권한을 검사하지 않으므로 직접 맞춘다.
 3. 서버의 `/etc/homevpn-gateway/gateway.conf`의 `PEERS`에 `<클라이언트 공개키>,<터널 주소>/32`를 더하고 `sudo systemctl restart homevpn-gateway`. 기기마다 터널 주소를 다르게 준다. 지금 서버의 `PEERS`에는 시험용 클라이언트 키(10.66.0.2/32)가 있으므로 실제 기기 키로 바꾼다.
-4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. `egress_check`는 게이트웨이의 확인 엔드포인트(`"10.66.0.1:8080"`, 4.8)나 공용 확인 서비스 중 하나다. 둘의 차이와 기본값 결정 대기는 usage.md의 "설정 파일".
+4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. 권장 구성(사용자 결정, 2026-12-22): `egress_check`는 게이트웨이의 확인 엔드포인트(`"10.66.0.1:8080"`, 4.8), 그리고 `reach_check`(전달 확인, 선택이지만 권장)를 넣는다. `reach_check`는 애니캐스트로 운영되는 큰 공용 서비스의 `IPv4:443` 같은 바깥 대상이다. 그 대상이 막히면 BLOCKED가 된다. 두 확인 방식의 비교는 usage.md의 "설정 파일".
 5. `/etc/resolv.conf`가 일반 파일인지 확인한다(`ls -l /etc/resolv.conf`). 심볼릭 링크면 지금은 지원하지 않는다.
 6. root로 연결하고 확인한다.
 
@@ -447,6 +449,24 @@ sudo apt-get remove -y python3-pyroute2
    ```
 
 문제가 생기면 [usage.md](usage.md#문제-해결)의 확인 순서와 잠겼을 때의 복구 절차를 따른다.
+
+**집 출구를 더할 때(Linux, 실험망에서만 확인).** 실제 회선에서는 실서버용 STUN 서버가 생긴 뒤에 쓸 수 있다.
+
+1. 이 기기를 제어 서버에 client 역할로 등록하고 Home Agent와 쌍을 승인한다(6.4, 7.5). 제어 서버용 키·인증서·`ca.pem`을 root 0600으로 둔다(예: `/etc/homevpn/control/`).
+2. 설정에 `homes.<이름>`을 더한다(항목은 usage.md의 "설정 파일"). 값은 Home Agent 설정과 짝을 맞춘다:
+
+   | 클라이언트 `homes.<이름>` | Home Agent 설정(7.3) |
+   |---|---|
+   | `peer` | 제어 서버에 등록한 Agent 기기 이름 |
+   | `public_key` | Agent의 WireGuard 공개키(`private_key_file`의 공개키) |
+   | `tunnel_address`(예: `10.99.0.1/32`) | `peer_tunnel_address`(예: `10.99.0.1`) |
+   | `tunnel_check_ip`(예: `10.99.0.2`) | `tunnel_address`의 주소 부분(예: `10.99.0.2/24`) |
+   | `diagnostic_port` | `diagnostic_port` |
+   | 이 기기의 WireGuard 공개키(`private_key_file`의 공개키) | `peer_public_key` |
+   | `control_server`, `stun_server` | `control_server`, `stun_server`(같은 서버) |
+
+3. `reach_check`는 필수다. 기본값이 없다.
+4. 연결은 `homevpn connect <집 이름> --path direct`. 명령이 앞에서 계속 돈다. 끝낼 때는 다른 터미널에서 `homevpn disconnect`(Ctrl+C는 해제가 아니라 BLOCKED). 상주시킬 systemd 유닛은 아직 없다.
 
 ### 5.1 Windows 클라이언트 **[준비 중]**
 
@@ -640,7 +660,7 @@ sudo userdel homevpn-control
 
 ## 7. 집 PC(Home Agent) **[실험망 실행 확인 / 실제 집 PC 설치 미실행]**
 
-`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). **실제 집 PC 설치는 아직 하지 않았다.** sudo가 필요해 사용자와 함께 할 예정이다. 클라이언트 쪽 `homevpn connect home`도 아직 없다(다음 PR). 그래서 지금은 실제 기기 사이에서 집 출구를 쓸 수 없다.
+`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). **실제 집 PC 설치는 아직 하지 않았다.** sudo가 필요해 사용자와 함께 할 예정이다. 클라이언트 쪽 `homevpn connect <집 이름> --path direct`와 함께 실험망에서 확인했다(`make lab-home`, `make lab-home-blocked`). 실제 기기 사이에서는 실서버용 STUN 서버가 없어 아직 쓸 수 없다(사용자 승인 대기).
 
 ### 7.1 동작 **[실험망 실행 확인]**
 
@@ -660,7 +680,7 @@ sudo userdel homevpn-control
 | 빌드 | 클라이언트와 같은 실행 파일(`client/target/release/homevpn`, 3장 6단계). `agent`는 Linux에서만 빌드되는 하위 명령이다 |
 | 제어 서버 | PR #15 이후의 `control/`(아래 7.6). 서울 서버의 제어 서버는 이 버전으로 배포되어 있다(6장) |
 | STUN 서버 | srflx 후보(집 공인 주소)를 얻는 UDP STUN 서버. 실험망은 `lab/server.py`를 쓴다. 실서버용 STUN 서버는 아직 없다(준비 중) |
-| 확인 서버 | 송신 IP를 HTTP 본문으로 돌려주는 서버(`egress_check`). 클라이언트도 터널을 거쳐 같은 곳에 묻는다. 서울 서버의 확인 엔드포인트(4.8)는 터널 안에서만 받으므로 집 PC에서는 닿지 않는다 |
+| 확인 서버 | 송신 IP를 HTTP 본문으로 돌려주는 서버(`egress_check`). Agent가 진단 포트로 돌려줄 값을 여기서 얻는다. 서울 서버의 확인 엔드포인트(4.8)는 터널 안에서만 받으므로 집 PC에서는 닿지 않는다 |
 | 집 공유기 | 포트를 열 필요가 없다 |
 
 ### 7.3 설정 파일 **[코드로 확인, 실험망에서 사용]**
@@ -673,7 +693,7 @@ sudo userdel homevpn-control
   "peer_public_key": "<클라이언트 WireGuard 공개키>",
   "peer_tunnel_address": "10.99.0.1",
   "private_key_file": "/etc/homevpn/agent.key",
-  "interface": "hvhome0",
+  "interface": "hvagent0",
   "tunnel_address": "10.99.0.2/24",
   "listen_port": 51820,
   "wan_interface": "<인터넷 방향 인터페이스>",
@@ -689,7 +709,7 @@ sudo userdel homevpn-control
 }
 ```
 
-주소 대역과 경로는 예시다(단위 시험의 터널 대역과 같다). 실제 값은 클라이언트 쪽 `connect home`이 병합될 때 맞춘다.
+주소 대역, 인터페이스 이름, 경로는 예시다. 터널 대역과 인터페이스 이름은 실험망(`lab/home.sh`)과 같다. 클라이언트 설정과의 짝(`peer_tunnel_address` ↔ 클라이언트 `tunnel_address`, `tunnel_address` ↔ 클라이언트 `tunnel_check_ip`, 키 둘)은 5장의 "집 출구를 더할 때" 표.
 
 | 항목 | 뜻 | 형식과 검사 |
 |---|---|---|
@@ -723,7 +743,7 @@ sudo userdel homevpn-control
 
 막힌 시도 보기: `sudo nft list table inet homevpn_agent`의 `counter`. 상대 후보도 같은 선으로 거른다: 클라이언트가 올린 후보 중 막힌 대역, 터널 대역, 링크 로컬, 루프백, 멀티캐스트, 브로드캐스트, IPv6 주소로는 STUN을 보내지 않는다.
 
-**진단 포트.** `tunnel_address:diagnostic_port`의 HTTP다. 피어 터널 주소에서 온 요청에만, Agent가 그때 `egress_check`에 직접 물은 송신 IP를 본문 한 줄로 돌려준다. 클라이언트는 터널을 거쳐 같은 확인 서버에 물은 값과 비교한다(그 비교는 `connect home`에서 생긴다).
+**진단 포트.** `tunnel_address:diagnostic_port`의 HTTP다. 피어 터널 주소에서 온 요청에만, Agent가 그때 `egress_check`에 직접 물은 송신 IP를 본문 한 줄로 돌려준다. 클라이언트의 `connect`는 이 응답으로 집 송신 IP를 기록한다. 진단 포트는 Agent 자신이 답하므로 집 PC의 전달 고장은 잡지 못한다. 그래서 클라이언트의 `reach_check`(전달 확인)가 집 출구에서는 필수다.
 
 ### 7.5 기기 등록 **[실험망 실행 확인]**
 
@@ -782,7 +802,8 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 | 터널 주소 대역 | 게이트웨이 `10.66.0.1/24`, 클라이언트 `10.66.0.2/32` | 게이트웨이 `TUNNEL_ADDRESS`·`PEERS`, 클라이언트 `tunnel_address`·`tunnel_check_ip` |
 | 차단 대역 | `169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10` | 게이트웨이 `BLOCKED_DESTINATIONS` |
 | 터널 DNS | 공용 DNS IPv4 | 클라이언트 `dns` |
-| 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라이언트 `egress_check`. 기본 방식은 사용자 결정 대기 |
+| 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트, 권장), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라이언트 `exits.<이름>.egress_check` |
+| 전달 확인 대상 | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다) | 클라이언트 `exits.<이름>.reach_check`(선택, 권장), `homes.<이름>.reach_check`(필수) |
 | 확인 엔드포인트 포트 | `8080` | 게이트웨이 `EGRESS_CHECK_PORT`, 클라이언트 `egress_check`의 포트 |
 | 확인 엔드포인트가 받는 대역 | `169.254.169.254 10.66.0.0/24` | `homevpn-egress.service`의 `IPAddressAllow`. 터널 대역을 바꾸면 같이 바꾼다 |
 | 키 경로 | `/etc/homevpn/private.key`, `/etc/homevpn-gateway/private.key` | 클라이언트 `private_key_file`, 게이트웨이 `PRIVATE_KEY_FILE` |
@@ -796,7 +817,7 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 | 제어 서버 공인 주소 | 서버의 고정 공인 IPv4 | `install-control.sh --init`의 인자(서버 인증서 IP SAN), 기기의 `control_server` |
 | 연결 제한 | 분당 120개, 몰아서 20개 | `scripts/control-firewall.nft` |
 | 연결 제한 시간 | `10` | 클라이언트 `connect_timeout_seconds` |
-| Agent 터널 인터페이스와 대역 | 예: `hvhome0`, Agent `10.99.0.2/24`, 클라이언트 `10.99.0.1` | Agent `interface`, `tunnel_address`, `peer_tunnel_address`(7.3) |
+| Agent 터널 인터페이스와 대역 | 예: `hvagent0`, Agent `10.99.0.2/24`, 클라이언트 `10.99.0.1` | Agent `interface`, `tunnel_address`, `peer_tunnel_address`(7.3) |
 | Agent 인터넷 방향 인터페이스 | 집 PC마다 다름 | Agent `wan_interface` |
 | 집 LAN이 사설 대역이 아닐 때 그 대역 | - | Agent `blocked_destinations` |
 | Agent 승인 조회 간격과 유예 | `2`, `60` | Agent `revocation_check_seconds`, `control_unreachable_grace_seconds` |
