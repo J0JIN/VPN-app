@@ -53,6 +53,11 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
     run("nft", &["-f", "-"], Some(&plan::killswitch_ruleset(exit))).map(drop)
 }
 
+/// 재부팅이나 외부의 `nft flush ruleset`으로 표가 사라졌을 수 있어 보고 전에 실제로 확인한다.
+pub fn killswitch_present() -> bool {
+    run("nft", &["list", "table", "inet", NFT_TABLE], None).is_ok()
+}
+
 /// 표가 없어도 성공한다. 앱이 만든 표 하나만 지운다.
 pub fn remove_killswitch() -> Result<(), String> {
     let text = format!("add table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n");

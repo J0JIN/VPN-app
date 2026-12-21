@@ -255,6 +255,16 @@ sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
   check "status: DISCONNECTED" status_is DISCONNECTED null
   check "해제 후 확인 서버가 본 출발지가 다시 cli 주소" test "$(egress)" = 198.51.100.2
 
+  # 재부팅이나 외부의 nft 초기화로 차단표만 사라진 경우. status가 보호되지 않는다고 알려야 한다.
+  hv connect seoul
+  in_cli nft delete table inet homevpn
+  hv status --json > $R/status-unprotected.json
+  check "차단표가 외부에서 지워지면 status가 killswitch_active false와 보호되지 않음 오류를 보고" python3 -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+sys.exit(not (s["killswitch_active"] is False and "보호되지 않음" in s["error"]))' $R/status-unprotected.json
+  hv disconnect; rc=$?
+  check "그 뒤 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-unprotected)"
+
   # connect 도중 강제 종료. 이후 disconnect만으로 연결 전 상태가 돼야 하고, 그 사이 평문으로 나가면 안 된다.
   # 종료 지점을 단계에 맞추려고 PATH 앞에 ip 대기 래퍼를 둔다. 인자에 HOLD_IP_STEP이 들어 있으면
   # 실제 ip를 부르지 않고 멈춘다(앱 코드는 그대로이고, 래퍼는 connect와 함께 죽인다).

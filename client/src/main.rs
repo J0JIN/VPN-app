@@ -133,10 +133,10 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
 }
 
 fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
-    let private_key = read_private_key(&config.private_key_file)?;
     // 차단표를 먼저 건다. 이후 어느 단계에서 실패하거나 죽어도 평문으로 나가지 않는다.
     net::apply_killswitch(exit)?;
     log("차단표 적용");
+    let private_key = read_private_key(&config.private_key_file)?;
     net::setup_tunnel(exit, &private_key)?;
     net::setup_routing(*exit.endpoint.ip())?;
     log("터널과 정책 라우팅 적용");
@@ -205,11 +205,15 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
             log(&format!("{name}: CONNECTED"));
             Ok(ExitCode::SUCCESS)
         }
-        Some(error) => {
+        Some(error) if net::killswitch_present() => {
             log(&format!(
                 "{name}: BLOCKED ({error}). 차단 상태를 유지한다. 해제하려면 homevpn disconnect"
             ));
             Ok(ExitCode::from(1))
+        }
+        Some(error) => {
+            log(&format!("{name}: BLOCKED ({error}). {}", plan::UNPROTECTED));
+            Ok(ExitCode::from(2))
         }
     }
 }
@@ -279,7 +283,8 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         }
         store(config, saved)?;
     }
-    let report = plan::status(saved.as_ref(), exit);
+    let killswitch_active = saved.is_some() && net::killswitch_present();
+    let report = plan::status(saved.as_ref(), exit, killswitch_active);
     if json {
         println!(
             "{}",

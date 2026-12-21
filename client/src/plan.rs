@@ -61,6 +61,8 @@ pub struct Status {
     pub path: Option<&'static str>,
     pub endpoint: Option<String>,
     pub state: State,
+    /// 앱의 차단표가 지금 실제로 있는지. 없으면 상태와 무관하게 트래픽이 보호되지 않는다.
+    pub killswitch_active: bool,
     pub last_checked: Option<String>,
     pub error: Option<String>,
     pub rtt_ms: Option<f64>,
@@ -69,13 +71,17 @@ pub struct Status {
     pub relay_bytes: Option<u64>,
 }
 
+pub const UNPROTECTED: &str =
+    "차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 nft 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
+
 /// 측정하지 않은 품질 값(RTT, 지터, 손실률, 중계 사용량)은 빈 값으로 둔다.
-pub fn status(saved: Option<&Saved>, exit: Option<&Exit>) -> Status {
+pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: bool) -> Status {
     let empty = Status {
         exit: None,
         path: None,
         endpoint: None,
         state: State::Disconnected,
+        killswitch_active,
         last_checked: None,
         error: None,
         rtt_ms: None,
@@ -92,7 +98,11 @@ pub fn status(saved: Option<&Saved>, exit: Option<&Exit>) -> Status {
             endpoint: exit.map(|exit| exit.endpoint.to_string()),
             state: saved.state,
             last_checked: saved.last_checked_unix.map(format_utc),
-            error: saved.error.clone(),
+            error: if killswitch_active {
+                saved.error.clone()
+            } else {
+                Some(UNPROTECTED.into())
+            },
             ..empty
         },
     }
@@ -256,7 +266,7 @@ mod tests {
 
     #[test]
     fn status_leaves_unmeasured_values_empty() {
-        let disconnected = serde_json::to_value(status(None, None)).unwrap();
+        let disconnected = serde_json::to_value(status(None, None, false)).unwrap();
         assert_eq!(disconnected["state"], "DISCONNECTED");
         assert!(disconnected["exit"].is_null());
 
@@ -267,7 +277,8 @@ mod tests {
             last_checked_unix: Some(1_798_000_000),
             error: None,
         };
-        let value = serde_json::to_value(status(Some(&saved), Some(&exit()))).unwrap();
+        let value = serde_json::to_value(status(Some(&saved), Some(&exit()), true)).unwrap();
+        assert_eq!(value["killswitch_active"], true);
         assert_eq!(value["exit"], "seoul");
         assert_eq!(value["state"], "CONNECTED");
         assert_eq!(value["endpoint"], "203.0.113.10:51820");
@@ -281,6 +292,10 @@ mod tests {
         ] {
             assert!(value[key].is_null(), "{key}");
         }
+
+        let unprotected = status(Some(&saved), Some(&exit()), false);
+        assert_eq!(unprotected.state, State::Connected);
+        assert_eq!(unprotected.error.as_deref(), Some(UNPROTECTED));
     }
 
     #[test]
