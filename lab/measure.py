@@ -26,6 +26,9 @@ GAME_PROFILES = [(60, 600), (250, 2500)]  # (초당 개수, 개수): 각 10초
 UDP_RATES = [0, 20000, 30000, 50000]  # 초당 개수, 0은 송신기가 낼 수 있는 최대
 TCP_SECONDS, UDP_SECONDS = 10, 5
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+# HV_PEER=rust: lab/peer.py 대신 Rust 피어(homevpn peer)로 잰다. 후보 교환은 lab.sh가 띄운 제어 서버로 한다.
+RUST_PEER = os.environ.get("HV_PEER") == "rust"
+RUST_BINARY = os.path.abspath("client/target/release/homevpn")
 
 
 def netns(name, *command, unprivileged=False):
@@ -165,8 +168,13 @@ class Lab:
             status = f"{self.run_dir}/{name}.json"
             if os.path.exists(status):
                 os.remove(status)
+            command = [RUST_BINARY, "peer"] if RUST_PEER else [PYTHON, "-m", "lab.peer"]
+            if RUST_PEER:
+                extra = extra + ["--control-cert", f"{self.run_dir}/{name}-control.pem",
+                                 "--control-key", f"{self.run_dir}/{name}-control.key",
+                                 "--control-ca", f"{self.run_dir}/control/ca.pem"]
             self.peers[name] = subprocess.Popen(netns(
-                name, PYTHON, "-m", "lab.peer", "--name", name, "--peer", other, "--server", self.server,
+                name, *command, "--name", name, "--peer", other, "--server", self.server,
                 "--key", f"{self.run_dir}/{name}.key", "--pubkey", self.public_key(name),
                 "--peer-pubkey", self.public_key(other), "--wg-addr", address + "/24", "--peer-ip", peer_ip,
                 "--timeout", str(self.timeout), "--status", status, *extra),
@@ -434,10 +442,14 @@ def main():
 
     report["performance"] = {tunnel: performance(lab, tunnel) for tunnel in TUNNELS}
     report["mtu"] = mtu_tests(lab)
-    report["loopback_connected"] = loopback_while_connected(lab)
+    report["peer"] = "rust" if RUST_PEER else "python"
+    # 루프백 시나리오는 Python 어댑터의 고정 포트(51821)를 전제로 한다. Rust 어댑터는 커널이 고른 포트를 쓴다.
+    if not RUST_PEER:
+        report["loopback_connected"] = loopback_while_connected(lab)
     lab.stop_peers()
     lab.stop_server()
-    report["loopback_squatters"] = loopback_squatters(lab)
+    if not RUST_PEER:
+        report["loopback_squatters"] = loopback_squatters(lab)
     report["load_average_end"] = load_average()
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)

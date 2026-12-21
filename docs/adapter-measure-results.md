@@ -164,4 +164,4 @@
 make lab-measure
 ```
 
-결과는 `.lab/results/measure-<시각>.json`. 실행 중 진행 단계가 표준 오류로 나온다. 한 회차는 약 4분 30초.
+결과는 `.lab/results/measure-python-<시각>.json`(2026-12-22 전에는 `measure-<시각>.json`). 실행 중 진행 단계가 표준 오류로 나온다. 한 회차는 약 4분 30초.

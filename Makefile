@@ -51,3 +51,18 @@ lab-clean:
 .PHONY: lab-control
 lab-control: .venv
 	@for i in 1 2 3; do echo "== lab-control $$i/3 =="; bash lab/lab.sh control || exit 1; done
+
+# M2 집 직접 연결 ①: lab/peer.py 대신 Rust 피어(homevpn peer, 어댑터 포함)로 같은 판정을 돌린다. 후보 교환은 제어 서버로만 한다.
+.PHONY: lab-rust
+lab-rust: .venv client/target/release/homevpn
+	@HV_PEER=rust bash lab/lab.sh fixed
+	@for i in 1 2 3; do echo "== lab-rust control $$i/3 =="; HV_PEER=rust bash lab/lab.sh control || exit 1; done
+	@HV_PEER=rust bash lab/lab.sh blocked
+
+# lab-measure와 같은 방법으로 Rust 어댑터의 비용을 잰다(루프백 시나리오 제외). 3회.
+.PHONY: lab-measure-rust
+lab-measure-rust: .venv client/target/release/homevpn
+	@for i in 1 2 3; do \
+	  while pgrep -x 'cargo|rustc' > /dev/null; do echo "빌드 진행 중: 30초 대기"; sleep 30; done; \
+	  echo "== lab-measure-rust $$i/3 =="; HV_PEER=rust bash lab/lab.sh measure || exit 1; \
+	done
