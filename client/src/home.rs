@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOOP_WAIT: Duration = Duration::from_millis(200);
+/// 상대 후보 조회 간격. 실서버 제어 서버의 출발지별 연결 제한(분당 120회) 안에 머물게 한다(15초 시도에 최대 30회).
+const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// disconnect가 연결 프로세스의 종료를 기다리는 시간. 넘으면 SIGKILL한다.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
@@ -202,7 +204,7 @@ fn establish(
         if Instant::now() >= deadline {
             return Err("Home Agent 응답 없음(후보 교환 시간 초과)".into());
         }
-        std::thread::sleep(LOOP_WAIT);
+        std::thread::sleep(OFFER_POLL_INTERVAL);
     };
     let peers: Vec<String> = candidate_addresses(&offer)
         .iter()
