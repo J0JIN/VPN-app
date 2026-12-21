@@ -98,6 +98,13 @@ def main():
         init(args.dir, args.server_name)
         return
     store = Store(f"{args.dir}/control.db")
+    try:
+        run(args, store)
+    except ValueError as error:  # store가 거부한 관리 명령(역할 불일치, 없는 기기, 이미 폐기 등)
+        raise SystemExit(f"거부: {error}") from None
+
+
+def run(args, store):
     if args.command == "approve":
         if args.role not in ("client", "home"):
             raise SystemExit("ROLE은 client 또는 home")

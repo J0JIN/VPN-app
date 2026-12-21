@@ -129,3 +129,18 @@ nft delete table inet homevpn
 | `control/admin.py` | 서버 기기의 로컬 관리 CLI: `init`, `approve`, `pair`, `revoke`, `list`, `stats` |
 | `control/client.py` | 실험용 Python 클라이언트 |
 | `lab/control.sh`, `lab/control_probe.py` | `lab-control`의 실험망 절차와 폐기 지연 측정 |
+
+## M2 집 직접 연결(진행 중)
+
+ICE가 검증한 UDP 경로 위에 Rust 어댑터를 두고 커널 WireGuard를 올린다. ICE는 rtc-ice, 제어 서버 TLS는 rustls다. 설계와 결과: [docs/m2-home-results.md](docs/m2-home-results.md).
+
+| 명령 | 하는 일 |
+|---|---|
+| `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`, 실험망 전용)로 `lab-fixed`(1회), `lab-control`(3회), `lab-blocked`(1회)와 같은 판정. 후보 교환은 제어 서버로만 한다 |
+| `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터의 비용을 잰다(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과: `.lab/results/measure-rust-*.json` |
+
+| 파일 | 역할 |
+|---|---|
+| `client/src/ice.rs` | 후보 수집(터널 인터페이스 제외), rtc-ice 연결성 검사, 출처를 거르는 어댑터 |
+| `client/src/control.rs` | 제어 서버 클라이언트(TLS 1.3 상호 인증) |
+| `client/src/peer.rs` | 실험용 `homevpn peer` |

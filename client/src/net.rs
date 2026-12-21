@@ -195,6 +195,11 @@ pub fn handshake_done(exit: &Exit) -> Result<bool, String> {
         .any(|peer| peer.public_key == exit.public_key && !peer.last_handshake_time.is_zero()))
 }
 
+/// ICE host 후보를 고를 때 쓰는 IPv4 주소 목록(`ip -o -4 addr show up`).
+pub fn ip_addresses() -> Result<String, String> {
+    run("ip", &["-o", "-4", "addr", "show", "up"], None)
+}
+
 pub fn ping(address: Ipv4Addr) -> bool {
     run(
         "ping",

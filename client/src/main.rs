@@ -8,7 +8,10 @@
 //! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
 mod config;
+mod control;
+mod ice;
 mod net;
+mod peer;
 mod plan;
 
 use config::{Config, Exit};
@@ -342,9 +345,11 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             serde_json::to_string_pretty(&report).expect("상태 출력은 항상 JSON으로 바뀜")
         );
     } else {
+        // JSON과 같은 표기(CONNECTED 등)를 쓴다.
+        let state = serde_json::to_value(report.state).expect("상태는 항상 JSON으로 바뀜");
         println!(
-            "{:?} {} {}",
-            report.state,
+            "{} {} {}",
+            state.as_str().unwrap_or("-"),
             report.exit.as_deref().unwrap_or("-"),
             report.error.as_deref().unwrap_or("")
         );
@@ -358,6 +363,8 @@ fn main() -> ExitCode {
     let run = || -> Result<ExitCode, String> {
         match arguments.as_slice() {
             ["connect", name] => connect(&load_config()?, name),
+            // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
+            ["peer", rest @ ..] => peer::run(rest),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),
