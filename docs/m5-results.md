@@ -136,7 +136,9 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 
 ### 연결 흐름 (`homevpn connect <출구>`, 관리자 권한)
 
-1. 터널을 유지하는 다른 connect 프로세스(이벤트 `Global\HomeVPN-disconnect`)가 있으면 아무것도 바꾸지 않고 거부한다(종료 코드 2).
+1. 이벤트 `Global\HomeVPN-disconnect`를 만든다.
+   - 이미 있으면 다른 connect가 연결 중이거나 터널을 유지하는 중이다. 아무것도 바꾸지 않고 거부한다(종료 코드 2).
+   - 이벤트는 프로세스가 끝날 때 닫힌다.
 2. 상태 파일에 CONNECTING을 쓴다.
 3. 차단표(W2)를 건다.
 4. 개인키 파일을 읽는다.
@@ -146,13 +148,14 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 8. 어댑터에 주소, MTU 1420, 지표 5, DNS를 넣는다.
 9. 어댑터에 0.0.0.0/1, 128.0.0.0/1 경로를 넣는다.
 10. 검증은 Linux와 같은 코드다: 핸드셰이크 → 터널 내부 ping → 송신 IP.
+    - 검증 도중 disconnect가 오면 상태를 쓰지 않고 터널을 놓은 뒤 끝난다(종료 코드 1). 정리는 disconnect가 한다.
 11. 결과
     - 통과: CONNECTED. 프로세스는 끝나지 않고 터널을 유지한다.
     - 실패: 어댑터를 놓고(주소, 경로, DNS도 함께 사라짐) 차단표를 남긴 채 BLOCKED. 종료 코드 1.
 
 ### 해제와 조회
 
-- `disconnect`(관리자): 이벤트로 연결 프로세스에 알리고 최대 10초 기다린다. 그 프로세스는 어댑터를 놓고 끝난다. 그 뒤 차단표와 상태 파일을 지운다. 연결 프로세스가 끝나지 않으면 차단표를 남기고 실패한다.
+- `disconnect`(관리자): 이벤트로 connect 프로세스에 알리고 그 프로세스가 끝날 때까지 기다린다(최대 연결 제한 시간 + 10초). 그 프로세스는 어댑터를 놓고 끝난다. 그 뒤 차단표와 상태 파일을 지운다. 연결 프로세스가 끝나지 않으면 차단표를 남기고 실패한다.
 - `status`: CONNECTED이면 이름으로 연 어댑터에서 핸드셰이크를 읽고 터널 ping을 한다.
 - 연결 프로세스를 Ctrl+C나 강제 종료로 끝내면 비정상 종료와 같다. 터널은 사라지고 차단표는 남는다(평문 없음). `disconnect`로 정리한다.
 
@@ -163,6 +166,11 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 - 송신 IP 확인(`egress.rs`)은 표준 라이브러리만 써서 두 플랫폼이 같이 쓴다. `platform/linux.rs`에서 옮겼고 내용은 같다.
 - `wireguard.dll`은 실행 파일 옆에서 전체 경로로 불러온다. 받는 방법: `scripts\fetch-wireguard-nt.ps1 -Destination <homevpn.exe 폴더>`. zip의 sha256과 WireGuard LLC 서명을 확인하고, 라이선스 파일도 함께 둔다.
 - 구조체 배치는 `wireguard.h`와 같은지 단위 시험이 크기와 위치로 확인한다.
+
+### 알려진 사항 (W3 리뷰)
+
+- 물리 어댑터에 다른 DNS 서버(공유기, 공용 DNS)가 설정돼 있으면 Windows가 그쪽에도 질의를 보낸다. 그 질의는 /1 경로를 따라 터널 안으로 나가므로 평문 누수는 아니다. 다만 출구 DNS가 아닌 리졸버가 질의를 받는다. 터널 규칙에서 53번을 출구 DNS로만 묶는 차단은 VM 검증 뒤에 판단한다.
+- `wireguard.dll`은 실행 파일 옆에서 관리자 권한으로 불러온다. 일반 사용자가 쓸 수 있는 폴더에 두면 DLL을 바꿔 관리자 권한을 얻을 수 있다. 관리자만 쓸 수 있는 폴더(예: Program Files)에 둔다. 서비스로 옮기는 W4에서 설치 위치를 정한다.
 
 ### 가상 머신에서 할 실행 검증 (W2 항목에 더해)
 
@@ -179,6 +187,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 4. 연결 중 다른 창에서
    - `status --json`이 CONNECTED.
    - 두 번째 `connect`는 거부됨.
+   - 검증 도중(핸드셰이크 전)에 `disconnect`: connect가 CONNECTED를 쓰지 않고 끝나고, 그 뒤 기준과 같음.
 5. `disconnect`
    - 연결 프로세스가 끝남.
    - 어댑터, 경로, DNS, 필터가 없음.
