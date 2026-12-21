@@ -205,7 +205,7 @@ pub fn ping(address: Ipv4Addr) -> bool {
 }
 
 /// 확인 서버가 본문으로 돌려주는 출발지 IP. 터널이 기본 경로이므로 터널 안으로 나간다.
-/// 연결과 읽기에 각각 timeout까지 쓴다. connect의 제한 시간을 넘기지 않게 호출하는 쪽이 남은 시간을 준다.
+/// 연결과 읽기에 각각 timeout까지 쓴다. 응답이 조금씩 오면 읽기 호출마다 다시 기다리므로 합계가 조금 넘을 수 있다.
 pub fn egress_ip(exit: &Exit, timeout: Duration) -> Result<Ipv4Addr, String> {
     let mut stream = TcpStream::connect_timeout(&exit.egress_check.into(), timeout)
         .map_err(|error| format!("확인 서버 연결 실패: {error}"))?;

@@ -178,13 +178,16 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
             ))
         }
         Some(saved) => saved,
-        None => Saved {
-            exit: name.into(),
-            gateway: *exit.endpoint.ip(),
-            state: State::Disconnected,
-            last_checked_unix: None,
-            error: None,
-        },
+        None => {
+            refuse_other_connection(config, false)?;
+            Saved {
+                exit: name.into(),
+                gateway: *exit.endpoint.ip(),
+                state: State::Disconnected,
+                last_checked_unix: None,
+                error: None,
+            }
+        }
     };
     // 같은 출구라도 설정에서 게이트웨이 주소가 바뀌었으면 이전 주소의 규칙을 먼저 지운다.
     if saved.gateway != *exit.endpoint.ip() {
@@ -220,17 +223,34 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     }
 }
 
+/// 앱이 쓴 resolv.conf인데 이 설정의 상태 디렉터리에 상태도 원본도 없으면 다른 설정(state_dir)으로 연결 중이다.
+fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), String> {
+    if !has_state
+        && !resolv_original_path(config).exists()
+        && net::read_resolv_conf().is_ok_and(|text| text.starts_with(plan::RESOLV_MARKER))
+    {
+        return Err(format!(
+            "{}는 homevpn이 쓴 내용인데 원본이 상태 디렉터리 {}에 없음. 연결할 때와 같은 설정(HOMEVPN_CONFIG)으로 disconnect할 것",
+            net::RESOLV_CONF,
+            config.state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn restore_dns(config: &Config) -> Result<(), String> {
-    let symlink = fs::symlink_metadata(net::RESOLV_CONF)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let managed_elsewhere = match fs::symlink_metadata(net::RESOLV_CONF) {
+        Ok(metadata) => metadata.file_type().is_symlink(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
     let original_path = resolv_original_path(config);
     let original = match fs::read_to_string(&original_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{} 읽기 실패: {error}", original_path.display())),
     };
-    // 연결 중에 DNS 관리자가 링크로 바꿨으면 그쪽이 관리한다. 여기서 멈추면 disconnect가 끝나지 않아 네트워크가 잠긴다.
-    let decision = if symlink {
+    // 연결 중에 DNS 관리자가 링크로 바꿨거나 지웠으면 그쪽이 관리한다. 여기서 멈추면 disconnect가 끝나지 않아 네트워크가 잠긴다.
+    let decision = if managed_elsewhere {
         plan::DnsRestore::ChangedByOther
     } else {
         plan::dns_restore(&net::read_resolv_conf()?, &original)
@@ -256,19 +276,18 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         ));
         None
     });
-    // 앱이 쓴 resolv.conf인데 원본이 이 설정의 상태 디렉터리에 없으면 다른 설정으로 연결한 것이다.
     // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
-    if saved.is_none()
-        && !resolv_original_path(config).exists()
-        && net::read_resolv_conf().is_ok_and(|text| text.starts_with(plan::RESOLV_MARKER))
-    {
-        return Err(format!(
-            "{}는 homevpn이 쓴 내용인데 원본이 상태 디렉터리 {}에 없음. connect 때와 같은 설정(HOMEVPN_CONFIG)으로 disconnect할 것",
-            net::RESOLV_CONF,
-            config.state_dir.display()
-        ));
+    refuse_other_connection(config, saved.is_some())?;
+    match &saved {
+        Some(saved) => net::remove_routing(Some(saved.gateway)),
+        // 어느 게이트웨이였는지 모르므로 설정의 모든 출구 주소에 대해 앱 규칙(31999)을 지운다.
+        None => {
+            net::remove_routing(None);
+            for exit in config.exits.values() {
+                net::remove_routing(Some(*exit.endpoint.ip()));
+            }
+        }
     }
-    net::remove_routing(saved.as_ref().map(|saved| saved.gateway));
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
     net::remove_tunnel()?;
     restore_dns(config)?;
