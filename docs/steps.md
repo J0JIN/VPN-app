@@ -50,7 +50,7 @@ PR #1로 `main`에 병합됐다(2026-12-21). 결과는 `docs/m0-results.md`.
 
 집 PC와 무관하게 도쿄 게이트웨이로 나가는 경로를 만든다. M0에서 미룬 측정도 여기서 먼저 한다.
 
-1. 어댑터 비용과 MTU 측정: 어댑터 없는 WireGuard 대비 RTT, CPU, 처리량. 큰 패킷과 단편화. 같은 기기의 다른 프로세스가 어댑터·WireGuard 포트를 먼저 잡는 경우(루프백 접근 제한). 결과로 Python 어댑터를 유지할지 계획서의 Rust 구현으로 옮길지 정한다(M0 결과의 후속 결정)
+1. 어댑터 비용과 MTU 측정: 완료(실험망, `make lab-measure`). 결과와 권장안(조건부: M2 기능 개발은 Python, 실사용 전 Rust 전환)은 [adapter-measure-results.md](adapter-measure-results.md). Python 유지와 Rust 전환은 사용자와 마스터가 정한다. 남은 것: 실제 회선에서의 비용, 경로 MTU 탐색, 바깥에서 WireGuard 포트로 바로 들어오는 경로를 막는 방법
 2. 격리 실험망에 일본 게이트웨이 역할의 네임스페이스 추가: WireGuard 종단, 인터넷 방향 전달과 NAT
 3. Linux CLI: `homevpn connect japan`, `status --json`, `disconnect`
 4. 누수 방지: 전체 터널, DNS를 터널 안으로, 터널 밖 IPv6 차단. 정책 라우팅으로 터널 바깥 소켓이 터널로 다시 들어가지 않게 한다
