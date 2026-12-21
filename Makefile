@@ -59,3 +59,10 @@ lab-rust: .venv client/target/release/homevpn
 	@for i in 1 2 3; do echo "== lab-rust control $$i/3 =="; HV_PEER=rust bash lab/lab.sh control || exit 1; done
 	@HV_PEER=rust bash lab/lab.sh blocked
 
+# lab-measure와 같은 방법으로 Rust 어댑터의 비용을 잰다(루프백 시나리오 제외). 3회.
+.PHONY: lab-measure-rust
+lab-measure-rust: .venv client/target/release/homevpn
+	@for i in 1 2 3; do \
+	  while pgrep -x 'cargo|rustc' > /dev/null; do echo "빌드 진행 중: 30초 대기"; sleep 30; done; \
+	  echo "== lab-measure-rust $$i/3 =="; HV_PEER=rust bash lab/lab.sh measure || exit 1; \
+	done

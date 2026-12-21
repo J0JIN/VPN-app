@@ -135,8 +135,8 @@ if [ "$MODE" = control ] || [ -n "$RUST_PEER" ]; then . lab/control.sh; fi
 
 if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마다 다시 띄워야 해서 measure.py가 직접 띄운다
   set +e
-  "$PY" -m lab.measure --run-dir $R --server $SERVER --timeout "$TIMEOUT" \
-    --out ".lab/results/measure-$(date +%Y%m%dT%H%M%S).json"
+  HV_PEER=${HV_PEER:-} "$PY" -m lab.measure --run-dir $R --server $SERVER --timeout "$TIMEOUT" \
+    --out ".lab/results/measure-${HV_PEER:-python}-$(date +%Y%m%dT%H%M%S).json"
   rc=$?
   if [ $rc -ne 0 ]; then tail -n 20 $R/*.log; fi
   exit $rc
