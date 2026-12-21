@@ -1,0 +1,273 @@
+//! 시스템에 실제로 적용하는 부분: nft, ip, WireGuard netlink, resolv.conf, 터널 검증.
+
+use crate::config::Exit;
+use crate::plan::{
+    self, FWMARK, INTERFACE, NFT_TABLE, RULE_PRIORITY_GATEWAY, RULE_PRIORITY_SUPPRESS,
+    RULE_PRIORITY_TUNNEL,
+};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use wireguard_uapi::set::{AllowedIp, Device, Peer, WgDeviceF};
+use wireguard_uapi::{DeviceInterface, WgSocket};
+
+pub const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .args(arguments)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program} 실행 실패: {error}"))?;
+    if let Some(text) = input {
+        child
+            .stdin
+            .take()
+            .expect("stdin을 piped로 열었음")
+            .write_all(text.as_bytes())
+            .map_err(|error| format!("{program} 입력 실패: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("{program} 대기 실패: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "{program} {} 실패: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
+    run("nft", &["-f", "-"], Some(&plan::killswitch_ruleset(exit))).map(drop)
+}
+
+/// 표가 없어도 성공한다. 앱이 만든 표 하나만 지운다.
+pub fn remove_killswitch() -> Result<(), String> {
+    let text = format!("add table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n");
+    run("nft", &["-f", "-"], Some(&text)).map(drop)
+}
+
+fn interface_kind() -> Option<String> {
+    let text = run("ip", &["-d", "-o", "link", "show", "dev", INTERFACE], None).ok()?;
+    Some(
+        if text.contains(" wireguard ") {
+            "wireguard"
+        } else {
+            "other"
+        }
+        .into(),
+    )
+}
+
+pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
+    match interface_kind().as_deref() {
+        None => run("ip", &["link", "add", INTERFACE, "type", "wireguard"], None).map(drop)?,
+        Some("wireguard") => {}
+        Some(_) => {
+            return Err(format!(
+                "{INTERFACE}가 WireGuard가 아닌 인터페이스로 이미 있음"
+            ))
+        }
+    }
+    let endpoint = (*exit.endpoint.ip(), exit.endpoint.port()).into();
+    let everything = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let device = Device::from_ifname(INTERFACE)
+        .flags(vec![WgDeviceF::ReplacePeers])
+        .private_key(private_key)
+        .fwmark(FWMARK)
+        .peers(vec![Peer::from_public_key(&exit.public_key)
+            .endpoint(&endpoint)
+            .persistent_keepalive_interval(25)
+            .allowed_ips(vec![AllowedIp {
+                ipaddr: &everything,
+                cidr_mask: Some(0),
+            }])]);
+    WgSocket::connect()
+        .map_err(|error| format!("WireGuard netlink 연결 실패: {error}"))?
+        .set_device(device)
+        .map_err(|error| format!("WireGuard 설정 실패: {error}"))?;
+    let address = format!("{}/{}", exit.tunnel_address, exit.tunnel_prefix);
+    run("ip", &["-4", "addr", "flush", "dev", INTERFACE], None)?;
+    run(
+        "ip",
+        &["-4", "addr", "add", &address, "dev", INTERFACE],
+        None,
+    )?;
+    run("ip", &["link", "set", INTERFACE, "up"], None).map(drop)
+}
+
+/// 다른 프로그램의 같은 이름 인터페이스는 지우지 않는다. 인터페이스를 지우면 터널 경로표의 경로도 사라진다.
+pub fn remove_tunnel() -> Result<(), String> {
+    match interface_kind().as_deref() {
+        Some("wireguard") => run("ip", &["link", "del", INTERFACE], None).map(drop),
+        _ => Ok(()),
+    }
+}
+
+fn tunnel_rules(gateway: Option<Ipv4Addr>) -> Vec<String> {
+    let mut rules = Vec::new();
+    // 게이트웨이에서 오는 WireGuard UDP의 역경로 검사(rp_filter)가 터널 경로표로 계산돼 버려지지 않게
+    // 게이트웨이 주소는 main을 본다. 이 주소로 가는 WireGuard 외 평문은 차단표가 막는다.
+    if let Some(gateway) = gateway {
+        rules.push(format!(
+            "pref {RULE_PRIORITY_GATEWAY} to {gateway} table main"
+        ));
+    }
+    // 터널 경로표의 기본 경로보다 main의 구체적인 경로(연결된 대역 등)를 먼저 본다.
+    // 그 경로로 나가는 평문은 차단표가 막는다.
+    rules.push(format!(
+        "pref {RULE_PRIORITY_SUPPRESS} table main suppress_prefixlength 0"
+    ));
+    // WireGuard 소켓(표시 있음)은 main을 따라 바깥으로, 나머지는 터널 경로표로 간다.
+    rules.push(format!(
+        "pref {RULE_PRIORITY_TUNNEL} not fwmark {FWMARK} table {FWMARK}"
+    ));
+    rules
+}
+
+fn ip_rule(action: &str, rule: &str) -> Result<String, String> {
+    let mut arguments = vec!["-4", "rule", action];
+    arguments.extend(rule.split_whitespace());
+    run("ip", &arguments, None)
+}
+
+/// 규칙은 같은 내용으로 여러 번 추가될 수 있어 남은 것이 없을 때까지 지운다.
+/// 우선순위만이 아니라 내용 전체로 지정하므로 다른 프로그램의 규칙은 지우지 않는다.
+/// 게이트웨이 주소를 모르면(상태 파일 없음) 그 규칙은 건너뛴다.
+pub fn remove_routing(gateway: Option<Ipv4Addr>) {
+    for rule in tunnel_rules(gateway) {
+        while ip_rule("del", &rule).is_ok() {}
+    }
+}
+
+pub fn setup_routing(gateway: Ipv4Addr) -> Result<(), String> {
+    remove_routing(Some(gateway));
+    let table = FWMARK.to_string();
+    run(
+        "ip",
+        &[
+            "-4", "route", "replace", "default", "dev", INTERFACE, "table", &table,
+        ],
+        None,
+    )?;
+    for rule in tunnel_rules(Some(gateway)) {
+        ip_rule("add", &rule)?;
+    }
+    Ok(())
+}
+
+pub fn read_resolv_conf() -> Result<String, String> {
+    // 심볼릭 링크면 systemd-resolved 같은 관리자가 있다는 뜻이다. 그 연동은 아직 없으므로 건드리지 않는다.
+    let metadata = fs::symlink_metadata(RESOLV_CONF)
+        .map_err(|error| format!("{RESOLV_CONF} 확인 실패: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "{RESOLV_CONF}가 심볼릭 링크라 DNS를 바꾸지 않음(DNS 관리자 연동 미구현)"
+        ));
+    }
+    fs::read_to_string(RESOLV_CONF).map_err(|error| format!("{RESOLV_CONF} 읽기 실패: {error}"))
+}
+
+/// 제자리에 덮어쓴다. 이름 바꾸기로 교체하면 바인드 마운트된 파일(실험망)에서 실패하기 때문이다.
+pub fn write_resolv_conf(text: &str) -> Result<(), String> {
+    fs::write(RESOLV_CONF, text).map_err(|error| format!("{RESOLV_CONF} 쓰기 실패: {error}"))
+}
+
+pub fn handshake_done(exit: &Exit) -> Result<bool, String> {
+    let device = WgSocket::connect()
+        .map_err(|error| format!("WireGuard netlink 연결 실패: {error}"))?
+        .get_device(DeviceInterface::from_name(INTERFACE))
+        .map_err(|error| format!("WireGuard 상태 조회 실패: {error}"))?;
+    Ok(device
+        .peers
+        .iter()
+        .any(|peer| peer.public_key == exit.public_key && !peer.last_handshake_time.is_zero()))
+}
+
+pub fn ping(address: Ipv4Addr) -> bool {
+    run(
+        "ping",
+        &["-n", "-q", "-c", "1", "-W", "1", &address.to_string()],
+        None,
+    )
+    .is_ok()
+}
+
+/// 확인 서버가 본문으로 돌려주는 출발지 IP. 터널이 기본 경로이므로 터널 안으로 나간다.
+pub fn egress_ip(exit: &Exit) -> Result<Ipv4Addr, String> {
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&exit.egress_check.into(), timeout)
+        .map_err(|error| format!("확인 서버 연결 실패: {error}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .map_err(|error| format!("확인 서버 시간 제한 설정 실패: {error}"))?;
+    let request = format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", exit.egress_check.ip());
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("확인 서버 요청 실패: {error}"))?;
+    let mut response = Vec::new();
+    stream
+        .take(4096)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("확인 서버 응답 읽기 실패: {error}"))?;
+    parse_egress_response(&String::from_utf8_lossy(&response))
+}
+
+fn parse_egress_response(response: &str) -> Result<Ipv4Addr, String> {
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("확인 서버 응답 형식이 HTTP가 아님")?;
+    if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
+        return Err(format!(
+            "확인 서버 응답 코드가 200이 아님: {}",
+            head.lines().next().unwrap_or("")
+        ));
+    }
+    body.trim()
+        .parse()
+        .map_err(|_| "확인 서버 본문이 IPv4 주소가 아님".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_egress_response() {
+        let ok = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n203.0.113.10\n";
+        assert_eq!(
+            parse_egress_response(ok),
+            Ok("203.0.113.10".parse().unwrap())
+        );
+        assert!(parse_egress_response("HTTP/1.0 404 Not Found\r\n\r\n203.0.113.10").is_err());
+        assert!(parse_egress_response("HTTP/1.0 200 OK\r\n\r\n<html>").is_err());
+        assert!(parse_egress_response("garbage").is_err());
+    }
+
+    #[test]
+    fn rules_are_fully_specified_for_deletion() {
+        let rules = tunnel_rules(Some("203.0.113.10".parse().unwrap()));
+        assert_eq!(
+            rules,
+            [
+                "pref 31999 to 203.0.113.10 table main".to_string(),
+                "pref 32000 table main suppress_prefixlength 0".into(),
+                format!("pref 32001 not fwmark {FWMARK} table {FWMARK}"),
+            ]
+        );
+        assert_eq!(tunnel_rules(None), rules[1..]);
+    }
+}

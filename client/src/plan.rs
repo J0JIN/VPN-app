@@ -1,0 +1,276 @@
+//! 부작용 없는 로직: 상태 전이, 저장 상태, 상태 출력, 차단표와 resolv.conf 내용.
+
+use crate::config::Exit;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write;
+use std::net::Ipv4Addr;
+
+pub const INTERFACE: &str = "hv0";
+/// WireGuard 소켓에 붙이는 표시이자 터널 경로표 번호. wg-quick 기본값(51820)과 겹치지 않게 고른다.
+pub const FWMARK: u32 = 18518;
+pub const NFT_TABLE: &str = "homevpn";
+pub const RULE_PRIORITY_GATEWAY: u32 = 31999;
+pub const RULE_PRIORITY_SUPPRESS: u32 = 32000;
+pub const RULE_PRIORITY_TUNNEL: u32 = 32001;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum State {
+    Disconnected,
+    Connecting,
+    Connected,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    ConnectRequested,
+    Verified,
+    VerificationFailed,
+    CheckFailed,
+}
+
+/// CONNECTING에서 다시 연결 요청을 받는 경우는 connect가 중간에 죽은 뒤의 재시도다.
+/// 해제는 상태 파일을 지우는 것이므로(파일 없음 = DISCONNECTED) 전이로 다루지 않는다.
+pub fn transition(from: State, event: Event) -> Result<State, String> {
+    use Event::*;
+    use State::*;
+    match (from, event) {
+        (_, ConnectRequested) => Ok(Connecting),
+        (Connecting, Verified) => Ok(Connected),
+        (Connecting, VerificationFailed) => Ok(Blocked),
+        (Connected, CheckFailed) => Ok(Blocked),
+        _ => Err(format!("허용되지 않은 상태 전이: {from:?} -> {event:?}")),
+    }
+}
+
+/// 디스크(state_dir)에 남기는 상태. 키는 넣지 않는다. 파일이 없으면 DISCONNECTED다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub exit: String,
+    /// 해제할 때 게이트웨이 규칙을 정확히 지정해 지우려고 남긴다. 설정이 바뀌어도 지울 수 있다.
+    pub gateway: Ipv4Addr,
+    pub state: State,
+    pub last_checked_unix: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Status {
+    pub exit: Option<String>,
+    pub path: Option<&'static str>,
+    pub endpoint: Option<String>,
+    pub state: State,
+    pub last_checked: Option<String>,
+    pub error: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_percent: Option<f64>,
+    pub relay_bytes: Option<u64>,
+}
+
+/// 측정하지 않은 품질 값(RTT, 지터, 손실률, 중계 사용량)은 빈 값으로 둔다.
+pub fn status(saved: Option<&Saved>, exit: Option<&Exit>) -> Status {
+    let empty = Status {
+        exit: None,
+        path: None,
+        endpoint: None,
+        state: State::Disconnected,
+        last_checked: None,
+        error: None,
+        rtt_ms: None,
+        jitter_ms: None,
+        loss_percent: None,
+        relay_bytes: None,
+    };
+    match saved {
+        None => empty,
+        Some(saved) => Status {
+            exit: Some(saved.exit.clone()),
+            // 클라우드 출구는 중계 없이 게이트웨이에 바로 붙는다.
+            path: Some("direct"),
+            endpoint: exit.map(|exit| exit.endpoint.to_string()),
+            state: saved.state,
+            last_checked: saved.last_checked_unix.map(format_utc),
+            error: saved.error.clone(),
+            ..empty
+        },
+    }
+}
+
+pub fn format_utc(unix_seconds: u64) -> String {
+    let days = (unix_seconds / 86400) as i64;
+    let seconds_of_day = unix_seconds % 86400;
+    // Howard Hinnant의 civil_from_days
+    let shifted = days + 719468;
+    let era = shifted.div_euclid(146097);
+    let day_of_era = shifted - era * 146097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_of_day / 3600,
+        seconds_of_day / 60 % 60,
+        seconds_of_day % 60
+    )
+}
+
+/// 출력 방향 차단표. 루프백, 터널의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP만 허용한다.
+/// 같은 이름의 표가 있으면 한 트랜잭션 안에서 지우고 다시 만들어, 반복 적용해도 규칙이 겹치지 않는다.
+pub fn killswitch_ruleset(exit: &Exit) -> String {
+    let mut text = String::new();
+    writeln!(text, "add table inet {NFT_TABLE}").unwrap();
+    writeln!(text, "delete table inet {NFT_TABLE}").unwrap();
+    writeln!(text, "table inet {NFT_TABLE} {{").unwrap();
+    writeln!(text, "\tchain output {{").unwrap();
+    writeln!(text, "\t\ttype filter hook output priority 0; policy drop;").unwrap();
+    writeln!(text, "\t\toifname \"lo\" accept").unwrap();
+    writeln!(text, "\t\toifname \"{INTERFACE}\" meta nfproto ipv4 accept").unwrap();
+    writeln!(
+        text,
+        "\t\tmeta mark {FWMARK} ip daddr {} udp dport {} accept",
+        exit.endpoint.ip(),
+        exit.endpoint.port()
+    )
+    .unwrap();
+    writeln!(text, "\t}}").unwrap();
+    writeln!(text, "}}").unwrap();
+    text
+}
+
+/// 앱이 쓴 resolv.conf의 첫 줄. 상태 파일이 없어도 앱이 쓴 내용인지 알아볼 수 있다.
+pub const RESOLV_MARKER: &str =
+    "# homevpn이 만든 파일. homevpn disconnect가 원래 내용으로 되돌린다.\n";
+
+pub fn resolv_conf(exit: &Exit) -> String {
+    let mut text = String::from(RESOLV_MARKER);
+    for server in &exit.dns {
+        writeln!(text, "nameserver {server}").unwrap();
+    }
+    text
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DnsRestore {
+    WriteOriginal,
+    AlreadyOriginal,
+    /// 앱이 쓴 뒤 다른 프로그램이 바꿨다. 그 내용을 덮어쓰지 않는다.
+    ChangedByOther,
+}
+
+pub fn dns_restore(current: &str, original: &str) -> DnsRestore {
+    if current == original {
+        DnsRestore::AlreadyOriginal
+    } else if current.starts_with(RESOLV_MARKER) {
+        DnsRestore::WriteOriginal
+    } else {
+        DnsRestore::ChangedByOther
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Exit;
+
+    fn exit() -> Exit {
+        Exit {
+            endpoint: "203.0.113.10:51820".parse().unwrap(),
+            public_key: [7; 32],
+            tunnel_address: "10.66.0.2".parse().unwrap(),
+            tunnel_prefix: 32,
+            tunnel_check_ip: "10.66.0.1".parse().unwrap(),
+            dns: vec!["10.66.0.1".parse().unwrap(), "10.66.0.3".parse().unwrap()],
+            egress_check: "192.0.2.10:80".parse().unwrap(),
+            expected_egress_ip: "203.0.113.10".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn connected_only_through_verification() {
+        use Event::*;
+        use State::*;
+        assert_eq!(transition(Disconnected, ConnectRequested), Ok(Connecting));
+        assert_eq!(transition(Connecting, Verified), Ok(Connected));
+        assert_eq!(transition(Connecting, VerificationFailed), Ok(Blocked));
+        assert_eq!(transition(Connected, CheckFailed), Ok(Blocked));
+        assert_eq!(transition(Blocked, ConnectRequested), Ok(Connecting));
+        assert_eq!(transition(Connecting, ConnectRequested), Ok(Connecting));
+        assert!(transition(Disconnected, Verified).is_err());
+        assert!(transition(Blocked, Verified).is_err());
+        assert!(transition(Connected, Verified).is_err());
+        assert!(transition(Blocked, CheckFailed).is_err());
+    }
+
+    #[test]
+    fn killswitch_allows_only_tunnel_and_gateway() {
+        let rules = killswitch_ruleset(&exit());
+        assert!(rules.starts_with("add table inet homevpn\ndelete table inet homevpn\n"));
+        assert!(rules.contains("policy drop;"));
+        assert!(rules.contains("oifname \"hv0\" meta nfproto ipv4 accept"));
+        assert!(rules.contains("meta mark 18518 ip daddr 203.0.113.10 udp dport 51820 accept"));
+        assert_eq!(rules.matches("accept").count(), 3);
+    }
+
+    #[test]
+    fn resolv_conf_lists_exit_dns() {
+        let text = resolv_conf(&exit());
+        assert!(text.ends_with("nameserver 10.66.0.1\nnameserver 10.66.0.3\n"));
+    }
+
+    #[test]
+    fn dns_restore_keeps_foreign_changes() {
+        let ours = resolv_conf(&exit());
+        assert_eq!(dns_restore(&ours, "orig"), DnsRestore::WriteOriginal);
+        assert_eq!(dns_restore("orig", "orig"), DnsRestore::AlreadyOriginal);
+        assert_eq!(
+            dns_restore("nameserver 192.0.2.53\n", "orig"),
+            DnsRestore::ChangedByOther
+        );
+    }
+
+    #[test]
+    fn status_leaves_unmeasured_values_empty() {
+        let disconnected = serde_json::to_value(status(None, None)).unwrap();
+        assert_eq!(disconnected["state"], "DISCONNECTED");
+        assert!(disconnected["exit"].is_null());
+
+        let saved = Saved {
+            exit: "seoul".into(),
+            gateway: "203.0.113.10".parse().unwrap(),
+            state: State::Connected,
+            last_checked_unix: Some(1_798_000_000),
+            error: None,
+        };
+        let value = serde_json::to_value(status(Some(&saved), Some(&exit()))).unwrap();
+        assert_eq!(value["exit"], "seoul");
+        assert_eq!(value["state"], "CONNECTED");
+        assert_eq!(value["endpoint"], "203.0.113.10:51820");
+        assert_eq!(value["last_checked"], "2026-12-23T04:26:40Z");
+        for key in [
+            "rtt_ms",
+            "jitter_ms",
+            "loss_percent",
+            "relay_bytes",
+            "error",
+        ] {
+            assert!(value[key].is_null(), "{key}");
+        }
+    }
+
+    #[test]
+    fn formats_utc() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_798_243_199), "2026-12-25T23:59:59Z");
+    }
+}

@@ -6,3 +6,4 @@
 .lab/
 __pycache__/
 .worktrees/
+client/target/

@@ -1,5 +1,5 @@
 #!/bin/bash
-# M0 실험망. 사용자 네임스페이스 안에서만 동작하므로 root가 필요 없고 호스트 네트워크를 건드리지 않는다.
+# 실험망(M0. M1은 lab/exit.sh). 사용자 네임스페이스 안에서만 동작하므로 root가 필요 없고 호스트 네트워크를 건드리지 않는다.
 #
 #   cli(10.1.0.2) - nata(203.0.113.10) -+- pub/br0(203.0.113.1, 테스트 서버)
 #  home(10.2.0.2) - natb(203.0.113.20) -+
@@ -8,7 +8,7 @@
 # 실험망, 프로세스, 임시 키(/run tmpfs)는 이 스크립트가 끝나면 네임스페이스와 함께 사라진다.
 set -u
 cd "$(dirname "$0")/.."
-MODE=${1:?사용법: lab.sh fixed|direct|blocked|clean}
+MODE=${1:?사용법: lab.sh fixed|direct|blocked|exit|exit-blocked|clean}
 SELF=$PWD/lab/lab.sh
 PY=$PWD/.venv/bin/python
 TIMEOUT=${HV_TIMEOUT:-15}
@@ -74,6 +74,7 @@ umask 077
 R=/run/hv
 mount -t tmpfs tmpfs /run
 mkdir -p /run/netns $R
+case $MODE in exit|exit-blocked) . lab/exit.sh ;; esac  # M1 실험망은 lab/exit.sh가 만들고 끝낸다
 
 for n in pub nata natb cli home; do ip netns add $n; ip -n $n link set lo up; done
 ip -n pub link add br0 type bridge
