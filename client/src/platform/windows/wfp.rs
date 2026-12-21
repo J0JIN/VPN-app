@@ -1,10 +1,12 @@
 //! WFP(Windows Filtering Platform)에 차단표를 걸고 지운다. 관리자 권한이 필요하다.
 //! provider, sublayer, 필터를 모두 영구 객체로 만든다. 프로세스가 죽어도, 재부팅해도 남아 차단이 유지된다.
+//! 재부팅 때는 BFE가 시작되며 다시 적용되므로, 그 전(TCP/IP 시작~BFE 시작)의 짧은 구간은 막지 못한다.
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
 use super::rules::{Condition, Layer, Rule, BLOCK_RULES, MAX_FILTERS};
 use std::ffi::c_void;
 use std::mem::zeroed;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
@@ -92,7 +94,7 @@ impl AppId {
     fn current() -> Result<Self, String> {
         let path = std::env::current_exe()
             .map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
-        let path = wide(&path.to_string_lossy());
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut blob = null_mut();
         check("FwpmGetAppIdFromFileName0", unsafe {
             FwpmGetAppIdFromFileName0(path.as_ptr(), &mut blob)
@@ -116,7 +118,14 @@ fn layer_key(layer: Layer) -> GUID {
     }
 }
 
-fn condition(condition: Condition, app_id: &AppId) -> FWPM_FILTER_CONDITION0 {
+/// IPv6 대역 조건은 값을 포인터로 넘기므로 `networks`가 필터를 더할 때까지 살아 있어야 한다.
+/// Vec이 커지며 옮겨져도 주소가 바뀌지 않게 Box에 담는다.
+#[allow(clippy::vec_box)]
+fn condition(
+    condition: Condition,
+    app_id: &AppId,
+    networks: &mut Vec<Box<FWP_V6_ADDR_AND_MASK>>,
+) -> FWPM_FILTER_CONDITION0 {
     let (field_key, match_type, value) = match condition {
         Condition::Loopback => (
             FWPM_CONDITION_FLAGS,
@@ -159,6 +168,23 @@ fn condition(condition: Condition, app_id: &AppId) -> FWPM_FILTER_CONDITION0 {
                 },
             },
         ),
+        Condition::RemoteNetworkV6(address, prefix) => {
+            networks.push(Box::new(FWP_V6_ADDR_AND_MASK {
+                addr: address.octets(),
+                prefixLength: prefix,
+            }));
+            let network: &mut FWP_V6_ADDR_AND_MASK = networks.last_mut().expect("방금 넣었음");
+            (
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V6_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v6AddrMask: network,
+                    },
+                },
+            )
+        }
         Condition::OwnApplication => (
             FWPM_CONDITION_ALE_APP_ID,
             FWP_MATCH_EQUAL,
@@ -178,10 +204,11 @@ fn condition(condition: Condition, app_id: &AppId) -> FWPM_FILTER_CONDITION0 {
 fn add_filter(engine: &Engine, index: usize, rule: &Rule, app_id: &AppId) -> Result<(), String> {
     let mut provider = PROVIDER;
     let mut name = wide(rule.name);
+    let mut networks = Vec::new();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = rule
         .conditions
         .iter()
-        .map(|&item| condition(item, app_id))
+        .map(|&item| condition(item, app_id, &mut networks))
         .collect();
     let filter = FWPM_FILTER0 {
         filterKey: filter_key(index),
@@ -294,7 +321,8 @@ pub fn remove() -> Result<(), String> {
     Engine::open()?.transaction(remove_all)
 }
 
-/// 차단 필터(앞의 BLOCK_RULES개)가 모두 있는지. 엔진을 열 수 없으면(권한 없음 등) 없는 것으로 본다.
+/// 차단 필터(앞의 BLOCK_RULES개)가 모두 있고 동작이 차단인지.
+/// 엔진을 열 수 없으면(관리자 권한 없음, BFE 중지) 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다.
 pub fn present() -> bool {
     let Ok(engine) = Engine::open() else {
         return false;
@@ -302,11 +330,12 @@ pub fn present() -> bool {
     (0..BLOCK_RULES).all(|index| {
         let key = filter_key(index);
         let mut filter: *mut FWPM_FILTER0 = null_mut();
-        let found = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } == 0;
-        if found {
-            unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
+        if unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } != 0 {
+            return false;
         }
-        found
+        let blocks = unsafe { (*filter).action.r#type } == FWP_ACTION_BLOCK;
+        unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
+        blocks
     })
 }
 

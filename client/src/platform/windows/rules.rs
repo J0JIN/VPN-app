@@ -1,7 +1,7 @@
 //! WFP 차단표의 규칙 목록. OS를 부르지 않고 만들어 단위 시험한다.
 //! 차단 규칙은 앞에 두어 필터 키 번호(0..BLOCK_RULES)를 고정한다. 차단표가 있는지는 그 키로 확인한다.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 /// 지울 때 시도하는 필터 키 수. 규칙이 이보다 많아지면 키가 남으므로 함께 올린다(복구 스크립트도).
 pub const MAX_FILTERS: usize = 64;
@@ -29,6 +29,8 @@ pub enum Condition {
     LocalPort(u16),
     RemotePort(u16),
     RemoteAddress(Ipv4Addr),
+    /// IPv6 원격 주소 대역(주소, 접두사 길이)
+    RemoteNetworkV6(Ipv6Addr, u8),
     /// 이 실행 파일이 연 소켓. WireGuardNT의 소켓은 어댑터를 올린 프로세스의 것이다.
     OwnApplication,
 }
@@ -52,7 +54,16 @@ fn permit(name: &'static str, layer: Layer, conditions: Vec<Condition>) -> Rule 
     }
 }
 
+const LINK_LOCAL: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
+const LINK_MULTICAST: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0), 16);
+/// DHCPv6 서버와 중계기 멀티캐스트(ff02::1:2)
+const DHCPV6_SERVERS: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128);
+
 /// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP, 게이트웨이로 가는 WireGuard UDP만 허용한다.
+/// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
 /// 터널 인터페이스와 터널 DNS 허용은 터널을 올리는 단계에서 더한다.
 pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
     use Condition::*;
@@ -71,20 +82,37 @@ pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
         rules.push(permit("homevpn permit loopback", layer, vec![Loopback]));
     }
     // DHCP가 막히면 주소 임대가 끝나 바깥 연결이 끊긴다(Linux M1에서 남긴 문제).
-    for layer in [ConnectV4, AcceptV4] {
-        rules.push(permit(
-            "homevpn permit DHCPv4",
-            layer,
-            vec![Protocol(UDP), LocalPort(68), RemotePort(67)],
-        ));
-    }
-    for layer in [ConnectV6, AcceptV6] {
-        rules.push(permit(
-            "homevpn permit DHCPv6",
-            layer,
-            vec![Protocol(UDP), LocalPort(546), RemotePort(547)],
-        ));
-    }
+    // 나가는 쪽은 브로드캐스트만 허용한다. 서버로 직접 보내는 갱신이 막히면 Windows는 브로드캐스트로 다시 받는다.
+    rules.push(permit(
+        "homevpn permit DHCPv4 out",
+        ConnectV4,
+        vec![
+            Protocol(UDP),
+            LocalPort(68),
+            RemotePort(67),
+            RemoteAddress(Ipv4Addr::BROADCAST),
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv4 in",
+        AcceptV4,
+        vec![Protocol(UDP), LocalPort(68), RemotePort(67)],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv6 out",
+        ConnectV6,
+        vec![
+            Protocol(UDP),
+            LocalPort(546),
+            RemotePort(547),
+            DHCPV6_SERVERS,
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv6 in",
+        AcceptV6,
+        vec![Protocol(UDP), LocalPort(546), RemotePort(547), LINK_LOCAL],
+    ));
     // 라우터 요청, 이웃 요청·광고는 나가고 라우터 광고, 이웃 요청·광고, 리디렉트는 들어온다.
     rules.push(permit(
         "homevpn permit NDP out",
@@ -94,6 +122,8 @@ pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
             LocalPort(133),
             LocalPort(135),
             LocalPort(136),
+            LINK_MULTICAST,
+            LINK_LOCAL,
         ],
     ));
     rules.push(permit(
@@ -105,6 +135,7 @@ pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
             LocalPort(135),
             LocalPort(136),
             LocalPort(137),
+            LINK_LOCAL,
         ],
     ));
     rules.push(permit(
@@ -178,30 +209,56 @@ mod tests {
         // 게이트웨이 주소로 가는 다른 허용은 없다.
         let to_gateway = rules.iter().filter(|rule| {
             rule.conditions
-                .iter()
-                .any(|condition| matches!(condition, Condition::RemoteAddress(_)))
+                .contains(&Condition::RemoteAddress("203.0.113.10".parse().unwrap()))
         });
         assert_eq!(to_gateway.count(), 1);
     }
 
     #[test]
-    fn dhcp_and_ndp_are_port_or_type_limited() {
+    fn dhcp_and_ndp_stay_on_the_link() {
         let rules = rules();
-        let dhcp4: Vec<_> = rules
-            .iter()
-            .filter(|rule| rule.name.ends_with("DHCPv4"))
-            .collect();
-        assert_eq!(dhcp4.len(), 2);
-        for rule in dhcp4 {
-            assert!(rule.conditions.contains(&Condition::LocalPort(68)));
-            assert!(rule.conditions.contains(&Condition::RemotePort(67)));
+        let find = |suffix: &str| {
+            rules
+                .iter()
+                .find(|rule| rule.name.ends_with(suffix))
+                .unwrap()
+        };
+        let dhcp4_out = find("DHCPv4 out");
+        assert_eq!(dhcp4_out.layer, Layer::ConnectV4);
+        for condition in [
+            Condition::LocalPort(68),
+            Condition::RemotePort(67),
+            Condition::RemoteAddress(Ipv4Addr::BROADCAST),
+        ] {
+            assert!(dhcp4_out.conditions.contains(&condition));
         }
-        let ndp_out = rules
-            .iter()
-            .find(|rule| rule.name.ends_with("NDP out"))
-            .unwrap();
+        assert!(find("DHCPv6 out").conditions.contains(&DHCPV6_SERVERS));
+        let ndp_out = find("NDP out");
         assert_eq!(ndp_out.layer, Layer::ConnectV6);
         assert!(ndp_out.conditions.contains(&Condition::Protocol(ICMPV6)));
         assert!(!ndp_out.conditions.contains(&Condition::LocalPort(128)));
+        // 나가는 IPv6 허용은 모두 링크 안 주소로 묶여 있다.
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.permit && rule.layer == Layer::ConnectV6)
+            .filter(|rule| !rule.conditions.contains(&Condition::Loopback))
+        {
+            let networks: Vec<u16> = rule
+                .conditions
+                .iter()
+                .filter_map(|condition| match condition {
+                    Condition::RemoteNetworkV6(address, _) => Some(address.segments()[0]),
+                    _ => None,
+                })
+                .collect();
+            assert!(!networks.is_empty(), "{}", rule.name);
+            assert!(
+                networks
+                    .iter()
+                    .all(|first| *first == 0xfe80 || *first == 0xff02),
+                "{}",
+                rule.name
+            );
+        }
     }
 }
