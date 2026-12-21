@@ -1,0 +1,511 @@
+//! ICE 경로와 어댑터. ICE 판단(연결성 검사, 선택된 쌍, 동의 확인)은 rtc-ice에 맡기고, 소켓은 여기서 갖는다.
+//!
+//! 어댑터: WireGuard는 루프백의 어댑터 소켓을 피어 주소로 쓰고, 어댑터는 ICE가 검증한 바로 그 소켓으로
+//! 이미 암호화된 데이터그램을 옮긴다. 암호화와 패킷 인증은 WireGuard가 한다.
+//! WireGuard에는 모든 패킷이 루프백에서 온 것으로 보여 출발지별 방어가 듣지 않으므로 출처는 여기서 거른다.
+
+use crate::control::Offer;
+use bytes::BytesMut;
+use rtc_ice::candidate::candidate_host::CandidateHostConfig;
+use rtc_ice::candidate::candidate_server_reflexive::CandidateServerReflexiveConfig;
+use rtc_ice::candidate::{unmarshal_candidate, Candidate, CandidateConfig, CandidateType};
+use rtc_ice::mdns::MulticastDnsMode;
+use rtc_ice::state::ConnectionState;
+use rtc_ice::{Agent, AgentConfig, Event};
+use rtc_shared::{TransportContext, TransportMessage, TransportProtocol};
+use rtc_stun::message::{is_stun_message, Getter, Message, BINDING_REQUEST, BINDING_SUCCESS};
+use rtc_stun::xoraddr::XorMappedAddress;
+use sansio::Protocol;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 한 번에 읽는 데이터그램 크기. WireGuard는 터널 MTU 9000에서도 9,032바이트를 넘지 않는다(M1 측정).
+const DATAGRAM_MAX: usize = 65535;
+/// 어댑터가 WireGuard를 올리기 전에 상대에게서 받은 데이터그램을 이만큼만 보관한다.
+const EARLY_DATA_LIMIT: usize = 64;
+/// 루프를 이보다 오래 막지 않는다. 멈춤 신호와 통계 요청을 이 간격 안에 본다.
+const POLL_CAP: Duration = Duration::from_millis(200);
+const STUN_ATTEMPTS: u32 = 3;
+const STUN_WAIT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct AdapterStats {
+    pub to_peer_packets: u64,
+    pub to_peer_bytes: u64,
+    pub from_peer_packets: u64,
+    pub from_peer_bytes: u64,
+    pub dropped_foreign_packets: u64,
+}
+
+/// `ip -o -4 addr show up`에서 ICE host 후보로 쓸 주소를 고른다.
+/// 루프백, 호스트 범위 주소, 터널 인터페이스(제외 목록)는 뺀다. 터널 주소가 후보로 올라가면 안 된다(M0에서 관측).
+pub fn host_addresses(ip_output: &str, excluded_interfaces: &[&str]) -> Vec<Ipv4Addr> {
+    ip_output
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let interface = fields.get(1)?.split('@').next()?;
+            let address = fields.get(3)?.split('/').next()?.parse::<Ipv4Addr>().ok()?;
+            let scope_host = fields
+                .windows(2)
+                .any(|pair| pair[0] == "scope" && pair[1] == "host");
+            let excluded = interface == "lo" || excluded_interfaces.contains(&interface);
+            (fields.get(2) == Some(&"inet") && !scope_host && !excluded && !address.is_loopback())
+                .then_some(address)
+        })
+        .collect()
+}
+
+pub enum Ended {
+    /// 멈춤 신호(SIGTERM, 폐기 등)를 받았다.
+    Stopped,
+    /// ICE 동의 확인이 실패했다. 경로가 끊긴 것으로 본다.
+    PathFailed,
+}
+
+pub struct IceLink {
+    agent: Agent,
+    sockets: Vec<UdpSocket>,
+    /// (보내는 소켓의 주소, 상대 주소). 선택된 쌍이 바뀌면 rtc-ice가 알려 준다.
+    selected: Option<(SocketAddr, SocketAddr)>,
+    selected_types: Option<(CandidateType, CandidateType)>,
+    early_data: VecDeque<Vec<u8>>,
+    failed: bool,
+    pub stats: AdapterStats,
+}
+
+fn ice_error(context: &str) -> impl Fn(rtc_shared::error::Error) -> String + '_ {
+    move |error| format!("{context}: {error}")
+}
+
+fn readable(fds: &[i32], timeout: Duration) -> Result<Vec<bool>, String> {
+    let mut poll_fds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: poll_fds는 길이가 맞는 유효한 배열이고 호출 동안 살아 있다.
+    let result = unsafe {
+        libc::poll(
+            poll_fds.as_mut_ptr(),
+            poll_fds.len() as libc::nfds_t,
+            milliseconds,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == ErrorKind::Interrupted {
+            return Ok(vec![false; fds.len()]);
+        }
+        return Err(format!("poll 실패: {error}"));
+    }
+    Ok(poll_fds
+        .iter()
+        .map(|poll_fd| poll_fd.revents != 0)
+        .collect())
+}
+
+/// 같은 소켓으로 STUN Binding을 보내 NAT가 붙인 바깥 주소(srflx)를 얻는다. 답이 없으면 None.
+fn reflexive_address(
+    socket: &UdpSocket,
+    stun_server: SocketAddrV4,
+) -> Result<Option<SocketAddr>, String> {
+    let mut request = Message::new();
+    request
+        .build(&[
+            Box::new(rtc_stun::message::TransactionId::new()),
+            Box::new(BINDING_REQUEST),
+        ])
+        .map_err(|error| format!("STUN 요청 생성 실패: {error}"))?;
+    let mut buffer = vec![0u8; 1500];
+    for _ in 0..STUN_ATTEMPTS {
+        socket
+            .send_to(&request.raw, stun_server)
+            .map_err(|error| format!("STUN 요청 송신 실패: {error}"))?;
+        let deadline = Instant::now() + STUN_WAIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if !readable(&[socket.as_raw_fd()], left)?[0] {
+                break;
+            }
+            let (length, from) = match socket.recv_from(&mut buffer) {
+                Ok(received) => received,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(format!("STUN 응답 수신 실패: {error}")),
+            };
+            let mut response = Message::new();
+            if from != SocketAddr::V4(stun_server)
+                || response.unmarshal_binary(&buffer[..length]).is_err()
+                || response.typ != BINDING_SUCCESS
+                || response.transaction_id != request.transaction_id
+            {
+                continue;
+            }
+            let mut mapped = XorMappedAddress::default();
+            if mapped.get_from(&response).is_ok() {
+                return Ok(Some(SocketAddr::new(mapped.ip, mapped.port)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+impl IceLink {
+    /// host 주소마다 소켓을 하나씩 열고 host와 srflx 후보를 모은다. 후보를 상대에게 알리기 전이다.
+    pub fn gather(
+        stun_server: SocketAddrV4,
+        excluded_interfaces: &[&str],
+        controlling: bool,
+    ) -> Result<Self, String> {
+        let output = crate::net::ip_addresses()?;
+        let addresses = host_addresses(&output, excluded_interfaces);
+        if addresses.is_empty() {
+            return Err("ICE 후보로 쓸 주소가 없음".into());
+        }
+        let config = AgentConfig {
+            candidate_types: vec![CandidateType::Host, CandidateType::ServerReflexive],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            is_controlling: controlling,
+            ..Default::default()
+        };
+        let provider = rtc_ice::crypto::default_provider()
+            .map_err(|error| format!("ICE 암호 공급자 생성 실패: {error}"))?;
+        let mut agent = Agent::new(Instant::now(), Arc::new(config), provider)
+            .map_err(ice_error("ICE 에이전트 생성 실패"))?;
+        let mut sockets = Vec::new();
+        for address in addresses {
+            let socket = UdpSocket::bind((address, 0))
+                .map_err(|error| format!("ICE 소켓 바인드 실패({address}): {error}"))?;
+            socket
+                .set_nonblocking(true)
+                .map_err(|error| format!("ICE 소켓 설정 실패: {error}"))?;
+            let local = socket
+                .local_addr()
+                .map_err(|error| format!("ICE 소켓 주소 확인 실패: {error}"))?;
+            let host = CandidateHostConfig {
+                base_config: CandidateConfig {
+                    network: "udp".into(),
+                    address: local.ip().to_string(),
+                    port: local.port(),
+                    component: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .new_candidate_host()
+            .map_err(ice_error("host 후보 생성 실패"))?;
+            agent
+                .add_local_candidate(host)
+                .map_err(ice_error("host 후보 추가 실패"))?;
+            if let Some(mapped) =
+                reflexive_address(&socket, stun_server)?.filter(|mapped| *mapped != local)
+            {
+                let reflexive = CandidateServerReflexiveConfig {
+                    base_config: CandidateConfig {
+                        network: "udp".into(),
+                        address: mapped.ip().to_string(),
+                        port: mapped.port(),
+                        component: 1,
+                        ..Default::default()
+                    },
+                    rel_addr: local.ip().to_string(),
+                    rel_port: local.port(),
+                    url: None,
+                }
+                .new_candidate_server_reflexive()
+                .map_err(ice_error("srflx 후보 생성 실패"))?;
+                agent
+                    .add_local_candidate(reflexive)
+                    .map_err(ice_error("srflx 후보 추가 실패"))?;
+            }
+            sockets.push(socket);
+        }
+        let mut link = Self {
+            agent,
+            sockets,
+            selected: None,
+            selected_types: None,
+            early_data: VecDeque::new(),
+            failed: false,
+            stats: AdapterStats::default(),
+        };
+        // 후보를 알리기 전에 온 데이터는 상대가 보낸 것일 수 없다. 남은 것을 버린다.
+        for index in 0..link.sockets.len() {
+            while link.receive_one(index, &mut vec![0u8; 1500]).is_some() {
+                link.stats.dropped_foreign_packets += 1;
+            }
+        }
+        Ok(link)
+    }
+
+    pub fn local_offer(&self) -> Offer {
+        let credentials = self.agent.get_local_credentials();
+        Offer {
+            ufrag: credentials.ufrag.clone(),
+            pwd: credentials.pwd.clone(),
+            candidates: self
+                .agent
+                .get_local_candidates()
+                .iter()
+                .map(Candidate::marshal)
+                .collect(),
+        }
+    }
+
+    pub fn start(&mut self, remote: &Offer, controlling: bool) -> Result<(), String> {
+        for line in &remote.candidates {
+            // 상대 후보 중 해석할 수 없는 것(IPv6, 형식 오류)은 건너뛴다. 남은 것으로 검사한다.
+            if let Ok(candidate) = unmarshal_candidate(line) {
+                let _ = self.agent.add_remote_candidate(candidate);
+            }
+        }
+        self.agent
+            .start_connectivity_checks(
+                Instant::now(),
+                controlling,
+                remote.ufrag.clone(),
+                remote.pwd.clone(),
+            )
+            .map_err(ice_error("연결성 검사 시작 실패"))?;
+        self.flush()
+    }
+
+    /// (내 후보 종류, 주소, 포트), (상대 후보 종류, 주소, 포트). 상태 보고용.
+    pub fn pair(&self) -> Option<[(String, SocketAddr); 2]> {
+        let (local, remote) = self.selected?;
+        let (local_type, remote_type) = self.selected_types?;
+        Some([
+            (local_type.to_string(), local),
+            (remote_type.to_string(), remote),
+        ])
+    }
+
+    fn fds(&self) -> Vec<i32> {
+        self.sockets.iter().map(AsRawFd::as_raw_fd).collect()
+    }
+
+    /// rtc-ice가 내놓은 송신과 이벤트를 처리한다.
+    fn flush(&mut self) -> Result<(), String> {
+        while let Some(transmit) = self.agent.poll_write() {
+            let local = transmit.transport.local_addr;
+            if let Some(socket) = self
+                .sockets
+                .iter()
+                .find(|socket| socket.local_addr().ok() == Some(local))
+            {
+                // 송신 버퍼가 차서 못 보낸 STUN은 rtc-ice가 다시 보낸다.
+                let _ = socket.send_to(&transmit.message, transmit.transport.peer_addr);
+            }
+        }
+        while let Some(tagged) = self.agent.poll_event() {
+            match tagged.event {
+                Event::ConnectionStateChange(ConnectionState::Failed) => self.failed = true,
+                Event::SelectedCandidatePairChange(local, remote) => {
+                    self.selected = Some((local.base_addr(), remote.addr()));
+                    self.selected_types = Some((local.candidate_type(), remote.candidate_type()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_timeout(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        if self.agent.poll_timeout().is_some_and(|due| due <= now) {
+            self.agent
+                .handle_timeout(now)
+                .map_err(ice_error("ICE 타이머 처리 실패"))?;
+        }
+        self.flush()
+    }
+
+    fn wait_time(&mut self) -> Duration {
+        self.agent
+            .poll_timeout()
+            .map(|due| due.saturating_duration_since(Instant::now()))
+            .unwrap_or(POLL_CAP)
+            .min(POLL_CAP)
+    }
+
+    /// 소켓 하나에서 데이터그램 하나를 읽는다. STUN이면 rtc-ice에 넣고, 상대의 데이터면 돌려준다.
+    /// 읽을 것이 없으면 None, 버렸거나 STUN이었으면 Some(None).
+    fn receive_one(&mut self, index: usize, buffer: &mut [u8]) -> Option<Option<usize>> {
+        let socket = &self.sockets[index];
+        let (length, from) = match socket.recv_from(buffer) {
+            Ok(received) => received,
+            Err(_) => return None,
+        };
+        let local = socket.local_addr().ok()?;
+        let data = &buffer[..length];
+        if is_stun_message(data) {
+            // 무결성 검사에 실패한 STUN과 모르는 상대의 요청은 rtc-ice가 거른다.
+            let _ = self.agent.handle_read(TransportMessage {
+                now: Instant::now(),
+                transport: TransportContext {
+                    local_addr: local,
+                    peer_addr: from,
+                    transport_protocol: TransportProtocol::UDP,
+                    ecn: None,
+                },
+                message: BytesMut::from(data),
+            });
+            return Some(None);
+        }
+        // 선택 뒤에는 선택된 상대만, 선택 전에는 STUN 인증을 마친 상대만 받는다.
+        let allowed = match self.selected {
+            Some((_, remote)) => remote == from,
+            None => self.agent.is_authenticated_remote(from),
+        };
+        if allowed {
+            Some(Some(length))
+        } else {
+            self.stats.dropped_foreign_packets += 1;
+            Some(None)
+        }
+    }
+
+    /// 선택된 쌍이 생길 때까지 연결성 검사를 돌린다. 그 사이 상대가 먼저 보낸 데이터(WireGuard 핸드셰이크)는 보관한다.
+    pub fn connect(&mut self, deadline: Instant, stop: &AtomicBool) -> Result<(), String> {
+        let mut buffer = vec![0u8; DATAGRAM_MAX];
+        loop {
+            if self.failed {
+                return Err("ICE 연결성 검사 실패".into());
+            }
+            if self.selected.is_some()
+                && matches!(
+                    self.agent.state(),
+                    ConnectionState::Connected | ConnectionState::Completed
+                )
+            {
+                return Ok(());
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("중단됨".into());
+            }
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("ICE 연결성 검사 시간 초과")?;
+            let wait = self.wait_time().min(left);
+            let ready = readable(&self.fds(), wait)?;
+            for (index, _) in ready.into_iter().enumerate().filter(|(_, ready)| *ready) {
+                loop {
+                    match self.receive_one(index, &mut buffer) {
+                        None => break,
+                        Some(Some(length)) if self.early_data.len() < EARLY_DATA_LIMIT => {
+                            self.early_data.push_back(buffer[..length].to_vec())
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            self.handle_timeout()?;
+        }
+    }
+
+    /// 어댑터: 루프백의 WireGuard와 선택된 상대 사이에서 데이터그램을 옮긴다. 멈춤 신호나 경로 실패까지 돈다.
+    /// on_tick은 루프를 돌 때마다(최대 POLL_CAP 간격) 불린다.
+    pub fn forward(
+        &mut self,
+        loopback: &UdpSocket,
+        wireguard: SocketAddr,
+        stop: &AtomicBool,
+        on_tick: &mut dyn FnMut(&Self),
+    ) -> Result<Ended, String> {
+        loopback
+            .set_nonblocking(true)
+            .map_err(|error| format!("어댑터 소켓 설정 실패: {error}"))?;
+        while let Some(data) = self.early_data.pop_front() {
+            self.deliver(loopback, wireguard, &data);
+        }
+        let mut buffer = vec![0u8; DATAGRAM_MAX];
+        let mut fds = self.fds();
+        fds.push(loopback.as_raw_fd());
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(Ended::Stopped);
+            }
+            if self.failed {
+                return Ok(Ended::PathFailed);
+            }
+            on_tick(self);
+            let ready = readable(&fds, self.wait_time())?;
+            let (ice_ready, loopback_ready) = ready.split_at(self.sockets.len());
+            for (index, _) in ice_ready.iter().enumerate().filter(|(_, ready)| **ready) {
+                loop {
+                    match self.receive_one(index, &mut buffer) {
+                        None => break,
+                        Some(Some(length)) => self.deliver(loopback, wireguard, &buffer[..length]),
+                        Some(None) => {}
+                    }
+                }
+            }
+            if loopback_ready[0] {
+                while let Ok((length, from)) = loopback.recv_from(&mut buffer) {
+                    // 로컬 WireGuard가 보낸 것만 상대에게 보낸다.
+                    if from != wireguard {
+                        continue;
+                    }
+                    self.send_to_peer(&buffer[..length]);
+                }
+            }
+            self.handle_timeout()?;
+        }
+    }
+
+    fn deliver(&mut self, loopback: &UdpSocket, wireguard: SocketAddr, data: &[u8]) {
+        if loopback.send_to(data, wireguard).is_ok() {
+            self.stats.from_peer_packets += 1;
+            self.stats.from_peer_bytes += data.len() as u64;
+        }
+    }
+
+    fn send_to_peer(&mut self, data: &[u8]) {
+        let Some((local, remote)) = self.selected else {
+            return;
+        };
+        let Some(socket) = self
+            .sockets
+            .iter()
+            .find(|socket| socket.local_addr().ok() == Some(local))
+        else {
+            return;
+        };
+        if socket.send_to(data, remote).is_ok() {
+            self.stats.to_peer_packets += 1;
+            self.stats.to_peer_bytes += data.len() as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_addresses_skip_loopback_and_tunnel() {
+        let output = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0@if5    inet 10.1.0.2/24 brd 10.1.0.255 scope global eth0\\       valid_lft forever preferred_lft forever
+3: wg0    inet 10.99.0.1/24 scope global wg0\\       valid_lft forever preferred_lft forever
+4: hv0    inet 10.66.0.2/32 scope global hv0\\       valid_lft forever preferred_lft forever
+5: dummy0    inet 192.0.2.7/32 scope host dummy0\\       valid_lft forever preferred_lft forever
+6: eth1    inet 198.51.100.2/24 scope global eth1\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            host_addresses(output, &["wg0", "hv0"]),
+            vec![Ipv4Addr::new(10, 1, 0, 2), Ipv4Addr::new(198, 51, 100, 2)]
+        );
+        assert_eq!(host_addresses(output, &[]).len(), 4);
+        assert!(host_addresses("garbage\n", &[]).is_empty());
+    }
+}

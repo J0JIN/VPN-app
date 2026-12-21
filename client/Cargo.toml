@@ -2,11 +2,18 @@
 name = "homevpn"
 version = "0.1.0"
 edition = "2021"
-description = "HomeVPN 클라이언트 CLI. 현재는 클라우드 출구(M1)만 있다."
+description = "HomeVPN 클라이언트 CLI와 Home Agent. 클라우드 출구(M1)와 집 직접 연결(M2)."
 publish = false
 
 [dependencies]
 base64 = "0.23"
+bytes = "1"
+libc = "0.2"
+rtc-ice = "0.21.4"
+rtc-shared = { version = "0.21.4", default-features = false }
+rtc-stun = "0.21.4"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+sansio = "1.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wireguard-uapi = "3.0.1"
