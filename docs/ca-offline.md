@@ -9,7 +9,7 @@
   - `register`: 서버에서 CA 키 없이 등록한다. `ca.pem`으로 인증서가 이 CA의 기기 인증서인지 확인하고, 이름을 대조한 뒤 지문을 넣는다.
   - `sign-server`: 서버 인증서를 갱신할 때 서명한다.
   - `approve`는 `sign` + `register`로 남겼다. 실험망과, CA 키가 한곳에 있는 경우에 쓴다.
-- 서명은 openssl 1.1.1에서도 된다(개발 PC의 Git 동봉 openssl). 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 내용(이름, 확장)은 예전과 같다.
+- 서명은 openssl 1.1.1에서도 된다(개발 PC의 Git 동봉 openssl). 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 이름(출력 형태)과 확장은 예전과 같다. 주체의 문자열 인코딩은 이제 CSR이 정한다. 서버는 인증서 지문으로만 인증하므로 보안에는 영향이 없다.
 - 실험망 `lab-control`(과 같은 설정을 쓰는 `lab-agent`)이 이제 CA 키를 서버 디렉터리 밖으로 옮긴 상태에서 서명과 등록을 나눠 한다.
 - 권장 보관 위치: 개발 PC의 `%USERPROFILE%\HomeVPN-CA`(OneDrive 밖). 아래 "보관 위치".
 
@@ -40,7 +40,7 @@
 
 ## 이전 절차(실서버, 사용자가 있을 때)
 
-개발 PC의 Git Bash에서 실행한다. `<서버>`는 SSH 접속 이름이다.
+개발 PC의 Git Bash에서 실행한다. `<서버>`는 SSH 접속 이름이다. Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾸므로, 개발 PC에서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다.
 
 ```bash
 # 1. 보관 폴더를 만들고 사용자만 접근하게 한다
@@ -82,26 +82,40 @@ openssl pkey -in device.key -pubout -outform DER | sha256sum
 # 개발 PC(저장소 최상위의 Git Bash): CSR만 받아 서명한다
 python -m control.admin --dir ~/HomeVPN-CA sign <이름> device.csr --expect <지문> --out <이름>.pem
 
+# 개발 PC → 서버: 인증서를 서비스 계정이 읽을 수 있는 곳에 둔다(인증서는 공개 정보다)
+cat <이름>.pem | ssh <서버> 'sudo -u homevpn-control tee /var/lib/homevpn-control/<이름>.pem > /dev/null'
+
 # 서버(서비스 계정): 인증서를 확인해 등록하고 쌍을 승인한다
+ssh <서버>
 cd /opt/homevpn-control
-sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control register <이름> client|home <이름>.pem <WireGuard 공개키>
+sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control register <이름> client|home /var/lib/homevpn-control/<이름>.pem <WireGuard 공개키>
 sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control pair <client 이름> <home 이름>
+sudo -u homevpn-control rm /var/lib/homevpn-control/<이름>.pem
 ```
+
+마지막으로 `<이름>.pem`을 기기에 넘긴다.
 
 서버의 관리 명령이 이제 모두 서비스 계정으로 돈다. root로 서비스 계정 소유의 SQLite를 다루던 위험(배포 결과 문서의 알려진 사항)이 없어진다.
 
 ### 서버 인증서 갱신(만료 2029-03-25, 또는 고정 IP가 바뀔 때)
 
+데이터 디렉터리는 서비스 계정만 들어갈 수 있다(0700). 그래서 서버 쪽 명령은 모두 서비스 계정의 셸 안에서 `cd`한다.
+
 ```bash
-# 서버: 새 키와 CSR을 데이터 디렉터리에서 서비스 계정으로 만든다. 키는 서버 밖으로 나가지 않는다
-ssh <서버> 'cd /var/lib/homevpn-control && sudo -u homevpn-control sh -c "umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout server.key.new -out server.csr -subj /CN=control"'
+# 서버: 새 키와 CSR을 서비스 계정으로 만든다. 키는 서버 밖으로 나가지 않는다
+ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout server.key.new -out server.csr -subj /CN=control"'
 ssh <서버> 'sudo cat /var/lib/homevpn-control/server.csr' > server.csr
 # 개발 PC: 서명
 python -m control.admin --dir ~/HomeVPN-CA sign-server server.csr --server-name <서버 공인 IP 또는 도메인> --out server.pem
-# 서버: 새 인증서를 넣고 키와 함께 바꾼 뒤 다시 시작한다
-cat server.pem | ssh <서버> 'cd /var/lib/homevpn-control && sudo -u homevpn-control sh -c "umask 077 && cat > server.pem.new" &&
-  sudo -u homevpn-control sh -c "mv server.key.new server.key && mv server.pem.new server.pem && rm server.csr" && sudo systemctl restart homevpn-control'
+# 서버: 새 인증서를 넣고, CA로 확인되고 새 키와 짝이 맞을 때만 옛 파일을 .old로 남기고 바꾼 뒤 다시 시작한다
+cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && cat > server.pem.new &&
+  openssl verify -CAfile ca.pem -purpose sslserver server.pem.new &&
+  [ \"\$(openssl pkey -in server.key.new -pubout)\" = \"\$(openssl x509 -in server.pem.new -pubkey -noout)\" ] &&
+  mv server.key server.key.old && mv server.pem server.pem.old &&
+  mv server.key.new server.key && mv server.pem.new server.pem && rm server.csr" && sudo systemctl restart homevpn-control'
 ```
+
+되돌리기: 서비스 계정으로 `server.key.old`, `server.pem.old`를 원래 이름으로 되돌리고 다시 시작한다.
 
 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다.
 
@@ -116,14 +130,15 @@ cat server.pem | ssh <서버> 'cd /var/lib/homevpn-control && sudo -u homevpn-co
 | Target PC에서 `admin init` → `ca.key`를 개발 PC로 복사 → 개발 PC(Windows, Python 3, openssl 1.1.1u)에서 `sign`, `sign-server` → Target PC에서 `ca.key`를 지운 디렉터리로 `register` | 등록 성공. 서버 인증서는 `openssl verify -purpose sslserver` OK, SAN과 serverAuth 확인. 서명 쪽 디렉터리에는 `ca.key`, `ca.pem`만 남음(DB를 만들지 않음) |
 | 같은 흐름의 거부: 서버 인증서를 기기로 `register`, 이름이 다른 인증서 `register`, 지문이 다른 `approve` | 셋 다 거부, DB에 넣지 않음 |
 | 개발 PC에서 지문이 틀린 `sign` | 거부 |
-| `make test` | 50개 통과. 새 시험: CSR 주체가 다르면 서명 거부(파일 없음), CA 키 없는 디렉터리에서 `register` 뒤 그 인증서로 TLS 세션 발급, 다른 CA·이름 불일치·서버 인증서의 `register` 거부 |
+| 서버 인증서 갱신 명령(위 블록에서 `ssh`와 `sudo -u`만 빼고 Target PC에서 그대로) | 새 CSR → `sign-server` → 확인·짝 대조 통과 → `.old` 보관과 교체, 새 SAN 반영, 키·인증서 0600 |
+| `make test` | 52개 통과(리뷰 반영 뒤). 새 시험: CSR 주체가 다르면 서명 거부(파일 없음), CA 키 없는 디렉터리에서 `register` 뒤 그 인증서로 TLS 세션 발급, 다른 CA·이름 불일치·서버 인증서의 `register` 거부, CSR이 요청한 `CA:TRUE`·serverAuth·SAN이 서명 결과에서 빠짐(openssl 3), 명령줄 `sign`이 DB를 만들지 않음, 명령줄 `register`·`approve` 성공, CA 키 없는 `approve`·없는 파일·다른 용도 인증서가 traceback 없이 한 줄로 거부 |
 | `make lab-control` | 합격(CA 키를 서버 디렉터리 밖으로 옮긴 뒤 `sign` + `register`) |
 | `make lab-agent` | 통과 35, 실패 0(같은 설정) |
 
 ## 미실행
 
 - 실서버의 CA 키 이전(위 절차). 사용자가 있을 때 마스터가 요청한다.
-- 서버 인증서 갱신 절차의 실서버 실행. 명령의 각 부분(서비스 계정의 openssl, `sign-server`)은 따로 확인했지만 전체 순서로 돌리지는 않았다.
+- 서버 인증서 갱신 절차와 기기 등록 절차의 실서버 실행. 명령의 각 부분(`sign-server`, `register`)은 따로 확인했지만, 문서의 셸 명령 전체를 그 순서대로 돌리지는 않았다. 이전할 때 시험 기기로 기기 등록 절차를 함께 확인한다.
 
 ---
 
