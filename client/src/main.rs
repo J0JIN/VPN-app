@@ -342,9 +342,11 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             serde_json::to_string_pretty(&report).expect("상태 출력은 항상 JSON으로 바뀜")
         );
     } else {
+        // JSON과 같은 표기(CONNECTED 등)를 쓴다.
+        let state = serde_json::to_value(report.state).expect("상태는 항상 JSON으로 바뀜");
         println!(
-            "{:?} {} {}",
-            report.state,
+            "{} {} {}",
+            state.as_str().unwrap_or("-"),
             report.exit.as_deref().unwrap_or("-"),
             report.error.as_deref().unwrap_or("")
         );
