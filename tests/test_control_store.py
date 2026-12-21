@@ -1,0 +1,128 @@
+import json
+import unittest
+
+from control.store import RateLimiter, Rejected, Store, validate_offer
+
+KEY_A, KEY_B, KEY_C = ("A" * 43 + "=", "B" * 43 + "=", "C" * 43 + "=")
+OFFER = {"ufrag": "u", "pwd": "p", "candidates": ["candidate:1 1 UDP 2130706431 10.1.0.2 40000 typ host"]}
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = Store(":memory:", clock=lambda: self.now[0], session_ttl=60)
+        self.store.approve_device("cli", "client", "AA", KEY_A)
+        self.store.approve_device("home", "home", "bb", KEY_B)
+        self.store.approve_device("other", "client", "cc", KEY_C)
+        self.store.approve_pair("cli", "home")
+
+    def assertRejected(self, reason, function, *args):
+        with self.assertRaises(Rejected) as context:
+            function(*args)
+        self.assertEqual(context.exception.reason, reason)
+
+    def test_authenticate(self):
+        self.assertEqual(self.store.authenticate("aa"), "cli")
+        self.assertRejected("unregistered_device", self.store.authenticate, "dd")
+        self.store.revoke_device("cli")
+        self.assertRejected("revoked_device", self.store.authenticate, "aa")
+
+    def test_both_sides_get_same_session_with_registered_keys(self):
+        from_client = self.store.open_session("cli", "home")
+        from_home = self.store.open_session("home", "cli")
+        self.assertEqual(from_client["session"], from_home["session"])
+        self.assertEqual((from_client["peer_wg_pubkey"], from_home["peer_wg_pubkey"]), (KEY_B, KEY_A))
+        self.assertEqual(from_client["expires_at"], 1060.0)
+
+    def test_offer_exchange(self):
+        session = self.store.open_session("cli", "home")["session"]
+        self.assertIsNone(self.store.get_offer("home", session))
+        self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
+        self.assertEqual(json.loads(self.store.get_offer("home", session)), OFFER)
+        self.assertIsNone(self.store.get_offer("cli", session))  # 자기 후보는 받지 않는다
+
+    def test_unapproved_pairs(self):
+        self.assertRejected("pair_not_approved", self.store.open_session, "other", "home")
+        self.assertRejected("pair_not_approved", self.store.open_session, "cli", "other")  # 같은 역할
+        self.assertRejected("pair_not_approved", self.store.open_session, "cli", "nobody")
+        with self.assertRaises(ValueError):
+            self.store.approve_pair("home", "cli")  # 역할이 뒤바뀐 쌍
+
+    def test_non_member_rejected(self):
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
+        self.assertRejected("not_session_member", self.store.get_offer, "other", session)
+        self.assertRejected("not_session_member", self.store.put_offer, "other", session, "{}", OFFER)
+        self.assertRejected("not_session_member", self.store.get_offer, "cli", "no-such-session")
+
+    def test_session_expires(self):
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
+        self.now[0] = 1059.9
+        self.store.get_offer("home", session)
+        self.now[0] = 1060.0
+        self.assertRejected("session_expired", self.store.get_offer, "home", session)
+        self.assertRejected("session_expired", self.store.put_offer, "cli", session, "{}", OFFER)
+        renewed = self.store.open_session("cli", "home")["session"]
+        self.assertNotEqual(renewed, session)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM offers").fetchone()[0], 0)
+        self.assertEqual(self.store.stats()["sessions_expired"], 1)
+
+    def test_revoke_ends_active_sessions_and_stops_issuing(self):
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
+        self.assertEqual(self.store.revoke_device("home"), 1000.0)
+        self.assertRejected("session_expired", self.store.get_offer, "cli", session)
+        self.assertRejected("pair_not_approved", self.store.open_session, "cli", "home")
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM offers").fetchone()[0], 0)
+        self.assertEqual(self.store.stats()["sessions_ended_by_revoke"], 1)
+        with self.assertRaises(ValueError):
+            self.store.revoke_device("home")
+
+    def test_invalid_device_registration(self):
+        with self.assertRaises(ValueError):
+            self.store.approve_device("x", "client", "dd", "not-a-key")
+        with self.assertRaises(Exception):
+            self.store.approve_device("x", "server", "dd", KEY_A)
+        with self.assertRaises(Exception):
+            self.store.approve_device("x", "client", "aa", KEY_A)  # 같은 인증서 재사용
+
+    def test_rejection_counts(self):
+        self.store.reject("revoked_device")
+        self.store.reject("revoked_device")
+        self.assertEqual(self.store.stats()["rejections"], {"revoked_device": 2})
+
+
+class OfferValidationTest(unittest.TestCase):
+    def test_valid(self):
+        validate_offer(OFFER)
+        validate_offer(dict(OFFER, candidates=["candidate:a 1 udp 1 203.0.113.10 1 typ srflx raddr 0.0.0.0 rport 0"]))
+
+    def test_invalid(self):
+        line = OFFER["candidates"][0]
+        for offer in (None, [], {}, dict(OFFER, extra=1), dict(OFFER, ufrag=""), dict(OFFER, pwd="x" * 257),
+                      dict(OFFER, candidates=[]), dict(OFFER, candidates=[line] * 33), dict(OFFER, candidates=[1]),
+                      dict(OFFER, candidates=[line.replace("UDP", "TCP")]),
+                      dict(OFFER, candidates=[line.replace("10.1.0.2", "fe80::1")]),
+                      dict(OFFER, candidates=[line.replace("40000", "70000")]),
+                      dict(OFFER, candidates=[line.replace("host", "evil")]),
+                      dict(OFFER, candidates=[line + " x" * 200]), dict(OFFER, candidates=["garbage"])):
+            with self.assertRaises(Rejected, msg=repr(offer)):
+                validate_offer(offer)
+
+
+class RateLimiterTest(unittest.TestCase):
+    def test_window(self):
+        now = [0.0]
+        limiter = RateLimiter(limit=3, window=10, clock=lambda: now[0])
+        for _ in range(3):
+            limiter.check("cli")
+        with self.assertRaises(Rejected):
+            limiter.check("cli")
+        limiter.check("home")  # 기기별로 따로 센다
+        now[0] = 10.0
+        limiter.check("cli")
+
+
+if __name__ == "__main__":
+    unittest.main()

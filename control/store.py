@@ -1,0 +1,252 @@
+"""제어 서버의 순수 로직: 기기 승인과 폐기, 세션 발급과 만료, 후보 교환 권한, 빈도 제한.
+
+표준 라이브러리(sqlite3)만 쓴다. 기기 인증(TLS)은 server.py가 하고, 여기에는 인증서 지문이 들어온다.
+"""
+import base64
+import ipaddress
+import secrets
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    name TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('client', 'home')),
+    cert_sha256 TEXT NOT NULL UNIQUE,
+    wg_pubkey TEXT NOT NULL,
+    approved_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS pairs (
+    client TEXT NOT NULL REFERENCES devices(name),
+    home TEXT NOT NULL REFERENCES devices(name),
+    PRIMARY KEY (client, home)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    home TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    ended_at REAL
+);
+CREATE TABLE IF NOT EXISTS offers (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    device TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (session_id, device)
+);
+CREATE TABLE IF NOT EXISTS rejections (
+    reason TEXT PRIMARY KEY,
+    count INTEGER NOT NULL
+);
+"""
+
+SESSION_TTL = 600.0
+MAX_CANDIDATES = 32
+MAX_CANDIDATE_LENGTH = 256
+MAX_CREDENTIAL_LENGTH = 256
+CANDIDATE_TYPES = {"host", "srflx", "prflx", "relay"}
+
+
+class Rejected(Exception):
+    """요청 거부. reason은 집계와 로그에 쓰는 짧은 영문 식별자다."""
+
+    def __init__(self, reason, status=403):
+        super().__init__(reason)
+        self.reason, self.status = reason, status
+
+
+def validate_candidate(line):
+    """ICE 후보 SDP 한 줄의 형식만 본다. 어떤 주소가 터널 주소인지는 서버가 알 수 없어 거르지 않는다."""
+    fields = line.split()
+    if (len(line) > MAX_CANDIDATE_LENGTH or len(fields) < 8 or not fields[0].startswith("candidate:")
+            or fields[2].lower() != "udp" or fields[6] != "typ" or fields[7] not in CANDIDATE_TYPES):
+        raise Rejected("bad_offer", 400)
+    try:
+        ipaddress.IPv4Address(fields[4])
+        port = int(fields[5])
+    except ValueError:
+        raise Rejected("bad_offer", 400) from None
+    if not 0 < port < 65536:
+        raise Rejected("bad_offer", 400)
+
+
+def validate_offer(offer):
+    if not isinstance(offer, dict) or set(offer) != {"ufrag", "pwd", "candidates"}:
+        raise Rejected("bad_offer", 400)
+    for key in ("ufrag", "pwd"):
+        if not isinstance(offer[key], str) or not 0 < len(offer[key]) <= MAX_CREDENTIAL_LENGTH:
+            raise Rejected("bad_offer", 400)
+    candidates = offer["candidates"]
+    if not isinstance(candidates, list) or not 0 < len(candidates) <= MAX_CANDIDATES:
+        raise Rejected("bad_offer", 400)
+    for line in candidates:
+        if not isinstance(line, str):
+            raise Rejected("bad_offer", 400)
+        validate_candidate(line)
+
+
+class RateLimiter:
+    """기기별 고정 창. 창마다 limit회까지 허용한다."""
+
+    def __init__(self, limit=100, window=10.0, clock=time.monotonic):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.windows = {}
+        self.lock = threading.Lock()
+
+    def check(self, device):
+        now = self.clock()
+        with self.lock:
+            start, count = self.windows.get(device, (now, 0))
+            if now - start >= self.window:
+                start, count = now, 0
+            if count >= self.limit:
+                raise Rejected("rate_limited", 429)
+            self.windows[device] = (start, count + 1)
+
+
+class Store:
+    def __init__(self, path, clock=time.time, session_ttl=SESSION_TTL):
+        # 서버는 요청 스레드마다 같은 Store를 쓴다. 연결 하나를 잠금으로 직렬화한다.
+        # ponytail: 전역 잠금. 동시 요청이 많아지면 스레드별 연결과 WAL로 바꾼다.
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript(SCHEMA)
+        self.lock = threading.RLock()
+        self.clock, self.session_ttl = clock, session_ttl
+
+    def _transaction(self, function):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                result = function()
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+            return result
+
+    # ---- 관리 명령(서버 기기의 로컬 CLI만 부른다) ----
+
+    def approve_device(self, name, role, cert_sha256, wg_pubkey):
+        try:
+            valid_key = len(base64.b64decode(wg_pubkey, validate=True)) == 32
+        except ValueError:
+            valid_key = False
+        if not valid_key:
+            raise ValueError("WireGuard 공개키는 32바이트 base64여야 한다")
+        self._transaction(lambda: self.db.execute(
+            "INSERT INTO devices (name, role, cert_sha256, wg_pubkey, approved_at) VALUES (?, ?, ?, ?, ?)",
+            (name, role, cert_sha256.lower(), wg_pubkey, self.clock())))
+
+    def approve_pair(self, client, home):
+        def approve():
+            roles = dict(self.db.execute("SELECT name, role FROM devices WHERE name IN (?, ?)", (client, home)))
+            if roles.get(client) != "client" or roles.get(home) != "home":
+                raise ValueError("pair는 client 역할 기기와 home 역할 기기여야 한다")
+            self.db.execute("INSERT OR IGNORE INTO pairs (client, home) VALUES (?, ?)", (client, home))
+        self._transaction(approve)
+
+    def revoke_device(self, name):
+        """폐기 시각을 돌려준다. 새 세션 발급을 멈추고, 이 기기가 속한 활성 세션과 후보를 지운다."""
+        def revoke():
+            now = self.clock()
+            if not self.db.execute("UPDATE devices SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL",
+                                   (now, name)).rowcount:
+                raise ValueError(f"없거나 이미 폐기된 기기: {name}")
+            self.db.execute("UPDATE sessions SET ended_at = ? WHERE (client = ? OR home = ?) AND ended_at IS NULL",
+                            (now, name, name))
+            self.db.execute("DELETE FROM offers WHERE session_id IN "
+                            "(SELECT id FROM sessions WHERE client = ? OR home = ?)", (name, name))
+            return now
+        return self._transaction(revoke)
+
+    def devices(self):
+        with self.lock:
+            rows = self.db.execute("SELECT name, role, cert_sha256, approved_at, revoked_at FROM devices ORDER BY name")
+            return [dict(zip(("name", "role", "cert_sha256", "approved_at", "revoked_at"), row)) for row in rows]
+
+    # ---- 기기 요청 ----
+
+    def reject(self, reason):
+        with self.lock:
+            self.db.execute("INSERT INTO rejections (reason, count) VALUES (?, 1) "
+                            "ON CONFLICT (reason) DO UPDATE SET count = count + 1", (reason,))
+
+    def authenticate(self, cert_sha256):
+        """TLS가 검증한 클라이언트 인증서의 지문으로 기기를 찾는다."""
+        with self.lock:
+            row = self.db.execute("SELECT name, revoked_at FROM devices WHERE cert_sha256 = ?",
+                                  (cert_sha256.lower(),)).fetchone()
+        if row is None:
+            raise Rejected("unregistered_device")
+        if row[1] is not None:
+            raise Rejected("revoked_device")
+        return row[0]
+
+    def open_session(self, device, peer):
+        """승인된 쌍이면 활성 세션을 돌려주고, 없으면 새로 발급한다. 상대의 WireGuard 공개키는 등록된 값이다."""
+        def open_or_create():
+            now = self.clock()
+            rows = dict((name, (role, revoked_at, wg_pubkey)) for name, role, revoked_at, wg_pubkey in self.db.execute(
+                "SELECT name, role, revoked_at, wg_pubkey FROM devices WHERE name IN (?, ?)", (device, peer)))
+            if device not in rows or rows[device][1] is not None:
+                raise Rejected("revoked_device")
+            if peer not in rows or rows[peer][1] is not None or rows[device][0] == rows[peer][0]:
+                raise Rejected("pair_not_approved")
+            client, home = (device, peer) if rows[device][0] == "client" else (peer, device)
+            if not self.db.execute("SELECT 1 FROM pairs WHERE client = ? AND home = ?", (client, home)).fetchone():
+                raise Rejected("pair_not_approved")
+            # 만료된 세션의 후보 주소는 더 둘 이유가 없다
+            self.db.execute("DELETE FROM offers WHERE session_id IN (SELECT id FROM sessions WHERE expires_at <= ?)",
+                            (now,))
+            row = self.db.execute(
+                "SELECT id, expires_at FROM sessions WHERE client = ? AND home = ? AND ended_at IS NULL "
+                "AND expires_at > ? ORDER BY expires_at DESC LIMIT 1", (client, home, now)).fetchone()
+            if row is None:
+                row = (secrets.token_urlsafe(24), now + self.session_ttl)
+                self.db.execute("INSERT INTO sessions (id, client, home, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                                (row[0], client, home, now, row[1]))
+            return {"session": row[0], "expires_at": row[1], "peer": peer, "peer_wg_pubkey": rows[peer][2]}
+        return self._transaction(open_or_create)
+
+    def _member_session(self, device, session_id):
+        """세션의 상대 이름. 세션이 없거나 이 기기가 속하지 않으면 같은 이유로 거부해 세션 존재를 드러내지 않는다."""
+        row = self.db.execute("SELECT client, home, expires_at, ended_at FROM sessions WHERE id = ?",
+                              (session_id,)).fetchone()
+        if row is None or device not in row[:2]:
+            raise Rejected("not_session_member")
+        if row[3] is not None or row[2] <= self.clock():
+            raise Rejected("session_expired")
+        return row[1] if device == row[0] else row[0]
+
+    def put_offer(self, device, session_id, offer_json, offer):
+        validate_offer(offer)
+
+        def put():
+            self._member_session(device, session_id)
+            self.db.execute("INSERT OR REPLACE INTO offers (session_id, device, body) VALUES (?, ?, ?)",
+                            (session_id, device, offer_json))
+        self._transaction(put)
+
+    def get_offer(self, device, session_id):
+        """상대가 올린 후보 JSON 문자열. 아직 없으면 None."""
+        def get():
+            peer = self._member_session(device, session_id)
+            row = self.db.execute("SELECT body FROM offers WHERE session_id = ? AND device = ?",
+                                  (session_id, peer)).fetchone()
+            return row and row[0]
+        return self._transaction(get)
+
+    def stats(self):
+        with self.lock:
+            now = self.clock()
+            issued, ended, expired = self.db.execute(
+                "SELECT COUNT(*), COUNT(ended_at), "
+                "SUM(CASE WHEN ended_at IS NULL AND expires_at <= ? THEN 1 ELSE 0 END) FROM sessions",
+                (now,)).fetchone()
+            rejections = dict(self.db.execute("SELECT reason, count FROM rejections"))
+        return {"sessions_issued": issued, "sessions_ended_by_revoke": ended, "sessions_expired": expired or 0,
+                "rejections": rejections}
