@@ -57,6 +57,17 @@
 - Windows 빌드의 `connect`, `status`, `disconnect`(와 `peer`)는 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 낸다.
 - 앞으로 Windows 시스템 적용 코드는 `platform/windows/` 아래에 둔다(터널, 방화벽, 경로, DNS). OS 호출은 `platform/` 밖에 두지 않는다.
 
+### W1 검증 (2026-12-22)
+
+| 기기 | 명령 | 결과 |
+|---|---|---|
+| 이 PC | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | 통과. 단위 테스트 8개(Linux 전용인 차단표 테스트는 빠짐) |
+| 이 PC | 빌드한 실행 파일로 `connect seoul`, `disconnect`, `status --json`, `peer` | 모두 "아직 지원하지 않음", 종료 코드 2 |
+| Target PC | `make client-check` | 통과. 단위 테스트 15개 |
+| Target PC | `make test` | 38개 통과 |
+| Target PC | `make lab-exit`, `make lab-exit-blocked` | 53개, 37개 모두 통과. 호스트 기본 경로와 DNS 변경 없음 |
+| Target PC | `make lab-rust` | fixed, control 3회, blocked 모두 합격 |
+
 ## PR 나누기
 
 | PR | 내용 | 완료 기준 | 실행 시험 위치 |
@@ -119,3 +130,17 @@ arm64·x86 DLL도 WireGuard LLC 서명이 유효했다.
 | 7 | 세션 | Guest Additions, 읽기 전용 공유 폴더, 게스트에서 UDP 51820과 pktmon 확인, 스냅샷 `clean` | 15분 |
 
 디스크는 약 30GB가 든다(VirtualBox 0.5GB, ISO 6~7GB **[추정]**, VM 20~25GB **[추정]**). 게스트 계정 비밀번호 같은 값은 저장소에 남기지 않는다.
+
+## 출처
+
+[확인] 표기의 근거다. 2026-12-22에 읽었다.
+
+- WireGuardNT: `git.zx2c4.com/wireguard-nt`의 `README.md`, `api/wireguard.h`, `prebuilt-binaries-license.txt`, `download.wireguard.com/wireguard-nt/`
+- 공식 앱 동작: `git.zx2c4.com/wireguard-windows`의 `docs/netquirk.md`, `tunnel/firewall/blocker.go`, `tunnel/firewall/helpers.go`
+- WFP: Microsoft Learn "Object Management"(Windows Filtering Platform), `FWPM_FILTER0` 구조체 문서
+- DNS: Microsoft Learn `SetInterfaceDnsSettings`(netioapi.h)
+- Hyper-V, Windows Sandbox: Microsoft Learn "Install Hyper-V", "Windows Sandbox"
+- pktmon: Microsoft Learn "Packet Monitor (Pktmon)", "pktmon syntax", "pktmon pcapng support"
+- VirtualBox: `virtualbox.org/wiki/Downloads`, `wiki/Changelog`, `download.virtualbox.org/virtualbox/7.2.24/SHA256SUMS`, 매뉴얼 7.2(installation, networkingdetails, AdvancedTopics, guestadditions, create-vm)
+- 평가판: `microsoft.com/evalcenter/evaluate-windows-11-enterprise`
+- 크레이트: crates.io API(`wireguard-nt`, `windows-sys`, `windows-service`)
