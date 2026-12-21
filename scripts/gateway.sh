@@ -15,7 +15,7 @@
 #   PYTHON=python3                       pyroute2가 있는 파이썬(wg 명령 없이 키를 설정한다)
 #   STATE_DIR=/var/lib/homevpn-gateway   ip_forward 원래 값을 남기는 곳
 #   EGRESS_CHECK_PORT=8080               선택. 송신 IP 확인 엔드포인트(egress_check.py)의 TCP 포트.
-#                                        터널에서 터널 주소로 오는 것만 받고 다른 인터페이스에서 오면 막는다
+#                                        터널에서 터널 주소로 오는 것만 받고, 다른 인터페이스에서 터널 주소로 오면 막는다
 set -eu
 ACTION=${1:?사용법: gateway.sh up|down <설정 파일>}
 CONFIG=${2:?사용법: gateway.sh up|down <설정 파일>}
@@ -55,9 +55,9 @@ mkdir -p "$STATE_DIR"
 blocked=$(echo $BLOCKED_DESTINATIONS | tr ' ' ',')
 egress_check_rules=
 if [ -n "${EGRESS_CHECK_PORT:-}" ]; then
-  # 약한 호스트 모델이라 바깥 인터페이스로 터널 주소를 겨냥해 와도 받아들이므로 인터페이스로 막는다.
+  # 약한 호스트 모델이라 바깥 인터페이스로 터널 주소를 겨냥해 와도 받아들이므로, 터널 주소는 터널에서 온 것만 받는다.
   egress_check_rules="iifname \"$WG_INTERFACE\" ip daddr ${TUNNEL_ADDRESS%/*} tcp dport $EGRESS_CHECK_PORT accept
-    iifname != \"$WG_INTERFACE\" tcp dport $EGRESS_CHECK_PORT drop"
+    iifname != \"$WG_INTERFACE\" ip daddr ${TUNNEL_ADDRESS%/*} drop"
 fi
 # 같은 이름의 표를 한 트랜잭션 안에서 지우고 다시 만든다. 게이트웨이 자신이 내보내는 트래픽(output)은 건드리지 않는다.
 nft -f - << EOF

@@ -2,6 +2,7 @@
 import importlib.util
 import pathlib
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -20,13 +21,11 @@ class FakeMetadata(BaseHTTPRequestHandler):
         self.reply(200, "token" if self.path == "/latest/api/token" else None)
 
     def do_GET(self):
-        token_ok = self.headers.get("X-aws-ec2-metadata-token") == "token"
-        self.reply(200 if token_ok else 401, FakeMetadata.answer if token_ok else None)
+        self.reply(200, FakeMetadata.answer if self.headers.get("X-aws-ec2-metadata-token") == "token" else None)
 
     def reply(self, status, body):
-        status = status if body is not None else 503
         data = (body or "").encode()
-        self.send_response(status)
+        self.send_response(status if body is not None else 503)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -72,6 +71,24 @@ class EgressCheckTest(unittest.TestCase):
     def test_non_ipv4_metadata_is_503(self):
         FakeMetadata.answer = "<html>"
         self.assertEqual(self.fetch()[0], 503)
+
+    def test_slow_metadata_answers_503_within_client_attempt(self):
+        FakeMetadata.answer = "203.0.113.10"
+        egress_check.METADATA_TIMEOUT, saved = 0.2, egress_check.METADATA_TIMEOUT
+        original = FakeMetadata.do_PUT
+        FakeMetadata.do_PUT = lambda handler: time.sleep(1) or original(handler)
+        try:
+            started = time.monotonic()
+            self.assertEqual(self.fetch()[0], 503)
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            FakeMetadata.do_PUT = original
+            egress_check.METADATA_TIMEOUT = saved
+
+    def test_cached_value_does_not_query_metadata_again(self):
+        self.assertEqual(self.fetch()[0], 200)
+        FakeMetadata.answer = None
+        self.assertEqual(self.fetch(), (200, "203.0.113.10\n", 10))
 
     def test_failure_after_success_does_not_keep_old_value(self):
         self.assertEqual(self.fetch()[0], 200)

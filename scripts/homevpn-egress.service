@@ -26,6 +26,9 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 RestrictAddressFamilies=AF_INET
+# 메타데이터와 터널 피어만. 터널 대역(TUNNEL_ADDRESS)을 바꾸면 여기도 바꾼다(안 바꾸면 응답이 막혀 BLOCKED).
+IPAddressDeny=any
+IPAddressAllow=169.254.169.254 10.66.0.0/24
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
