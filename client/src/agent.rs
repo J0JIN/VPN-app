@@ -683,7 +683,7 @@ fn interface_usable(config: &Config) -> Result<(), String> {
     match created_interface(config)? {
         Some(name) if name == config.interface => Ok(()),
         Some(name) => Err(format!(
-            "Agent가 만든 인터페이스 {name}가 남아 있는데 설정은 {}. 이전 설정으로 homevpn agent cleanup을 먼저",
+            "Agent가 만든 인터페이스 {name}가 남아 있는데 설정은 {}. systemctl stop homevpn-agent(돌고 있지 않으면 homevpn agent cleanup) 뒤 다시",
             config.interface
         )),
         None if net::interface_exists(&config.interface) => Err(format!(

@@ -35,6 +35,10 @@ firewalld_trust() { # firewalld_trust add|remove <인터페이스>
     firewall-offline-cmd --quiet --zone=trusted --$1-interface="$2"
   fi
 }
+permanent_zone_of() {
+  if systemctl is-active --quiet firewalld; then firewall-cmd --permanent --get-zone-of-interface="$1"
+  else firewall-offline-cmd --get-zone-of-interface="$1"; fi 2> /dev/null || true
+}
 untrust_previous() {
   if [ -s $TRUSTED ] && firewalld_installed; then
     firewalld_trust remove "$(cat $TRUSTED)" || { echo "firewalld에서 $(cat $TRUSTED) 빼기 실패: 손으로 확인" >&2; return 0; }
@@ -88,8 +92,9 @@ systemctl daemon-reload
 if [ "$(cat $TRUSTED 2> /dev/null)" != "$interface" ]; then untrust_previous; fi
 if firewalld_installed; then
   # 다른 영역에 이미 묶인 이름이면 실패한다. 서비스를 켜기 전에 멈춘다.
-  firewalld_trust add "$interface" || [ "$(firewall-cmd --permanent --get-zone-of-interface="$interface" 2> /dev/null)" = trusted ] ||
-    { echo "firewalld: $interface를 trusted 영역에 넣지 못함(다른 영역에 묶였는지 확인)" >&2; exit 1; }
+  firewalld_trust add "$interface" || [ "$(permanent_zone_of "$interface")" = trusted ] || {
+    firewalld_trust remove "$interface" || true  # 실행 중 설정에만 들어간 것을 남기지 않는다
+    echo "firewalld: $interface를 trusted 영역에 넣지 못함(다른 영역에 묶였는지 확인)" >&2; exit 1; }
   echo "$interface" > $TRUSTED
   echo "firewalld: $interface를 trusted 영역에 넣음"
 fi

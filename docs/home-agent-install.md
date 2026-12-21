@@ -70,7 +70,7 @@ sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward �
 |---|---|
 | `peer`, `peer_public_key`, `peer_tunnel_address` | 외부 기기의 제어 서버 기기 이름, WireGuard 공개키, 터널 주소 |
 | `private_key_file` | `/etc/homevpn/agent.key`. 키와 인증서는 `/etc/homevpn` 아래에 둔다. 유닛은 `/home`을 못 읽는다(`ProtectHome`). `agent check`는 유닛 밖에서 돌아 이것을 거르지 못한다 |
-| `interface` | 새로 만들 터널 인터페이스 이름(없는 이름). Agent가 만든 인터페이스가 남은 채 이름을 바꾸면 `agent check`가 거부한다. 이전 설정으로 `homevpn agent cleanup`을 먼저 한다 |
+| `interface` | 새로 만들 터널 인터페이스 이름(없는 이름). Agent가 만든 인터페이스가 남은 채 이름을 바꾸면 `agent check`가 거부한다. `sudo systemctl stop homevpn-agent`(돌고 있지 않으면 `homevpn agent cleanup`, 표시 파일에 적힌 이름을 지운다) 뒤 다시 설치한다 |
 | `tunnel_address` | Agent의 터널 주소/길이. 외부 기기 주소가 이 대역 안 |
 | `listen_port` | 다른 프로그램이 쓰지 않는 UDP 포트 |
 | `wan_interface` | 집 PC가 공유기로 나가는 인터페이스(`ip route show default`의 dev). 기본 경로가 다른 인터페이스(와이파이 등)로 바뀌면 전달이 끊긴다 |
