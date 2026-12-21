@@ -8,14 +8,23 @@
 //! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
 mod config;
+// 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
+#[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
+mod ice;
+#[cfg(not(any(target_os = "linux", windows)))]
+compile_error!("homevpn은 Linux와 Windows만 지원한다");
+#[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
+#[cfg_attr(windows, path = "platform/windows.rs")]
 mod net;
+#[cfg(target_os = "linux")]
+mod peer;
 mod plan;
 
 use config::{Config, Exit};
 use plan::{Event, Saved, State};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,27 +70,9 @@ fn resolv_original_path(config: &Config) -> PathBuf {
     config.state_dir.join("resolv.conf.original")
 }
 
-/// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
 fn write_durable(config: &Config, path: &Path, text: &str) -> Result<(), String> {
-    let directory = &config.state_dir;
-    let temporary = path.with_extension("tmp");
-    let write = || -> std::io::Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        fs::File::open(directory)?.sync_all()
-    };
-    write().map_err(|error| format!("{} 저장 실패: {error}", path.display()))
+    net::write_private_durable(&config.state_dir, path, text)
+        .map_err(|error| format!("{} 저장 실패: {error}", path.display()))
 }
 
 fn store(config: &Config, saved: &Saved) -> Result<(), String> {
@@ -342,9 +333,11 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             serde_json::to_string_pretty(&report).expect("상태 출력은 항상 JSON으로 바뀜")
         );
     } else {
+        // JSON과 같은 표기(CONNECTED 등)를 쓴다.
+        let state = serde_json::to_value(report.state).expect("상태는 항상 JSON으로 바뀜");
         println!(
-            "{:?} {} {}",
-            report.state,
+            "{} {} {}",
+            state.as_str().unwrap_or("-"),
             report.exit.as_deref().unwrap_or("-"),
             report.error.as_deref().unwrap_or("")
         );
@@ -356,8 +349,14 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let run = || -> Result<ExitCode, String> {
+        if let Some(reason) = net::UNSUPPORTED {
+            return Err(reason.into());
+        }
         match arguments.as_slice() {
             ["connect", name] => connect(&load_config()?, name),
+            // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
+            #[cfg(target_os = "linux")]
+            ["peer", rest @ ..] => peer::run(rest),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),

@@ -57,7 +57,7 @@ PR #1로 `main`에 병합됐다(2026-12-21). 결과는 `docs/m0-results.md`.
 5. 해제 시 앱이 만든 라우팅, DNS, 필터 규칙만 되돌리기 — 실험망에서 완료(강제 종료 뒤 정리, 손 복구 절차 포함)
 6. 격리망에서 검증: 송신 IP, DNS, IPv6 차단, 해제 후 복원 — 완료(`make lab-exit`, `make lab-exit-blocked`)
 7. 서울 서버 비용 확인(공인 IPv4, 월 기본료, 전송 포함량, 초과 단가) 후 사용자 승인 — 서버는 별도로 만들어졌다(Lightsail, Ubuntu 24.04)
-8. 실서버 배포와 같은 검증 반복 — 완료(2026-12-22). 서버에 게이트웨이를 올리고 Target PC의 비특권 네임스페이스(slirp4netns)에서 연결해 검증했다(`lab/real_exit.sh`. 배포 절차는 `docs/m1-results.md`의 실서버 절). 실제 노트북에서는 `docs/m1-results.md`의 "실제 호스트 적용 전에 남은 일"을 먼저 처리한다
+8. 실서버 배포와 같은 검증 반복 — 완료(2026-12-22). 서버에 게이트웨이를 올리고 Target PC의 비특권 네임스페이스(slirp4netns)에서 연결해 검증했다(`lab/real_exit.sh`. 배포 절차는 `docs/porting-manual.md` 4장, 결과는 `docs/m1-results.md`의 실서버 절). 실제 노트북에서는 `docs/m1-results.md`의 "실제 호스트 적용 전에 남은 일"을 먼저 처리한다
 
 완료 기준: 서울 게이트웨이에 연결해 송신 IP, DNS, IPv6 차단, 해제 후 복원을 확인. 수용 시험 A01. 격리 실험망과 실서버(클라이언트는 Target PC의 비특권 네임스페이스)에서 확인했다. 실서버의 IPv6 차단은 연결 중 IPv6 시도가 바깥에 나가지 않은 것만 봤다(Target PC에 IPv6 경로가 없다). 실제 기기에서는 아직 확인하지 않았다.
 
@@ -126,3 +126,4 @@ PR #1로 `main`에 병합됐다(2026-12-21). 결과는 `docs/m0-results.md`.
 ## M2 진행 기록
 
 - 2026-12-21 3번 1항 제어 서버: 표준 라이브러리로 구현했다(계획서의 FastAPI 대신). TLS 1.3 상호 인증, SQLite. 실험망에서 `make lab-control`이 3회 합격했고, A07의 거부 경우는 `make test`에 들어 있다. 결과와 실서버 배포 전에 남은 일은 [m2-control-results.md](m2-control-results.md). 남은 2~8항은 그대로다.
+- 2026-12-22 집 직접 연결 ①(Rust 피어): 사용자 결정으로 어댑터와 Home Agent는 처음부터 Rust다. rtc-ice(ICE)와 rustls(제어 서버 TLS)로 만든 실험용 피어가 `make lab-rust`(fixed, control 3회, blocked)를 모두 통과했고, `make lab-measure-rust`에서 TCP 1,043.9~1,072.0Mbit/s(Python 어댑터 184.5~192.8)를 냈다. 결과는 [m2-home-results.md](m2-home-results.md). 남은 것: ② Home Agent(2·3항), ③ 클라이언트 `connect home`(4~6항), 7·8항.
