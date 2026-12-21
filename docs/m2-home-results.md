@@ -597,7 +597,7 @@ push 전에 분리된 맥락의 리뷰 에이전트로 이 PR의 변경(`d8dd849
 | 항목 | 상태 | 할 일 |
 |---|---|---|
 | 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
-| 실서버 STUN | 없음. seoul-services가 응답기 준비 중(승인 대기, [ca-offline.md](ca-offline.md)의 부록) | 승인과 배포. 주소:포트를 두 설정의 `stun_server`에 |
+| 실서버 STUN | 응답기 코드는 있음(`scripts/stun_responder.py`, [stun-results.md](stun-results.md)). 서버 설치와 UDP 3478 개방은 승인 대기 | 승인 뒤 설치(포팅 매뉴얼 6.10). 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
 | 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
 | Agent의 `egress_check` | 정해지지 않음 | 집 PC의 송신 IP를 IP 한 줄로 돌려주는 평문 HTTP 서버(`IPv4:포트`)가 필요하다. 서울 서버에 공개 엔드포인트를 둘지, 공용 서비스를 쓸지 결정 필요(사용자 결정) |
 | 외부 기기의 `reach_check` | 정해지지 않음 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. 권장: 애니캐스트로 운영되는 큰 공용 서비스의 443(사용자 결정) |
