@@ -30,6 +30,7 @@ Linux(검증 환경: Rocky Linux 9.5, 커널 5.14), WireGuard 커널 모듈, 비
 | `make lab-fixed` | NAT만 빼고(cli 203.0.113.11, home 203.0.113.12를 공용 구간에 바로 연결) 같은 절차로 연결 후 양방향 100개씩 ping. 실패가 NAT 탓인지 가르는 첫 단계. 제3자 주소에서 보낸 데이터그램을 어댑터가 버리는지도 확인 |
 | `make lab-direct` | 두 NAT 뒤에서 직접 연결 후 터널 안에서 양방향 100개씩 ping. 3회 연속 실행 |
 | `make lab-blocked` | 피어 간 직접 UDP만 막은 조건. 제한 시간(기본 15초, `HV_TIMEOUT`) 안에 차단 상태로 끝나야 합격 |
+| `make lab-measure` | 어댑터 비용(RTT, 게임형 지연, TCP·UDP 처리량, CPU, 손실 위치), MTU, 루프백 접근 제한을 측정. 어댑터 없는 WireGuard 터널과 비교. 3회 반복, 회차당 약 4분 30초. 결과: [docs/adapter-measure-results.md](docs/adapter-measure-results.md) |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 마지막 실험을 시작할 때와 호스트의 기본 경로·DNS가 같은지 비교한다. 여러 번 실행해도 된다 |
 
 `lab-*`는 첫 실행 때 `uv sync --locked`로 `.venv`를 만든다. 의존성은 `pyproject.toml`과 `uv.lock`으로 관리한다. 회차별 관측값은 `.lab/results/`에 JSON으로 남는다.
@@ -43,3 +44,5 @@ Linux(검증 환경: Rocky Linux 9.5, 커널 5.14), WireGuard 커널 모듈, 비
 | `lab/peer.py` | ICE 연결, 로컬 WireGuard와 ICE 소켓을 잇는 UDP 어댑터(상대 주소가 아닌 데이터그램은 버림), 터널 응답 확인, 실패 시 터널 인터페이스 내림 |
 | `lab/lab.sh` | 실험망 구성과 실행 |
 | `lab/judge.py` | 합격 판정과 결과 기록 |
+| `lab/measure.py` | `lab-measure`의 시나리오 실행과 집계 |
+| `lab/traffic.py` | `lab-measure`가 쓰는 송수신 도구(iperf3 대신). 표준 라이브러리만 사용 |
