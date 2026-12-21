@@ -66,7 +66,8 @@ table inet $TABLE {
   chain forward {
     type filter hook forward priority 0; policy accept;
     iifname "$WG_INTERFACE" meta nfproto ipv6 drop
-    iifname "$WG_INTERFACE" ip daddr @blocked_destinations drop
+    # 막힌 시도가 있었는지 운영 중에 볼 수 있게 센다(nft list table inet homevpn_gateway).
+    iifname "$WG_INTERFACE" ip daddr @blocked_destinations counter drop
     iifname "$WG_INTERFACE" oifname "$WAN_INTERFACE" accept
     iifname "$WG_INTERFACE" drop
     oifname "$WG_INTERFACE" ct state established,related accept
