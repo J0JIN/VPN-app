@@ -7,8 +7,8 @@
 | PR | 내용 | 상태 |
 |---|---|---|
 | ① | Rust 피어(ICE, 어댑터, 제어 서버 TLS 클라이언트)가 실험망에서 `lab-control`과 같은 연결을 맺는다 | ①절(PR #10) |
-| ② | Home Agent(`homevpn agent`): 전달, NAT, 집 LAN·관리 주소 차단, 폐기되면 끊기 | ②절 |
-| ③ | 클라이언트 `homevpn connect home --path direct`: 누수 방지, 출구 검증, 상태 | 예정 |
+| ② | Home Agent(`homevpn agent`): 전달, NAT, 집 LAN·관리 주소 차단, 폐기되면 끊기 | ②절(PR #15) |
+| ③ | 클라이언트 `homevpn connect home --path direct`: 누수 방지, 출구 검증, 상태 | ③절 |
 
 ## ① Rust 피어
 
@@ -349,3 +349,199 @@ push 전에 분리된 맥락의 리뷰 에이전트로 브랜치 범위(`origin/
 
 - 코드: 병합 커밋을 `git revert -m 1 <병합 커밋>`. 제어 서버는 이전 API를 그대로 지원하므로(`fresh`와 `GET /peers`는 더한 것) 되돌려도 기존 클라이언트와 `lab-control`, `lab-rust`는 영향이 없다.
 - Agent를 실행한 기기: Agent를 SIGTERM으로 끝내면 nft 표, 인터페이스, `ip_forward`가 되돌아간다. 죽은 뒤라면 위 "손으로 정리"를 따른다.
+
+## ③ 클라이언트 `connect home --path direct`
+
+### 결론
+
+- `homevpn connect home --path direct`가 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결했다(`make lab-home`, 4회 모두 판정 36개 통과). 후보 교환은 제어 서버로만 했고, STUN 서버를 지난 비STUN UDP는 0바이트였다. 터널을 거친 확인 서버 응답이 집 NAT 주소(203.0.113.20)였고, Agent 진단 포트의 응답과 같았다.
+- 누수 방지는 클라우드 출구와 같은 차단표에, 바깥으로 나갈 수 있는 곳을 연결 단계마다 좁히는 방식을 더했다. 연결 시도 중에는 제어 서버, STUN, Home Agent 후보로 가는 것만 나갔다. 연결된 뒤에는 선택된 상대(집 NAT)로 가는 UDP만 나갔다. 연결 프로세스가 죽은 뒤에도, 폐기로 끊긴 뒤에도 바깥으로 나간 패킷은 0개였다.
+- 직접 UDP가 막히면 제한 시간(15초)에 BLOCKED가 됐다(15.01초). 다른 출구나 경로로 넘기지 않았다. 집 PC의 전달을 끊으면 진단 포트 확인은 통과하지만 전달 확인이 잡아 BLOCKED가 됐다. 제어 서버가 준 Home Agent 공개키가 설정과 다르면 0.03초 안에 BLOCKED가 됐다(`make lab-home-blocked`, 2회 모두 판정 30개 통과).
+- 사용자 결정(아래)에 따라 클라우드 출구에도 연결 전 전달 확인(`reach_check`)을 더했다. 게이트웨이의 전달을 끊은 실험망에서, 이 항목이 없는 설정은 이전처럼 CONNECTED가 되고(실제로는 밖에 닿지 않음), 있는 설정은 BLOCKED가 됐다(`make lab-exit-blocked`).
+
+### 사용자 결정
+
+| 항목 | 결정(2026-12-22) |
+|---|---|
+| 송신 IP 확인의 기본 방식 | 출구의 터널 안 엔드포인트(서울 게이트웨이 `10.66.0.1:8080`, Home Agent 진단 포트). 클라이언트가 실제 전달도 한 번 확인한다(서울과 집 공통) |
+
+### 구성
+
+| 파일 | 역할 |
+|---|---|
+| `client/src/home.rs` | 집 출구 연결. 차단표 단계, 후보 교환, ICE, WireGuard·정책 라우팅·DNS, 어댑터와 검증, 연결 프로세스 관리 |
+| `client/src/main.rs` | `connect`가 `homes`의 이름이면 `home.rs`로 보낸다. `disconnect`는 연결 프로세스를 먼저 끝낸다. `status`는 집 출구면 연결 프로세스도 본다. `check_forwarding`(전달 확인)은 두 출구가 같이 쓴다 |
+| `client/src/config.rs` | `homes` 항목(선택), 출구의 `reach_check`(선택) |
+| `client/src/platform/linux.rs` | 소켓 표시(`SO_MARK`), 연결 전에 표시를 단 TCP 연결, WireGuard 수신 포트 조회 |
+| `lab/home.sh` | `make lab-home`, `make lab-home-blocked` |
+
+#### 연결 프로세스
+
+- 클라우드 출구는 커널 WireGuard와 규칙만 걸고 끝나지만, 집 출구는 어댑터(루프백 UDP ↔ ICE 소켓)가 살아 있어야 터널이 흐른다. 그래서 `connect`가 앞에서 계속 돈다. 서비스로 돌릴 때는 systemd 등이 이 명령을 그대로 띄운다.
+- 상태 디렉터리의 `connect.pid`에 배타 잠금(flock)을 쥔 채 돈다. 잠금은 프로세스가 끝나면 커널이 풀므로, pid 번호 재사용이나 실행 파일 교체와 상관없이 살아 있는지 알 수 있다. `disconnect`는 그 프로세스에 SIGTERM을 보내고 끝날 때까지(최대 5초, 넘으면 SIGKILL) 기다린 뒤 상태를 읽고 클라우드 출구와 같은 순서로 정리한다. 기다리지 않으면 그 프로세스가 정리 뒤에 상태 파일을 다시 쓸 수 있다.
+- 검증 중에 SIGTERM을 받으면 마감을 기다리지 않고 멈춘다(진행 중인 전달 확인 시도 하나, 최대 2초는 끝나야 한다). 호스트의 경로와 DNS를 바꾸기 직전에도 종료 신호를 본다.
+- Ctrl+C(SIGINT)는 해제가 아니다. 터널을 내리고 차단표를 남긴 채 BLOCKED(`연결 프로세스 중단(Ctrl+C)`)로 끝난다(종료 코드 1). 해제는 `disconnect`다.
+- 상대 후보 조회는 0.5초 간격이다. 실서버 제어 서버의 출발지별 연결 제한(분당 120회) 안에 머문다(15초 시도에 최대 30회).
+- 연결 프로세스가 죽으면(SIGKILL, 충돌) 어댑터가 없어 터널로 흐르지 않는다. 차단표가 남아 평문으로도 나가지 않는다. `status`는 BLOCKED(연결 프로세스 없음)로 보고한다(연결 도중에 죽었어도). 다시 `connect`하면 이전 상대의 규칙과 터널을 지우고 새로 연결한다.
+- 연결 중에 다시 `connect`하면 종료 코드 0으로 "이미 연결됨"만 알린다.
+
+#### 차단표 단계
+
+클라우드 출구와 같은 표(`inet homevpn`, output·forward 정책 drop)를 처음에 건다. 루프백과 터널 인터페이스(hv0)의 IPv4는 늘 허용한다. 바깥으로는 표시(FWMARK 18518)를 단 이 프로세스의 소켓만 나간다. 표시는 root만 달 수 있다. 나갈 곳은 단계마다 바꾼다.
+
+| 단계 | 바깥으로 허용 |
+|---|---|
+| 후보 수집, 후보 교환 | 제어 서버 TCP, STUN UDP |
+| 연결성 검사 | 위에 더해 Home Agent 후보 주소로 가는 UDP |
+| 연결 뒤 | 제어 서버 TCP, 선택된 상대 주소:포트로 가는 UDP |
+
+- 정책 라우팅은 클라우드 출구와 같다. 게이트웨이 주소 자리에 선택된 상대 주소가 들어간다(그 주소로 가는 것만 main을 본다. 표시 없는 평문은 차단표가 막는다).
+- ICE가 선택된 쌍을 다른 상대 주소로 바꾸면 그 주소는 막혀 있어 경로 단절이 되고 BLOCKED로 끝난다.
+
+#### 검증 순서
+
+핸드셰이크(피어 인증) → Agent 터널 주소 ping → 진단 포트(집 송신 IP) → 전달 확인. 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다. 진단 포트는 Agent 자신이 답하므로 집 PC의 전달 고장은 전달 확인이 잡는다. 집 공인 IP는 바뀌므로 설정에 기대값을 두지 않는다. 집 출구임은 Home Agent의 WireGuard 키(관리자가 확인한 값과 제어 서버가 준 값이 같아야 함)로 확인한다.
+
+### 전달 확인(`reach_check`)
+
+- 터널을 거쳐 설정한 대상(IPv4:포트)에 TCP 연결이 맺어지는지만 본다. 데이터는 보내지도 읽지도 않는다. 대상의 응답을 믿지 않으므로 대상 주소가 바뀌거나 위조돼도 송신 IP 판정에는 영향이 없다. 송신 IP 판정은 엔드포인트가 한다.
+- 연결 거부(RST)는 통과로 보지 않는다. 출구가 거부를 대신 보내는 구성이면 전달 고장을 놓치기 때문이다.
+- 비웠을 때(권장안):
+  - 클라우드 출구: 선택 항목. 없으면 확인을 건너뛰고 `전달 확인 생략(reach_check 없음)`을 기록한다. 기존 설정이 그대로 동작한다. 실험망에서 확인했다.
+  - 집 출구: 필수. 진단 포트가 Agent 자신의 응답이라 전달을 확인할 다른 단계가 없다. 기본값은 두지 않는다. 기본값을 두면 코드에 특정 회사의 주소가 들어가고, 그 대상이 막힌 망에서는 이유 없이 BLOCKED가 된다.
+- 가용성: 대상이 죽거나 막히면 BLOCKED가 된다. 의도한 동작이다(전달을 확인하지 못했다). 권장 대상은 애니캐스트로 운영되는 큰 공용 서비스의 443 포트다. 확인 때 연결을 한 번 맺는 것뿐이라 그 서비스에는 접속 기록 정도만 남는다. 연결 후 `status`는 이 확인을 다시 하지 않는다.
+- 클라우드 출구의 확인 함수(`check_forwarding`)는 `verify`와 따로 두었다. windows-client 브랜치가 송신 IP 검증을 `egress.rs`로 옮기는 중이라 옮기기 쉽게 하려는 것이다.
+
+### `make lab-home`, `make lab-home-blocked`
+
+실험망은 lab-agent와 같다. cli에 `homevpn connect home --path direct`를, home에 `homevpn agent`를 띄운다. cli의 `/etc/resolv.conf`는 마운트 네임스페이스 안에서만 실험용 파일로 가렸다. 바깥 인터페이스(cli eth0)에서 나가는 패킷을 잡아 허용 목록 밖의 것이 있는지 본다.
+
+main `40b7179`(PR #18까지)을 합친 상태에서 리뷰 반영 뒤 실행했다(2026-12-22, Target PC 부하 평균 0.02~0.24). `lab-home`은 리뷰 반영 뒤 4회(병합 전 3회, 병합 뒤 1회), `lab-home-blocked`는 2회 돌렸다. 리뷰 반영 전에도 `lab-home` 판정 33개, `lab-home-blocked` 판정 27개가 모두 통과했다.
+
+| 항목 | 값(리뷰 반영 뒤 회차별) |
+|---|---|
+| connect 시작 → CONNECTED | 2.038 / 1.800 / 2.290 / 1.781초 |
+| 폐기(`revoke cli`) → `status` BLOCKED | 4.096 / 4.095 / 3.973 / 3.842초 |
+| 폐기 → 연결 프로세스가 BLOCKED(경로 단절)로 끝남 | 30.13 / 32.20 / 30.13 / 30.18초 |
+| 직접 UDP 차단 → BLOCKED | 15.007초(제한 15초) |
+| 집 PC 전달 고장 → BLOCKED(전달 확인 실패) | 15.385초 |
+| 잘못된 Home Agent 공개키 → BLOCKED | 0.027초 |
+| 검증 중 disconnect가 끝나기까지 | 2.243초 |
+| 선택 경로(클라이언트 쪽) | host(10.1.0.2) ↔ srflx(203.0.113.20) |
+
+판정(`lab-home` 36개):
+
+- 연결 시도 중 캡처: 바깥으로 나간 것은 제어 서버 TCP, STUN UDP, Home Agent 후보(10.2.0.2, 203.0.113.20) UDP뿐(137개 중 허용 밖 0개).
+- 연결: CONNECTED, `status --json`(출구 home, 경로 direct, 확인 시각, 오류 없음, 차단표 있음), 진단 포트와 전달 확인을 거침, Agent도 CONNECTED.
+- 송신 IP: 터널을 거친 확인 서버 응답이 203.0.113.20이고 진단 포트 응답과 같음. STUN 서버를 지난 비STUN UDP 0바이트. 터널 ping 100/100.
+- DNS: 시스템 리졸버가 응답, 공용 DNS가 받은 질의의 출발지가 집 NAT 주소, ISP DNS 직접 질의는 막히고 ISP DNS가 받은 질의 0개.
+- 공유기 관리 화면(10.2.0.1)은 터널로 막힘(Agent 규칙).
+- 연결 중 캡처: ISP DNS, LAN ping, 집 공인 주소 HTTP, 제어 서버 평문 시도 동안 바깥으로 선택된 상대 UDP 말고 나간 것 0개.
+- 반복 connect: 종료 코드 0, 규칙·경로·DNS 변화 없음. 상태 디렉터리에 개인키 없음.
+- disconnect: 종료 코드 0, 연결 프로세스가 0으로 끝남, 경로·규칙·nft·DNS(IPv4)가 연결 전과 같음, DISCONNECTED, 송신 IP가 nata 주소로 돌아옴.
+- Ctrl+C: 종료 코드 1, BLOCKED(Ctrl+C), 차단표 유지. 이후 disconnect로 연결 전과 같음.
+- 연결 프로세스 SIGKILL: status BLOCKED(연결 프로세스 없음), 바깥 패킷 0개. 다시 connect하면 CONNECTED.
+- 폐기: status BLOCKED(출구 home 유지), 연결 프로세스는 경로 단절로 BLOCKED(종료 코드 1), 터널을 내리고 차단표 유지, 바깥 패킷 0개, 이후 disconnect로 연결 전과 같음.
+- 로그·상태 파일·상태 출력에 개인키 없음. 각 실행 전후로 호스트의 `ip route show default`와 `/etc/resolv.conf`가 같았다.
+
+판정(`lab-home-blocked` 30개): 직접 UDP 차단, 집 PC 전달 고장(진단 포트는 통과), 잘못된 공개키가 각각 종료 코드 1, 제한 시간 + 3초 안, status BLOCKED(출구 유지), 기대한 오류 원인, 터널 인터페이스 없음, 캡처에 허용 밖 패킷 0개, disconnect 뒤 연결 전과 같음. 검증 중 disconnect는 4초 안에 강제 종료 없이 끝나고 연결 전과 같음. 막힌 것을 되돌리면 CONNECTED.
+
+- 연결 전 비교 기준에서 IPv6 주소는 뺐다. 링크 로컬 주소의 DAD 상태(tentative)가 바뀌어 앱과 무관한 차이가 났다. 앱은 IPv6 주소를 바꾸지 않는다.
+- 링크가 올라올 때 커널이 보내는 MLD 보고(출발지 `::`)가 첫 캡처에 섞인 일이 있었다. 차단표를 걸기 전의 패킷이다. DAD가 끝나고 2초 뒤에 시작하도록 했다.
+
+`make lab-exit`, `make lab-exit-blocked`에 넣은 판정:
+
+- 실험망 게이트웨이에 실서버의 터널 안 엔드포인트 역할(`lab/exit_servers.py fixed`, `10.66.0.1:8080`, 늘 게이트웨이 공인 주소를 답함)과 `EGRESS_CHECK_PORT=8080` 규칙을 넣었다.
+- exit: seoul 출구에 `reach_check`를 넣어 전달 확인을 거쳐 CONNECTED(통과 54, 실패 0).
+- exit-blocked: 게이트웨이 `ip_forward=0`에서 `reach_check` 없는 설정은 CONNECTED이고 "전달 확인 생략"을 기록하지만 실제로는 밖에 닿지 않음, 있는 설정은 BLOCKED("전달 확인 실패"), 누수 없음, 되돌리면 같은 설정으로 CONNECTED(통과 48, 실패 0).
+
+### 회귀
+
+리뷰 반영과 main `40b7179` 병합 뒤 모두 합격: `cargo fmt --check`, `make client-check`(Rust 23개), `make test`, `lab-home`, `lab-home-blocked`, `lab-exit`(54/0), `lab-exit-blocked`(48/0), `lab-agent`(35/0), `lab-rust`, `lab-fixed`, `lab-direct` 3회, `lab-blocked`, `lab-control` 3회. 병합 전 같은 묶음(`lab-agent` 3회)도 모두 합격. Windows에서 `cargo clippy --all-targets -- -D warnings`와 `cargo test`(9개) 통과.
+
+### 완료 기준 대응
+
+| 기준 | 결과 | 근거 |
+|---|---|---|
+| 두 NAT 뒤 터널, 후보 교환은 제어 서버로만 | 실행 확인 | lab-home 연결, 연결 시도 중 캡처(제어 서버, STUN, 후보 말고 없음) |
+| 클라이언트 송신 IP = 집 NAT 공인 IP | 실행 확인 | 터널을 거친 확인 서버 응답, 진단 포트 응답 |
+| 직접 경로, 중계 0바이트 | 실행 확인(실험망) | STUN 서버를 지난 비STUN UDP 0. 실제 AWS 중계 사용량은 8항(실제 회선)에서 본다 |
+| M1과 같은 누수 방지 | 실행 확인 | 연결 중, 연결 프로세스 강제 종료 뒤, 폐기 뒤, 막힌 경우 모두 바깥 패킷 0. ISP DNS 질의 0. 해제 뒤 연결 전과 같음. IPv6는 같은 차단표(정책 drop)로 막고 lab-exit가 본다. 이 실험망에는 IPv6 경로가 없다 |
+| 직접 실패 → 제한 시간 안 BLOCKED, 다른 출구로 안 넘김 | 실행 확인 | direct-blocked 15.01초, 출구 home 유지 |
+| Agent는 승인된 피어만 전달, 집 LAN·관리 접근 없음 | 실행 확인(②) | lab-agent. lab-home도 공유기 관리 화면 차단을 본다 |
+| 폐기 → 정한 시간 안 끊김(A07) | 실행 확인(②) | Agent 쪽 1.97~2.07초. 클라이언트는 status가 약 4초에 BLOCKED, 연결 프로세스는 약 30초에 끝남(아래 알려진 사항) |
+| 선택된 상대가 아닌 출처의 데이터그램은 WireGuard에 안 넘김 | 실행 확인(①) | lab-rust fixed. 같은 어댑터 코드다 |
+| `status --json`: exit, path, state, 확인 시각, 오류 | 실행 확인 | lab-home |
+| 로그에 키, 토큰, 패킷 본문 없음 | 실행 확인 | 로그·상태 파일에서 개인키 검색. 패킷 본문은 기록하는 코드가 없다(코드 확인) |
+
+### 실행하지 않은 것
+
+- 실제 회선(8항)과 실제 집 PC 설치(7항).
+- 같은 집 LAN 안에서의 연결(Agent가 host 후보를 거르므로 헤어핀 NAT가 필요하다. ②의 알려진 사항).
+- 서비스 등록(systemd 유닛). 연결 프로세스가 앞에서 도는 구조라 유닛은 그 명령을 그대로 띄우면 된다. 설치 단계(7항)에서 만든다.
+- Windows. 집 출구는 Linux 전용이다(`homes`가 있는 설정은 Windows에서도 해석되지만 연결하지 않는다).
+
+### 알려진 사항
+
+- 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다. ICE 동의 확인(rtc-ice 기본 시간)이 실패해야 경로 단절로 보기 때문이다. 그동안에도 Agent가 피어를 지워 터널로는 흐르지 않고, 평문도 나가지 않는다. `status`는 터널 응답을 보므로 약 4초에 BLOCKED로 보고한다.
+- 연결 뒤 끊기면 다시 연결하지 않고 BLOCKED로 남는다. 다시 `connect`해야 한다(자동 재연결은 M3의 복구에서 다룬다).
+- 연결성 검사 단계의 차단표는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소(prflx)에서 검사를 보내면 응답이 막혀 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
+- 연결 시도 중 STUN과 연결성 검사 때문에 제어 서버와 STUN 서버, Home Agent 후보 주소로는 표시된 UDP·TCP가 나간다. 연결된 뒤 제어 서버 TCP 허용은 남겨 두었다(지금은 쓰지 않는다. 재연결 때 쓴다).
+
+### 리뷰
+
+push 전에 분리된 맥락의 리뷰 에이전트로 이 PR의 변경(`d8dd849..43e90c0`)을 봤다. 제안: Critical 0, High 0, Middle 4, Low 4. 누수 경로는 찾지 못했다(차단표 단계 전환이 한 트랜잭션이고, 실패·강제 종료·폐기 뒤에도 차단표가 남음).
+
+| 제안 등급 | 지적 | 판단과 반영 |
+|---|---|---|
+| Middle | disconnect가 연결 프로세스를 끝내기 전에 상태를 읽어, 그 사이 기록된 상대 주소의 경로 규칙이 남을 수 있다. ICE 직후 종료 신호를 보지 않는다 | 사실. 연결 프로세스를 먼저 끝내고 상태를 읽는다. 호스트를 바꾸기 직전에 종료 신호를 본다 |
+| Middle | 검증 스레드가 종료 신호와 경로 단절을 보지 않아 disconnect가 5초 뒤 강제 종료한다 | 사실. 어댑터가 끝나면 검증을 멈춘다. lab에 "검증 중 disconnect" 판정 추가(2.24초) |
+| Middle | 실행 파일 경로로 연결 프로세스를 알아봐 업그레이드 뒤 옛 프로세스를 놓친다 | 사실. pid 파일 잠금(flock)으로 바꿈 |
+| Middle | Ctrl+C가 disconnect의 종료와 같게 처리되어 안내 없이 종료 코드 0, CONNECTING에서 죽으면 status가 계속 CONNECTING | 사실. Ctrl+C는 BLOCKED와 안내, 종료 코드 1. status는 프로세스 없는 CONNECTING을 BLOCKED로. lab 판정 추가 |
+| Low | status가 확인하는 사이 연결 프로세스가 쓴 BLOCKED를 덮어쓸 수 있다 | 사실. 저장 직전 상태가 그대로일 때만 저장 |
+| Low | 표시를 단 TCP 연결이 신호(EINTR)에 실패한다 | 사실. 남은 시간으로 다시 기다림 |
+| Low | Windows에서 집 출구 이름이 "설정에 없는 출구"로 나온다 | 사실. "Linux에서만" 문구로 |
+| Low(추정) | 여러 공인 IP를 쓰는 NAT 뒤에서는 연결성 검사 단계의 차단표가 prflx 주소를 막아 ICE가 실패할 수 있다 | 코드상 맞다(시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다. 알려진 사항에 적음 |
+
+판단: Critical은 없다. Middle 4건과 Low 3건을 반영했다. 그 뒤 실서버 제어 서버의 연결 제한에 맞춰 상대 후보 조회 간격을 0.5초로 늘렸다(리뷰 범위 밖, 병합한 main의 배포 문서를 보고 고침).
+
+### 매뉴얼에 넣을 내용
+
+`docs/usage.md`와 `docs/porting-manual.md`에 들어갈 내용이다.
+
+- 명령: `homevpn connect <집 이름> [--path direct]`. 앞에서 계속 돈다(끝내려면 `homevpn disconnect`). `--path`는 지금 `direct`만 받는다. 클라우드 출구에도 `--path direct`를 붙일 수 있다(같은 동작).
+- 설정 `homes.<이름>`(선택 섹션. `exits`와 이름이 겹치면 거부. 둘 다 비면 거부):
+
+| 항목 | 뜻 |
+|---|---|
+| `peer` | 제어 서버에 등록된 Home Agent의 기기 이름 |
+| `public_key` | Home Agent의 WireGuard 공개키(관리자가 확인한 값). 제어 서버가 다른 값을 주면 연결하지 않는다 |
+| `tunnel_address` | 이 기기의 터널 주소(`IPv4/길이`). Agent 설정의 `peer_tunnel_address`와 같은 주소 |
+| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트에 쓴다 |
+| `diagnostic_port` | Agent의 진단 포트(Agent 설정과 같게) |
+| `dns` | 연결 중 쓸 DNS(IPv4 1개 이상). 집 LAN과 사설 대역은 Agent가 막으므로 공용 DNS |
+| `reach_check` | 필수. 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(`IPv4:포트`) |
+| `control_server`, `control_certificate`, `control_key`, `control_ca` | 제어 서버 주소와 이 기기의 인증서·키, 사설 CA |
+| `stun_server` | STUN 서버(`IPv4:포트`) |
+
+- 클라우드 출구 설정 `exits.<이름>.reach_check`(선택): 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상. 게이트웨이의 터널 안 엔드포인트(`10.66.0.1:8080`)를 쓸 때 넣기를 권한다. 엔드포인트는 게이트웨이 자신이 답해 전달 고장을 잡지 못한다. 확인 범위: 연결 때 한 번, TCP 연결 성립만. 대상이 막혀 있으면 BLOCKED가 된다.
+- 오류 문구와 확인할 것:
+
+| 오류 | 볼 것 |
+|---|---|
+| `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent), 대상이 그 포트를 듣는지 |
+| `ICE 연결성 검사 시간 초과` | 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계 필요), Agent가 떠 있는지 |
+| `Home Agent 응답 없음(후보 교환 시간 초과)` | Agent가 떠 있고 WAITING인지, 쌍 승인 |
+| `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 값 |
+| `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지 |
+| `경로 단절(ICE 동의 확인 실패)` | 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 connect |
+| status의 `연결 프로세스 없음` | 연결 프로세스가 죽음. 다시 connect하거나 disconnect |
+
+- 손으로 정리(연결 프로세스와 함께 앱이 없을 때): 클라우드 출구의 손 복구 명령에서 게이트웨이 주소 자리에 `state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 상태 디렉터리의 `connect.pid`도 지운다.
+
+### 되돌리는 방법
+
+위험한 변경(호스트의 라우팅·DNS·방화벽, 세션 사용)에 해당한다. 배포된 것은 없다.
+
+- 코드: 병합 커밋을 `git revert -m 1 <병합 커밋>`. 설정의 `homes`와 `reach_check`를 지운다(되돌린 코드는 모르는 항목을 거부한다).
+- 연결 중인 기기: `homevpn disconnect`. 앱이 없으면 위 "손으로 정리".
