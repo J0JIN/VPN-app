@@ -121,6 +121,13 @@ check "agent check: 실험망 설정은 통과하고 터널 인터페이스 이�
   "test $? = 0 -a '$checked_interface' = hvagent0 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
 ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent-existing.json "$BIN" agent check > /dev/null 2>> $R/agent.log
 check "agent check: 이미 있는 인터페이스(wg0)를 쓰는 설정은 거부(설치 스크립트가 firewalld에 넣기 전에)" test $? != 0
+# Agent가 만든 hvagent0가 남은 채(정리 없이 죽음) 설정을 다른 VPN의 wg0로 바꾼 경우
+mkdir -p $R/agent && echo hvagent0 > $R/agent/interface.created
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent-existing.json "$BIN" agent check > /dev/null 2>> $R/agent.log
+check "agent check: 만들어 둔 hvagent0가 남았는데 설정이 wg0면 거부" test $? != 0
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent-existing.json "$BIN" agent cleanup 2>> $R/agent.log
+check "그 상태의 agent cleanup: 설정의 wg0가 아니라 표시된 hvagent0만 지우려 함(wg0와 주소는 그대로)" sh -c \
+  "ip -n home addr show dev wg0 | grep -q 10.77.0.1 && test ! -f $R/agent/interface.created"
 ip netns exec home env HOMEVPN_AGENT_CONFIG=$PWD/scripts/agent.json.example "$BIN" agent check 2> $R/agent-example.log
 check "agent check: 채우지 않은 설정 예시(scripts/agent.json.example)는 거부" test $? != 0
 note "설정 예시 거부 이유: $(tail -1 $R/agent-example.log)"

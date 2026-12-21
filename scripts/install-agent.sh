@@ -24,14 +24,21 @@ cancel_revert() {
   systemctl stop $REVERT.timer 2> /dev/null || true
   systemctl reset-failed $REVERT.timer $REVERT.service 2> /dev/null || true
 }
-firewalld_active() { systemctl is-active --quiet firewalld; }
+firewalld_installed() { command -v firewall-cmd > /dev/null; }
 # --reload는 쓰지 않는다. 영구 설정에 없는 실행 중 규칙(다른 포트의 SSH 등)까지 지운다.
+# firewalld가 꺼져 있으면 영구 설정만 바꾼다(켜질 때 적용된다).
 firewalld_trust() { # firewalld_trust add|remove <인터페이스>
-  firewall-cmd --quiet --zone=trusted --$1-interface="$2" || true
-  firewall-cmd --quiet --permanent --zone=trusted --$1-interface="$2" || true
+  if systemctl is-active --quiet firewalld; then
+    firewall-cmd --quiet --zone=trusted --$1-interface="$2" &&
+      firewall-cmd --quiet --permanent --zone=trusted --$1-interface="$2"
+  else
+    firewall-offline-cmd --quiet --zone=trusted --$1-interface="$2"
+  fi
 }
 untrust_previous() {
-  if [ -s $TRUSTED ] && firewalld_active; then firewalld_trust remove "$(cat $TRUSTED)"; fi
+  if [ -s $TRUSTED ] && firewalld_installed; then
+    firewalld_trust remove "$(cat $TRUSTED)" || { echo "firewalld에서 $(cat $TRUSTED) 빼기 실패: 손으로 확인" >&2; return 0; }
+  fi
   rm -f $TRUSTED
 }
 
@@ -69,6 +76,7 @@ install -m 0600 scripts/agent.json.example $CONFIG.example
 chown -R root:root /etc/homevpn
 chmod -R go-rwx /etc/homevpn
 # 시스템을 바꾸기 전에 설정, 키, 인증서, 인터페이스 이름을 확인한다.
+trap 'rm -f $BIN.new' EXIT
 install -m 0755 client/target/release/homevpn $BIN.new
 interface=$(HOMEVPN_AGENT_CONFIG=$CONFIG $BIN.new agent check)
 mv $BIN.new $BIN
@@ -78,15 +86,17 @@ echo wireguard > /etc/modules-load.d/homevpn.conf
 install -m 0644 scripts/homevpn-agent.service $UNIT
 systemctl daemon-reload
 if [ "$(cat $TRUSTED 2> /dev/null)" != "$interface" ]; then untrust_previous; fi
-if firewalld_active; then
-  firewalld_trust add "$interface"
+if firewalld_installed; then
+  # 다른 영역에 이미 묶인 이름이면 실패한다. 서비스를 켜기 전에 멈춘다.
+  firewalld_trust add "$interface" || [ "$(firewall-cmd --permanent --get-zone-of-interface="$interface" 2> /dev/null)" = trusted ] ||
+    { echo "firewalld: $interface를 trusted 영역에 넣지 못함(다른 영역에 묶였는지 확인)" >&2; exit 1; }
   echo "$interface" > $TRUSTED
   echo "firewalld: $interface를 trusted 영역에 넣음"
 fi
 cancel_revert
 systemctl disable homevpn-agent 2> /dev/null || true
 systemd-run --quiet --collect --unit=$REVERT --on-active=${REVERT_MINUTES}min /bin/systemctl stop homevpn-agent
+echo "${REVERT_MINUTES}분 뒤 Agent를 멈춘다. 새 SSH 접속과 확인 목록을 마친 뒤: sudo bash scripts/install-agent.sh --confirm"
 systemctl restart homevpn-agent
 sleep 3  # 시작 직후 죽는 경우도 바로는 active로 보인다
-systemctl is-active homevpn-agent
-echo "${REVERT_MINUTES}분 뒤 Agent를 멈춘다. 새 SSH 접속과 확인 목록을 마친 뒤: sudo bash scripts/install-agent.sh --confirm"
+systemctl is-active homevpn-agent || { echo "시작 실패: journalctl -u homevpn-agent -n 50" >&2; exit 1; }

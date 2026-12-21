@@ -18,7 +18,8 @@
 | 기본 경로, 정책 규칙, `/etc/resolv.conf` | 바꾸지 않는다(실험망 판정) | - |
 
 - `ip_forward`는 전역 설정이다. Agent가 켜 있는 동안 집 PC는 다른 인터페이스 사이의 전달도 한다. 종료 때는 시작 때 값으로 되돌리므로, 그 사이 다른 프로그램(rootful podman, Docker)이 켰다면 그것까지 끈다. 유닛에서는 자동 재시작, 되돌림, 제거 때마다 이 일이 생긴다. 설치 전에 `sysctl net.ipv4.ip_forward`를 보고, 컨테이너가 전달을 쓰는데 값이 0이면 먼저 `/etc/sysctl.d`로 1을 고정한다(그러면 Agent의 원래 값도 1이다).
-- 다른 프로그램이 Agent의 표를 지우면(`systemctl reload nftables`, `nft flush ruleset`) Agent가 2초 안에 알아차리고 정리한 뒤 실패로 끝난다. 유닛이 5초 뒤 다시 시작해 표를 다시 건다(실험망 판정).
+- 다른 프로그램이 Agent의 표를 지우면(`systemctl reload nftables`, `nft flush ruleset`) Agent가 2초 안에 알아차리고 정리한 뒤 실패로 끝난다. 유닛이 5초 뒤 다시 시작해 표를 다시 건다(실험망 판정). 알아차리기까지의 최대 2초 동안은 표가 없고 터널 인터페이스는 `trusted`이므로, 연결 중인 승인된 피어가 집 PC와 집 LAN에 닿을 수 있다.
+- 표가 계속 지워지거나 `nft` 실행이 계속 실패하면 60초에 5번 다시 시작한 뒤 유닛이 `failed`로 멈춘다(닫힌 쪽으로 실패). 원인을 고친 뒤 `sudo systemctl reset-failed homevpn-agent && sudo systemctl start homevpn-agent`.
 - firewalld: 꺼 두면 firewalld가 터널에서 오는 진단 포트 연결과 전달을 거부할 것으로 본다(추정, 기본 영역 설정 기준). 패킷은 모든 nft 표가 받아야 지나가므로 `trusted`에 넣어도 범위 제한은 Agent의 표가 그대로 한다.
 
 ## 2. 준비
@@ -28,7 +29,7 @@
 ```bash
 sudo install -d -m 0700 /etc/homevpn   # 설치 스크립트가 root 소유, 0600/0700으로 맞춘다
 # WireGuard 키(실행할 때마다 새로 만든다. 공개키는 관리자와 외부 기기 설정에 넣는다)
-openssl genpkey -algorithm X25519 -out /tmp/agent.pem
+(umask 077; openssl genpkey -algorithm X25519 -out /tmp/agent.pem)
 openssl pkey -in /tmp/agent.pem -outform DER | tail -c 32 | base64 | sudo tee /etc/homevpn/agent.key > /dev/null
 openssl pkey -in /tmp/agent.pem -pubout -outform DER | tail -c 32 | base64   # 공개키
 shred -u /tmp/agent.pem
@@ -68,8 +69,8 @@ sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward �
 | 항목 | 값 |
 |---|---|
 | `peer`, `peer_public_key`, `peer_tunnel_address` | 외부 기기의 제어 서버 기기 이름, WireGuard 공개키, 터널 주소 |
-| `private_key_file` | `/etc/homevpn/agent.key` |
-| `interface` | 새로 만들 터널 인터페이스 이름(없는 이름) |
+| `private_key_file` | `/etc/homevpn/agent.key`. 키와 인증서는 `/etc/homevpn` 아래에 둔다. 유닛은 `/home`을 못 읽는다(`ProtectHome`). `agent check`는 유닛 밖에서 돌아 이것을 거르지 못한다 |
+| `interface` | 새로 만들 터널 인터페이스 이름(없는 이름). Agent가 만든 인터페이스가 남은 채 이름을 바꾸면 `agent check`가 거부한다. 이전 설정으로 `homevpn agent cleanup`을 먼저 한다 |
 | `tunnel_address` | Agent의 터널 주소/길이. 외부 기기 주소가 이 대역 안 |
 | `listen_port` | 다른 프로그램이 쓰지 않는 UDP 포트 |
 | `wan_interface` | 집 PC가 공유기로 나가는 인터페이스(`ip route show default`의 dev). 기본 경로가 다른 인터페이스(와이파이 등)로 바뀌면 전달이 끊긴다 |
@@ -128,7 +129,7 @@ sudo bash scripts/install-agent.sh --remove
 
 ```bash
 sudo nft delete table inet homevpn_agent
-sudo ip link del <interface>      # Agent가 만든 것일 때만(/var/lib/homevpn-agent/interface.created가 있음)
+sudo ip link del $(sudo cat /var/lib/homevpn-agent/interface.created)   # 표시 파일이 있을 때만: Agent가 만든 인터페이스의 이름
 sudo sysctl -w net.ipv4.ip_forward=$(sudo cat /var/lib/homevpn-agent/ip_forward.original)
 sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/interface.created
 ```
