@@ -34,7 +34,7 @@ cat > $R/agent.json << EOF
  "wan_interface": "eth0", "blocked_destinations": [],
  "control_server": "$SERVER:$CONTROL_PORT", "control_certificate": "$R/home-control.pem",
  "control_key": "$R/home-control.key", "control_ca": "$C/ca.pem",
- "stun_server": "$SERVER:3478", "egress_check": "$CHECK:80", "diagnostic_port": 8080,
+ "stun_server": "$SERVER:3478", "diagnostic_port": 8080,
  "status_file": "$R/agent/status.json", "connect_timeout_seconds": $TIMEOUT}
 EOF
 home_json() { # home_json <이름> <Home Agent 공개키>
