@@ -48,7 +48,7 @@ class Stun(asyncio.DatagramProtocol):
         self.transport.sendto(bytes(res), addr)
 
 
-async def serve(peers):
+async def serve(peers, stun=True):
     box = Mailbox(peers)
     stats = {"stun_requests": 0, "non_stun_udp_packets": 0, "non_stun_udp_bytes": 0,
              "signal_puts": {}, "rejected": 0}
@@ -81,7 +81,8 @@ async def serve(peers):
         writer.close()
 
     loop = asyncio.get_running_loop()
-    await loop.create_datagram_endpoint(lambda: Stun(stats), local_addr=("0.0.0.0", STUN_PORT))
+    if stun:
+        await loop.create_datagram_endpoint(lambda: Stun(stats), local_addr=("0.0.0.0", STUN_PORT))
     server = await asyncio.start_server(handle, "0.0.0.0", SIGNAL_PORT)
     await server.serve_forever()
 
@@ -90,8 +91,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--peers", help="{이름: 공개키} JSON 파일")
     parser.add_argument("--stats", metavar="HOST", help="실행 중인 서버의 집계를 출력")
+    parser.add_argument("--no-stun", action="store_true", help="STUN은 다른 응답기가 맡는다(UDP 집계는 0으로 남는다)")
     args = parser.parse_args()
     if args.stats:
         print(json.dumps(asyncio.run(rpc(args.stats, {"op": "stats"}))["stats"]))
     else:
-        asyncio.run(serve(json.load(open(args.peers))))
+        asyncio.run(serve(json.load(open(args.peers)), stun=not args.no_stun))
