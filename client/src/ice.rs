@@ -184,10 +184,12 @@ fn reflexive_address(
 
 impl IceLink {
     /// host 주소마다 소켓을 하나씩 열고 host와 srflx 후보를 모은다. 후보를 상대에게 알리기 전이다.
+    /// mark가 있으면 소켓마다 표시를 단다(클라이언트의 차단표 아래에서 바깥으로 나가려면 필요하다).
     pub fn gather(
         stun_server: SocketAddrV4,
         excluded_interfaces: &[&str],
         controlling: bool,
+        mark: Option<u32>,
     ) -> Result<Self, String> {
         let output = crate::net::ip_addresses()?;
         let addresses = host_addresses(&output, excluded_interfaces);
@@ -211,6 +213,9 @@ impl IceLink {
             socket
                 .set_nonblocking(true)
                 .map_err(|error| format!("ICE 소켓 설정 실패: {error}"))?;
+            if let Some(mark) = mark {
+                crate::net::set_socket_mark(socket.as_raw_fd(), mark)?;
+            }
             let local = socket
                 .local_addr()
                 .map_err(|error| format!("ICE 소켓 주소 확인 실패: {error}"))?;

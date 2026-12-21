@@ -13,6 +13,8 @@ struct RawConfig {
     state_dir: PathBuf,
     connect_timeout_seconds: u64,
     exits: BTreeMap<String, RawExit>,
+    #[serde(default)]
+    homes: BTreeMap<String, RawHome>,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +27,25 @@ struct RawExit {
     dns: Vec<String>,
     egress_check: String,
     expected_egress_ip: String,
+    #[serde(default)]
+    reach_check: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHome {
+    peer: String,
+    public_key: String,
+    tunnel_address: String,
+    tunnel_check_ip: String,
+    diagnostic_port: u16,
+    dns: Vec<String>,
+    reach_check: String,
+    control_server: String,
+    control_certificate: PathBuf,
+    control_key: PathBuf,
+    control_ca: PathBuf,
+    stun_server: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +54,7 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub connect_timeout_seconds: u64,
     pub exits: BTreeMap<String, Exit>,
+    pub homes: BTreeMap<String, Home>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +70,31 @@ pub struct Exit {
     /// 접속자의 출발지 IP를 본문으로 돌려주는 HTTP 서버
     pub egress_check: SocketAddrV4,
     pub expected_egress_ip: Ipv4Addr,
+    /// 터널을 거쳐 TCP 연결만 맺어 볼 출구 밖의 대상. 출구의 전달(ip_forward, forward 규칙, NAT)이 동작하는지 본다.
+    /// 응답 내용은 보지 않는다. 없으면 확인하지 않는다(이 항목 전의 설정과 호환).
+    pub reach_check: Option<SocketAddrV4>,
+}
+
+/// 집 출구(Home Agent). 후보 교환은 제어 서버로, 경로는 ICE로 정한다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Home {
+    /// 제어 서버에 등록된 Home Agent의 기기 이름
+    pub peer: String,
+    /// 관리자가 확인한 Home Agent의 WireGuard 공개키. 제어 서버가 다른 값을 주면 연결하지 않는다.
+    pub public_key: [u8; 32],
+    pub tunnel_address: Ipv4Addr,
+    pub tunnel_prefix: u8,
+    /// Home Agent의 터널 주소. 터널 응답 확인과 진단 포트에 쓴다.
+    pub tunnel_check_ip: Ipv4Addr,
+    pub diagnostic_port: u16,
+    pub dns: Vec<Ipv4Addr>,
+    /// 집 출구는 전달 확인이 필수다. 진단 포트는 Agent 자신이 답해 전달 고장을 잡지 못한다.
+    pub reach_check: SocketAddrV4,
+    pub control_server: SocketAddrV4,
+    pub control_certificate: PathBuf,
+    pub control_key: PathBuf,
+    pub control_ca: PathBuf,
+    pub stun_server: SocketAddrV4,
 }
 
 pub fn decode_key(text: &str) -> Result<[u8; 32], String> {
@@ -71,34 +118,75 @@ fn ipv4_socket(field: &str, text: &str) -> Result<SocketAddrV4, String> {
     }
 }
 
-fn parse_exit(name: &str, raw: RawExit) -> Result<Exit, String> {
-    let field = |key: &str| format!("exits.{name}.{key}");
-    let (address, prefix) = raw
-        .tunnel_address
+fn tunnel_address(field: &str, text: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (address, prefix) = text
         .split_once('/')
-        .ok_or_else(|| format!("{}: 주소/길이 형식이 아님", field("tunnel_address")))?;
-    let tunnel_prefix: u8 = prefix
+        .ok_or_else(|| format!("{field}: 주소/길이 형식이 아님"))?;
+    let prefix: u8 = prefix
         .parse()
         .ok()
         .filter(|length| *length <= 32)
-        .ok_or_else(|| format!("{}: 길이가 0~32가 아님", field("tunnel_address")))?;
-    if raw.dns.is_empty() {
-        return Err(format!("{}: 비어 있음", field("dns")));
+        .ok_or_else(|| format!("{field}: 길이가 0~32가 아님"))?;
+    Ok((ipv4(field, address)?, prefix))
+}
+
+fn dns_servers(field: &str, servers: &[String]) -> Result<Vec<Ipv4Addr>, String> {
+    if servers.is_empty() {
+        return Err(format!("{field}: 비어 있음"));
     }
+    servers.iter().map(|server| ipv4(field, server)).collect()
+}
+
+fn parse_exit(name: &str, raw: RawExit) -> Result<Exit, String> {
+    let field = |key: &str| format!("exits.{name}.{key}");
+    let (tunnel_address, tunnel_prefix) =
+        tunnel_address(&field("tunnel_address"), &raw.tunnel_address)?;
     Ok(Exit {
         endpoint: ipv4_socket(&field("endpoint"), &raw.endpoint)?,
         public_key: decode_key(&raw.public_key)
             .map_err(|error| format!("{}: {error}", field("public_key")))?,
-        tunnel_address: ipv4(&field("tunnel_address"), address)?,
+        tunnel_address,
         tunnel_prefix,
         tunnel_check_ip: ipv4(&field("tunnel_check_ip"), &raw.tunnel_check_ip)?,
-        dns: raw
-            .dns
-            .iter()
-            .map(|server| ipv4(&field("dns"), server))
-            .collect::<Result<_, _>>()?,
+        dns: dns_servers(&field("dns"), &raw.dns)?,
         egress_check: ipv4_socket(&field("egress_check"), &raw.egress_check)?,
         expected_egress_ip: ipv4(&field("expected_egress_ip"), &raw.expected_egress_ip)?,
+        reach_check: raw
+            .reach_check
+            .map(|text| ipv4_socket(&field("reach_check"), &text))
+            .transpose()?,
+    })
+}
+
+fn parse_home(name: &str, raw: RawHome) -> Result<Home, String> {
+    let field = |key: &str| format!("homes.{name}.{key}");
+    let (tunnel_address, tunnel_prefix) =
+        tunnel_address(&field("tunnel_address"), &raw.tunnel_address)?;
+    // 제어 서버 경로(/peers/<이름>)에 들어가므로 서버가 받는 글자만 허용한다.
+    let peer_name_ok = !raw.peer.is_empty()
+        && raw.peer.len() <= 64
+        && raw
+            .peer
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    if !peer_name_ok {
+        return Err(format!("{}: 영문, 숫자, _.- 1~64자", field("peer")));
+    }
+    Ok(Home {
+        peer: raw.peer,
+        public_key: decode_key(&raw.public_key)
+            .map_err(|error| format!("{}: {error}", field("public_key")))?,
+        tunnel_address,
+        tunnel_prefix,
+        tunnel_check_ip: ipv4(&field("tunnel_check_ip"), &raw.tunnel_check_ip)?,
+        diagnostic_port: raw.diagnostic_port,
+        dns: dns_servers(&field("dns"), &raw.dns)?,
+        reach_check: ipv4_socket(&field("reach_check"), &raw.reach_check)?,
+        control_server: ipv4_socket(&field("control_server"), &raw.control_server)?,
+        control_certificate: raw.control_certificate,
+        control_key: raw.control_key,
+        control_ca: raw.control_ca,
+        stun_server: ipv4_socket(&field("stun_server"), &raw.stun_server)?,
     })
 }
 
@@ -113,14 +201,23 @@ pub fn parse(text: &str) -> Result<Config, String> {
         let exit = parse_exit(&name, raw_exit)?;
         exits.insert(name, exit);
     }
-    if exits.is_empty() {
-        return Err("exits가 비어 있음".into());
+    let mut homes = BTreeMap::new();
+    for (name, raw_home) in raw.homes {
+        if exits.contains_key(&name) {
+            return Err(format!("출구 이름 {name}이 exits와 homes에 모두 있음"));
+        }
+        let home = parse_home(&name, raw_home)?;
+        homes.insert(name, home);
+    }
+    if exits.is_empty() && homes.is_empty() {
+        return Err("exits와 homes가 모두 비어 있음".into());
     }
     Ok(Config {
         private_key_file: raw.private_key_file,
         state_dir: raw.state_dir,
         connect_timeout_seconds: raw.connect_timeout_seconds,
         exits,
+        homes,
     })
 }
 
@@ -160,6 +257,44 @@ mod tests {
         assert_eq!(exit.public_key[31], 31);
         assert_eq!(exit.tunnel_prefix, 32);
         assert_eq!(exit.dns, vec![Ipv4Addr::new(10, 66, 0, 1)]);
+        assert_eq!(exit.reach_check, None);
+        assert!(config.homes.is_empty());
+        let with_reach = parse(&sample(r#", "reach_check": "192.0.2.20:443""#)).unwrap();
+        assert_eq!(
+            with_reach.exits["seoul"].reach_check,
+            Some("192.0.2.20:443".parse().unwrap())
+        );
+        assert!(parse(&sample(r#", "reach_check": "example.com:443""#)).is_err());
+    }
+
+    fn with_home(home_override: &str) -> String {
+        sample("").replacen(
+            r#""exits""#,
+            &format!(
+                r#""homes": {{"home": {{"peer": "home-pc", "public_key": "{KEY}",
+                  "tunnel_address": "10.99.0.1/32", "tunnel_check_ip": "10.99.0.2", "diagnostic_port": 8080,
+                  "dns": ["1.1.1.1"], "reach_check": "192.0.2.20:443", "control_server": "192.0.2.1:8443",
+                  "control_certificate": "/etc/homevpn/device.pem", "control_key": "/etc/homevpn/device.key",
+                  "control_ca": "/etc/homevpn/ca.pem", "stun_server": "192.0.2.1:3478" {home_override}}}}},
+                "exits""#
+            ),
+            1,
+        )
+    }
+
+    #[test]
+    fn parses_home() {
+        let config = parse(&with_home("")).unwrap();
+        let home = &config.homes["home"];
+        assert_eq!(home.peer, "home-pc");
+        assert_eq!(home.tunnel_check_ip, Ipv4Addr::new(10, 99, 0, 2));
+        assert_eq!(home.reach_check, "192.0.2.20:443".parse().unwrap());
+        assert!(parse(&with_home(r#", "typo": 1"#)).is_err());
+        assert!(parse(&with_home("").replace("home-pc", "../admin")).is_err());
+        assert!(parse(&with_home("").replace(r#""reach_check": "192.0.2.20:443", "#, "")).is_err());
+        assert!(
+            parse(&with_home("").replace(r#""homes": {"home""#, r#""homes": {"seoul""#)).is_err()
+        );
     }
 
     #[test]

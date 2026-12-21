@@ -144,6 +144,17 @@ pub fn format_utc(unix_seconds: u64) -> String {
 /// 같은 이름의 표가 있으면 한 트랜잭션 안에서 지우고 다시 만들어, 반복 적용해도 규칙이 겹치지 않는다.
 #[cfg(target_os = "linux")]
 pub fn killswitch_ruleset(exit: &Exit) -> String {
+    killswitch_ruleset_marked(&[format!(
+        "ip daddr {} udp dport {}",
+        exit.endpoint.ip(),
+        exit.endpoint.port()
+    )])
+}
+
+/// 표시(FWMARK)를 단 앱 소켓이 바깥으로 보낼 수 있는 곳만 다른 차단표. 각 항목은 nft 조건이다.
+/// 표시는 root만 달 수 있다(SO_MARK에 CAP_NET_ADMIN 필요).
+#[cfg(target_os = "linux")]
+pub fn killswitch_ruleset_marked(destinations: &[String]) -> String {
     let mut text = String::new();
     writeln!(text, "add table inet {NFT_TABLE}").unwrap();
     writeln!(text, "delete table inet {NFT_TABLE}").unwrap();
@@ -152,13 +163,9 @@ pub fn killswitch_ruleset(exit: &Exit) -> String {
     writeln!(text, "\t\ttype filter hook output priority 0; policy drop;").unwrap();
     writeln!(text, "\t\toifname \"lo\" accept").unwrap();
     writeln!(text, "\t\toifname \"{INTERFACE}\" meta nfproto ipv4 accept").unwrap();
-    writeln!(
-        text,
-        "\t\tmeta mark {FWMARK} ip daddr {} udp dport {} accept",
-        exit.endpoint.ip(),
-        exit.endpoint.port()
-    )
-    .unwrap();
+    for destination in destinations {
+        writeln!(text, "\t\tmeta mark {FWMARK} {destination} accept").unwrap();
+    }
     writeln!(text, "\t}}").unwrap();
     // 컨테이너·VM처럼 이 기기가 전달하는 트래픽은 output 훅을 지나지 않는다. 터널로 나가는 IPv4와 그 응답만 허용한다.
     writeln!(text, "\tchain forward {{").unwrap();
@@ -223,6 +230,7 @@ mod tests {
             dns: vec!["10.66.0.1".parse().unwrap(), "10.66.0.3".parse().unwrap()],
             egress_check: "192.0.2.10:80".parse().unwrap(),
             expected_egress_ip: "203.0.113.10".parse().unwrap(),
+            reach_check: None,
         }
     }
 

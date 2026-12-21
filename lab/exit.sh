@@ -5,7 +5,7 @@
 #   isp는 ISP DNS(198.51.100.1)와, 터널로 닿으면 안 되는 주소(메타데이터 169.254.169.254, 사설망 172.16.0.1)의 HTTP도 맡는다.
 #
 # exit: 연결, 누수 캡처, 게이트웨이 접근 제한, 반복 호출, 해제 후 비교, connect 강제 종료 뒤 정리, 손으로 하는 복구
-# exit-blocked: 게이트웨이 불가, 잘못된 게이트웨이 키, 송신 IP 불일치가 모두 BLOCKED로 끝나는지
+# exit-blocked: 게이트웨이 불가, 잘못된 게이트웨이 키, 송신 IP 불일치, 게이트웨이 전달 고장이 모두 BLOCKED로 끝나는지
 BIN=$PWD/client/target/release/homevpn
 GW=203.0.113.10
 CONNECT_TIMEOUT=5
@@ -89,6 +89,7 @@ PEERS="$(cat $R/client.pub),10.66.0.2/32"
 BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
 PYTHON=$PY
 STATE_DIR=$R/gateway-state
+EGRESS_CHECK_PORT=8080
 EOF
 # 새 네임스페이스는 호스트 값을 물려받으므로 실서버 기본값(ip_forward=0)에 맞춰 둔다. down이 이 값으로 되돌려야 한다.
 ip netns exec gw sysctl -qw net.ipv4.ip_forward=0
@@ -102,6 +103,8 @@ ip netns exec isp python3 lab/exit_servers.py dns 198.51.100.1 check.lab 192.0.2
 ip netns exec isp python3 lab/exit_servers.py http 80 $R/http-forbidden.log &
 # 게이트웨이의 SSH 자리(22)에 확인용 TCP 서버를 둔다.
 ip netns exec gw python3 lab/exit_servers.py http 22 $R/gateway-ssh.log &
+# 실서버의 터널 안 송신 IP 엔드포인트(egress_check.py) 역할. 게이트웨이 자신이 답하므로 전달이 고장 나도 기대값을 돌려준다.
+ip netns exec gw python3 lab/exit_servers.py fixed 10.66.0.1 8080 $GW &
 for i in $(seq 50); do
   ip netns exec web curl -s -m 1 http://192.0.2.10/ > /dev/null &&
     ip netns exec isp curl -s -m 1 http://169.254.169.254/ > /dev/null &&
@@ -111,17 +114,20 @@ for i in $(seq 50); do
   sleep 0.1
 done
 
-exit_json() { # exit_json <이름> <게이트웨이 주소:포트> <게이트웨이 공개키 파일> <기대 송신 IP>
+exit_json() { # exit_json <이름> <게이트웨이 주소:포트> <게이트웨이 공개키 파일> <기대 송신 IP> [송신 IP 확인 서버] [추가 항목]
   cat << EOF
     "$1": {"endpoint": "$2", "public_key": "$(cat $3)", "tunnel_address": "10.66.0.2/32",
-      "tunnel_check_ip": "10.66.0.1", "dns": ["192.0.2.53"], "egress_check": "192.0.2.10:80",
-      "expected_egress_ip": "$4"}
+      "tunnel_check_ip": "10.66.0.1", "dns": ["192.0.2.53"], "egress_check": "${5:-192.0.2.10:80}",
+      "expected_egress_ip": "$4"${6:-}}
 EOF
 }
+REACH=', "reach_check": "192.0.2.10:80"'
 cat > $R/config.json << EOF
 {"private_key_file": "$R/client.key", "state_dir": "$STATE_DIR", "connect_timeout_seconds": $CONNECT_TIMEOUT,
   "exits": {
-$(exit_json seoul $GW:51820 $R/gw.pub $GW),
+$(exit_json seoul $GW:51820 $R/gw.pub $GW 192.0.2.10:80 "$REACH"),
+$(exit_json endpoint $GW:51820 $R/gw.pub $GW 10.66.0.1:8080),
+$(exit_json endpointreach $GW:51820 $R/gw.pub $GW 10.66.0.1:8080 "$REACH"),
 $(exit_json backup 203.0.113.20:51820 $R/gw.pub 203.0.113.20),
 $(exit_json wrongkey $GW:51820 $R/wrong.pub $GW),
 $(exit_json wrongegress $GW:51820 $R/gw.pub 203.0.113.99)
@@ -212,6 +218,7 @@ if [ "$MODE" = exit ]; then
   capture_start connected
   hv connect seoul; rc=$?
   check "connect seoul: 종료 코드 0" test $rc = 0
+  check "connect seoul: 전달 확인(reach_check, 터널을 거쳐 192.0.2.10:80에 TCP 연결)을 거쳐 CONNECTED" grep -q "전달 확인$" $R/cli.log
   check "status: CONNECTED, 출구 seoul" status_is CONNECTED seoul
   cp $R/status-last.json $R/status-connected.json
   check "status --json: 경로 direct, 확인 시각 있음, 오류와 미측정 값(RTT, 지터, 손실률, 중계)은 빈 값" python3 -c 'import json, sys
@@ -375,6 +382,18 @@ else
   block_gateway delete
   blocked_case wrong-gateway-key wrongkey "핸드셰이크 시간 초과"
   blocked_case wrong-egress wrongegress "송신 IP 불일치"
+  # 게이트웨이의 전달을 끊는다. 터널 안 엔드포인트는 게이트웨이 자신이 답하므로 송신 IP 확인만으로는 CONNECTED가 된다.
+  ip netns exec gw sysctl -qw net.ipv4.ip_forward=0
+  hv connect endpoint; rc=$?
+  check "전달 고장 + reach_check 없는 설정(이전 설정과 호환): 엔드포인트 확인만 하고 CONNECTED(전달 확인 생략을 기록)" \
+    sh -c "test $rc = 0 && grep -q '전달 확인 생략' $R/cli.log"
+  check "전달 고장 + reach_check 없음: CONNECTED지만 실제로 터널 밖으로는 닿지 않음(이 확인이 필요한 이유)" fails egress
+  hv disconnect
+  blocked_case forward-broken endpointreach "전달 확인 실패"
+  ip netns exec gw sysctl -qw net.ipv4.ip_forward=1
+  hv connect endpointreach; rc=$?
+  check "forward-broken: 전달을 되돌리면 같은 설정으로 CONNECTED" test $rc = 0
+  hv disconnect
   # 피어를 설정에서 빼고 게이트웨이를 다시 올리면 그 기기는 더 연결되지 않아야 한다(기기 폐기).
   sed 's/^PEERS=.*/PEERS=""/' $R/gateway.conf > $R/gateway-revoked.conf
   ip netns exec gw bash scripts/gateway.sh up $R/gateway-revoked.conf
