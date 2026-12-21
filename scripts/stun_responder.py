@@ -17,7 +17,8 @@ MAGIC_COOKIE = 0x2112A442
 BINDING_REQUEST, BINDING_SUCCESS = 0x0001, 0x0101
 XOR_MAPPED_ADDRESS = 0x0020
 HEADER = struct.Struct("!HHI12s")
-MAX_DATAGRAM = 548  # 이보다 긴 요청은 잘려 길이 필드가 맞지 않으므로 버려진다
+MAX_DATAGRAM = 548
+# 1바이트 더 받는다: 더 긴 요청은 549바이트로 잘려 길이가 4의 배수가 아니게 되므로 버려진다
 
 
 def response(request, address):
@@ -53,7 +54,7 @@ class Budget:
 def serve(sock, budget):
     while True:
         try:
-            request, address = sock.recvfrom(MAX_DATAGRAM)
+            request, address = sock.recvfrom(MAX_DATAGRAM + 1)
             answer = response(request, address)
             if answer and budget.allow():
                 sock.sendto(answer, address)

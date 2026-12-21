@@ -77,11 +77,13 @@ class SocketTest(unittest.TestCase):
         client.settimeout(1)
         self.addCleanup(client.close)
         client.sendto(b"x" * 48, server.getsockname())  # 답이 없어야 한다
+        # 길이 필드가 잘린 크기(528)와 맞는 긴 요청: 잘려서 통과하면 안 된다
+        client.sendto(binding_request(os.urandom(12), b"\0" * 528)[:20] + b"\0" * 980, server.getsockname())
         transaction = os.urandom(12)
         client.sendto(binding_request(transaction), server.getsockname())
         answer, source = client.recvfrom(100)
         self.assertEqual(source, server.getsockname())
-        self.assertEqual(answer[8:20], transaction)  # 첫 응답이 Binding의 것: STUN 아닌 것에는 답하지 않았다
+        self.assertEqual(answer[8:20], transaction)  # 첫 응답이 마지막 요청의 것: 앞의 둘에는 답하지 않았다
         self.assertEqual(mapped_address(answer), client.getsockname())
 
 

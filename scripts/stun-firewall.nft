@@ -4,7 +4,8 @@
 add table inet homevpn_stun
 delete table inet homevpn_stun
 table inet homevpn_stun {
-  set sources { type ipv4_addr; flags dynamic, timeout; timeout 1m; }
+  # 가득 차면 새 출발지는 제한 없이 통과하고 응답기의 전체 상한만 남는다. 커널 메모리를 묶으려고 크기를 정한다.
+  set sources { type ipv4_addr; size 65536; flags dynamic, timeout; timeout 1m; }
   chain input {
     type filter hook input priority 0; policy accept;
     udp dport 3478 add @sources { ip saddr limit rate over 5/second burst 10 packets } counter drop
