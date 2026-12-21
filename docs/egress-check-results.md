@@ -106,8 +106,6 @@ sudo systemctl restart homevpn-gateway
 
 클라이언트 설정의 `egress_check`는 공용 확인 서비스 주소로 되돌린다. 저장소는 병합 커밋을 `git revert -m 1 <병합 커밋>`.
 
-## 매뉴얼에 넣을 내용
+## 매뉴얼
 
-- 포팅 매뉴얼 4장(게이트웨이): `egress_check.py`와 `homevpn-egress.service` 설치(위 "서버에서 한 변경"의 설치 네 줄), `gateway.conf`의 `EGRESS_CHECK_PORT=8080`, Lightsail 방화벽은 열지 않는다는 점.
-- 사용법: 클라이언트 설정의 `egress_check`를 `"10.66.0.1:8080"`으로. 증명 범위(위 "증명하지 못하는 것")와 BLOCKED 때의 오류 문구.
-- 운영 확인: `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress`(메타데이터 조회 실패만 찍힌다).
+설치, 운영 확인, 되돌리기 절차는 [porting-manual.md](porting-manual.md) 4.8로, 클라이언트 설정과 두 확인 방식의 차이는 [usage.md](usage.md)의 "설정 파일"로 옮겼다.
