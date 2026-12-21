@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+# 제어 서버 앞단의 출발지별 새 연결 제한. 게이트웨이 표(homevpn_gateway)와 따로 둔다.
+# TLS 핸드셰이크는 인증 전이라 서버의 기기별 빈도 제한이 듣지 않는다. 서버는 연결마다 10초 마감이므로
+# 한 출발지가 붙잡을 수 있는 연결은 burst 20 + 초당 2 × 10초 = 약 40개로, 동시 연결 한도(64)를 혼자 채우지 못한다.
+# 정상 사용은 기기마다 2초 간격 폐기 확인(분당 30회)과 후보 교환이다. 집 PC와 외부 기기가 같은 NAT 뒤에 있어도 넘지 않게 두 배로 둔다.
+# 출발지별 동시 연결 수(ct count)는 쓰지 않는다. 서버에서 시험했을 때 막힌 연결이 계속 세어져 그 출발지가 풀리지 않았다.
+add table inet homevpn_control
+delete table inet homevpn_control
+table inet homevpn_control {
+  set new_connections { type ipv4_addr; flags dynamic, timeout; timeout 1m; }
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport 8443 ct state new add @new_connections { ip saddr limit rate over 120/minute burst 20 packets } counter drop
+  }
+}

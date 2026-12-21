@@ -1,0 +1,48 @@
+# 제어 서버(control.server). 코드는 /opt/homevpn-control/control/, 데이터는 /var/lib/homevpn-control(0700, 서비스 계정).
+# CA 키(ca.key)는 같은 디렉터리에 root 0600으로 두고 서비스에서는 보이지 않게 가린다. 승인(admin approve)은 root로 한다.
+# 출발지별 연결 제한(control-firewall.nft)을 시작 전에 건다. nftables.service가 ruleset을 비우면 같이 다시 시작한다.
+[Unit]
+Description=HomeVPN control server (TLS 1.3 mutual auth)
+Wants=network-online.target
+After=network-online.target nftables.service
+PartOf=nftables.service
+
+[Service]
+User=homevpn-control
+Group=homevpn-control
+WorkingDirectory=/opt/homevpn-control
+ExecStartPre=+/usr/sbin/nft -f /opt/homevpn-control/control-firewall.nft
+ExecStart=/usr/bin/python3 -m control.server --dir /var/lib/homevpn-control --port 8443
+Restart=always
+RestartSec=2
+ReadWritePaths=/var/lib/homevpn-control
+InaccessiblePaths=-/var/lib/homevpn-control/ca.key
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=256M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
