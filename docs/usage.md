@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `605aa90`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `40b7179`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -12,8 +12,9 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 |---|---|---|
 | 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
-| 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 격리 실험망과 루프백에서만 검증. Rust 클라이언트(rustls)와의 상호 인증도 실험망에서 확인 |
-| 집 출구(`connect home`, Home Agent) | 준비 중 | `connect home`과 Home Agent는 다음 PR. 지금은 격리 실험망에서 실험 전용 `homevpn peer`가 두 NAT 뒤 직접 경로로 터널을 맺는 것까지 검증했다(`make lab-rust`) |
+| 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
+| 집 출구(`connect home`) | 준비 중 | 클라이언트의 `homevpn connect home`은 다음 PR이라 아직 쓸 수 없다 |
+| Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊는 것을 검증했다(`make lab-agent` 3회). 실제 집 PC에는 아직 설치하지 않았다. 설치와 설정은 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
 | Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 지금은 빌드만 되고 모든 명령이 "아직 지원하지 않음"(종료 코드 2)이다. 진행: [m5-results.md](m5-results.md) |
@@ -231,11 +232,13 @@ nft delete table inet homevpn
 
 ## 제어 서버 관리 명령
 
-제어 서버 기기에서 실행하는 로컬 명령이다. 원격 관리 API는 없다. 저장소 루트에서 `uv sync --locked`로 만든 가상환경의 파이썬으로 부른다. openssl 3.0 이상이 필요하다. `<디렉터리>`는 `init`이 만든 디렉터리다(설치는 [porting-manual.md](porting-manual.md#6-제어-서버-설치)).
+제어 서버 기기에서 실행하는 로컬 명령이다. 원격 관리 API는 없다. openssl 3.0 이상이 필요하다. 아래 예는 개발 환경의 형태다(저장소 루트에서 `uv sync --locked`로 만든 가상환경, `<디렉터리>`는 `init`이 만든 디렉터리).
 
 ```
 .venv/bin/python -m control.admin --dir <디렉터리> <명령> ...
 ```
+
+**서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`는 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4. 승인 절차는 CA 개인키를 서버 밖에 두는 작업이 병합되면 바뀐다.
 
 | 명령 | 하는 일 |
 |---|---|
@@ -283,7 +286,7 @@ $ .venv/bin/python -m control.admin --dir <디렉터리> revoke homepc
 1797865302.202129
 ```
 
-- 폐기는 다음 요청부터 반영된다. 서버가 요청마다 인증서 지문을 DB와 대조한다. 폐기한 기기의 요청은 `{"error": "revoked_device"}`(403)로 거부된다. 그 기기가 속한 활성 세션도 끝난다.
+- 폐기는 다음 요청부터 반영된다. 서버가 요청마다 인증서 지문을 DB와 대조한다. 폐기한 기기의 요청은 `{"error": "revoked_device"}`(403)로 거부된다. 그 기기가 속한 활성 세션도 끝난다. 집 PC의 Home Agent는 클라이언트 폐기를 다음 승인 조회(기본 2초 간격)에서 알아채고 터널을 끊는다.
 - `pair`는 첫 인자가 client 역할, 둘째가 home 역할 기기여야 한다. `revoke`는 없거나 이미 폐기한 기기면 실패한다. 둘 다 `거부: ` 한 줄과 종료 코드 1로 끝난다(격리 네임스페이스에서 실제 관측):
 
   ```
@@ -299,7 +302,7 @@ $ .venv/bin/python -m control.admin --dir <디렉터리> revoke homepc
   {"sessions_issued": 1, "sessions_ended_by_revoke": 1, "sessions_expired": 0, "rejections": {"tls_handshake_failed": 1, "revoked_device": 1}}
   ```
 
-- 서버 로그(표준 오류)는 요청마다 한 줄이다. 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 거부 사유만 남고 키, 지문 전체, 후보 주소, 접속 IP는 남지 않는다.
+- 서버 로그(표준 오류, 서울 서버에서는 `journalctl -u homevpn-control`)는 요청마다 한 줄이다. 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 거부 사유만 남고 키, 지문 전체, 후보 주소, 접속 IP는 남지 않는다.
 
   ```
   2026-12-22T00:01:42 device=- op=tls status=rejected error=SSLError
@@ -349,5 +352,8 @@ sudo systemctl restart homevpn-gateway
 - 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
-- `homevpn`의 제어 서버 클라이언트는 실험 전용 `homevpn peer`에서만 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
+- `homevpn`의 제어 서버 클라이언트는 실험 전용 `homevpn peer`와 집 PC의 `homevpn agent`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
+- **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
+- 제어 서버는 실서버에 있지만 그것을 쓰는 클라이언트 쪽 `connect home`과 실서버용 STUN 서버가 아직 없다. STUN 서버는 사용자 승인을 기다린다.
+- 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
