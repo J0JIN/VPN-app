@@ -1,0 +1,12 @@
+#!/usr/sbin/nft -f
+# STUN 응답기 앞단의 출발지별 제한. 출발지를 속인 반사 공격에서 피해자 한 곳이 받는 응답을 초당 5개(32바이트씩)로 묶는다.
+# 정상 클라이언트는 연결 시도마다 소켓당 요청 3개 이하를 보낸다. 근거는 docs/stun-results.md.
+add table inet homevpn_stun
+delete table inet homevpn_stun
+table inet homevpn_stun {
+  set sources { type ipv4_addr; flags dynamic, timeout; timeout 1m; }
+  chain input {
+    type filter hook input priority 0; policy accept;
+    udp dport 3478 add @sources { ip saddr limit rate over 5/second burst 10 packets } counter drop
+  }
+}
