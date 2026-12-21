@@ -141,7 +141,7 @@ check "차단 집계: 막힌 대역으로 간 시도가 nft 카운터에 잡힘"
 # 공유기의 WAN 주소(집 공인 IP)로 가면 공유기에 LAN 쪽 접속으로 닿는다. 경로표를 바꾸면 ICE 경로까지 터널로 들어가므로 이 요청만 wg0에 묶는다.
 check "차단: 터널로 집 공인 IP(203.0.113.20:80, 공유기)" fails in_cli curl -s -m 2 --interface wg0 http://203.0.113.20/
 check "막힌 곳(공유기, lanhost, 관리 포트, 공인 IP)의 접속 기록이 차단 시도 동안 늘지 않음" test "$(lines)" = "$lines_before"
-note "Agent가 막은 자기 공인 주소: $(agent_field 's["blocked_public_addresses"]')"
+check "Agent가 STUN으로 얻은 자기 공인 주소(srflx 203.0.113.20)를 막음" test "$(agent_field 's["blocked_public_addresses"] == ["203.0.113.20"]')" = True
 # 진단 포트는 터널 주소에만 열려 있고, 그 주소로 오더라도 피어의 터널 주소가 아니면 답하지 않는다.
 ip -n natb route add 10.99.0.0/24 via 10.2.0.2
 check "진단 포트: 집 LAN(lanhost)에서 터널 주소로 보낸 요청에는 답하지 않음" sh -c \

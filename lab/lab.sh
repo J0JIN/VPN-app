@@ -142,7 +142,13 @@ if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마�
   exit $rc
 fi
 
-ip netns exec pub "$PY" -m lab.server --peers $R/peers.json 2> $R/server.log &
+if [ "${HV_STUN:-}" = responder ]; then  # 서울 서버용 STUN 응답기와 그 nft 규칙으로 STUN을 바꾼다. 후보 교환은 lab.server 그대로
+  ip netns exec pub nft -f scripts/stun-firewall.nft
+  ip netns exec pub "$PY" -I scripts/stun_responder.py 2> $R/stun.log &
+  ip netns exec pub "$PY" -m lab.server --peers $R/peers.json --no-stun 2> $R/server.log &
+else
+  ip netns exec pub "$PY" -m lab.server --peers $R/peers.json 2> $R/server.log &
+fi
 for i in $(seq 50); do
   ip netns exec pub "$PY" -m lab.server --stats $SERVER > /dev/null 2>&1 && break
   sleep 0.1
@@ -203,7 +209,7 @@ kill -TERM $cli_pid $home_pid
 (sleep 5; kill -KILL $cli_pid $home_pid 2> /dev/null) &
 wait $cli_pid $home_pid
 
-HV_PEER=${HV_PEER:-} "$PY" -m lab.judge "$MODE" $R "$TIMEOUT" ".lab/results/$MODE-$(date +%Y%m%dT%H%M%S).json"
+HV_PEER=${HV_PEER:-} HV_STUN=${HV_STUN:-} "$PY" -m lab.judge "$MODE" $R "$TIMEOUT" ".lab/results/$MODE-$(date +%Y%m%dT%H%M%S).json"
 rc=$?
 if [ $rc -ne 0 ]; then tail -n 20 $R/*.log; fi
 exit $rc

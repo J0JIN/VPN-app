@@ -86,6 +86,8 @@ def main(mode, run, timeout, out):
             "선택 경로가 중계 아님": "relay" not in pair_types and "없음" not in pair_types,
             "서버 경유 비STUN UDP 0바이트": server.get("non_stun_udp_bytes") == 0,
         }
+        if os.environ.get("HV_STUN") == "responder" and mode != "fixed":  # NAT 뒤라 srflx는 STUN 응답기에서만 나온다
+            checks["STUN 응답기로 얻은 srflx 후보로 연결"] = "srflx" in pair_types
         if mode == "fixed":  # lab.sh가 제3자 주소에서 cli로 보낸 5개
             checks["제3자 데이터그램 5개를 버림"] = (cli.get("adapter") or {}).get("dropped_foreign_packets") == 5
             if os.environ.get("HV_PEER") == "rust":  # lab.sh가 cli의 다른 프로세스에서 어댑터 소켓으로 보낸 5개
