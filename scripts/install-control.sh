@@ -4,7 +4,8 @@
 #   scripts/install-control.sh                         코드·nft·유닛을 바꾸고 서비스를 다시 시작한다(갱신)
 #   scripts/install-control.sh --init <서버 공인 IP 또는 도메인>   처음 한 번: 위에 더해 CA와 서버 인증서, DB를 만든다
 #
-# 데이터(/var/lib/homevpn-control)는 갱신 때 건드리지 않는다. ca.key는 root 0600으로 남겨 서비스 계정이 읽지 못한다.
+# 데이터(/var/lib/homevpn-control)는 갱신 때 건드리지 않는다. --init이 만든 ca.key는 root 0600이고 서비스 계정이 읽지 못한다.
+# 그 뒤 ca.key는 서버 밖으로 옮긴다(docs/ca-offline.md).
 set -eu
 cd "$(dirname "$0")/.."
 CODE=/opt/homevpn-control

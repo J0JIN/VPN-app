@@ -43,6 +43,8 @@ class EgressCheckTest(unittest.TestCase):
     def setUp(self):
         FakeMetadata.answer = "203.0.113.10"
         self.metadata = start(HTTPServer(("127.0.0.1", 0), FakeMetadata))
+        # 느린 메타데이터 시험에서는 엔드포인트가 먼저 끊으므로 가짜 서버의 쓰기 실패(BrokenPipe)를 찍지 않는다.
+        self.metadata.handle_error = lambda *args: None
         self.endpoint = start(egress_check.serve(
             "127.0.0.1/24", 0, f"http://127.0.0.1:{self.metadata.server_port}"))
         self.url = f"http://127.0.0.1:{self.endpoint.server_port}/"
