@@ -1,0 +1,51 @@
+# Home Agent(집 PC). 설치는 sudo bash scripts/install-agent.sh, 설명과 설치 뒤 확인 목록은 docs/home-agent-install.md.
+# nft 표, WireGuard 인터페이스, ip_forward를 다루므로 root로 돌되 권한은 CAP_NET_ADMIN 하나만 남긴다.
+# nftables.service가 멈추거나 다시 시작하면 ruleset을 비우므로 Agent도 함께 다시 시작해 표를 다시 건다(PartOf).
+# 다시 읽기(reload)는 PartOf로 오지 않는다. 그때는 Agent가 2초마다 표를 확인해, 없으면 정리하고 실패로 끝나 다시 시작된다.
+[Unit]
+Description=HomeVPN Home Agent
+Wants=network-online.target
+After=network-online.target nftables.service
+PartOf=nftables.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Environment=HOMEVPN_AGENT_CONFIG=/etc/homevpn/agent.json
+ExecStart=/usr/local/bin/homevpn agent
+# 정리 없이 끝났을 때(SIGKILL, 충돌) 남은 nft 표, 인터페이스, ip_forward를 되돌린다. 정상 종료 뒤에는 할 일이 없다.
+# 자동 재시작 사이에도 돌므로 Agent는 매번 깨끗한 상태에서 다시 시작한다.
+ExecStopPost=/usr/local/bin/homevpn agent cleanup
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+StateDirectory=homevpn-agent
+StateDirectoryMode=0700
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# /proc/sys/net/ipv4/ip_forward를 써야 하므로 ProtectKernelTunables는 켜지 않는다.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# 목록 밖 호출은 프로세스를 죽이지 않고 실패로 돌려 로그로 원인을 볼 수 있게 한다.
+SystemCallErrorNumber=EPERM
+UMask=0077
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

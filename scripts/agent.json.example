@@ -1,0 +1,19 @@
+{
+  "peer": "laptop",
+  "peer_public_key": "외부 기기의 WireGuard 공개키(base64)",
+  "peer_tunnel_address": "10.99.0.1",
+  "private_key_file": "/etc/homevpn/agent.key",
+  "interface": "hvagent0",
+  "tunnel_address": "10.99.0.2/24",
+  "listen_port": 51821,
+  "wan_interface": "집 PC가 공유기로 나가는 인터페이스(ip route show default의 dev)",
+  "blocked_destinations": [],
+  "control_server": "203.0.113.1:8443",
+  "control_certificate": "/etc/homevpn/agent-control.pem",
+  "control_key": "/etc/homevpn/agent-control.key",
+  "control_ca": "/etc/homevpn/ca.pem",
+  "stun_server": "203.0.113.1:3478",
+  "egress_check": "198.51.100.80:80",
+  "diagnostic_port": 8080,
+  "status_file": "/var/lib/homevpn-agent/status.json"
+}

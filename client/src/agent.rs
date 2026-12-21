@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NFT_TABLE: &str = "homevpn_agent";
+/// 다른 프로그램(nftables.service의 다시 읽기, `nft flush ruleset`)이 표를 지웠는지.
+/// 표 없이 전달을 켜 두면 터널에서 집 LAN과 호스트로 열리므로, 알아차리면 정리하고 실패로 끝낸다.
+static TABLE_LOST: AtomicBool = AtomicBool::new(false);
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 const DIAGNOSTIC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EGRESS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -372,6 +375,12 @@ fn record(
 fn monitor(control: Arc<ControlClient>, config: Arc<Config>, check: Arc<Mutex<Check>>) {
     while !signals::stopping() {
         let started = Instant::now();
+        if !net::nft_table_exists(NFT_TABLE) {
+            eprintln!("homevpn agent: nft 표 inet {NFT_TABLE}가 사라짐. 정리하고 멈춘다");
+            TABLE_LOST.store(true, Ordering::Relaxed);
+            signals::STOP.store(true, Ordering::Relaxed);
+            break;
+        }
         let result = control.peer_status(&config.peer);
         record(
             &mut check.lock().expect("감시 상태 잠금"),
@@ -653,8 +662,36 @@ fn forward_original_path(config: &Config) -> PathBuf {
 }
 
 /// Agent가 터널 인터페이스를 만들었다는 표시. 이미 있던 인터페이스(다른 VPN일 수 있다)는 쓰지도 지우지도 않는다.
+/// 표시 파일에는 만든 인터페이스의 이름을 적는다. 설정의 interface가 바뀌어도 만든 것만 지운다.
 fn interface_marker_path(config: &Config) -> PathBuf {
     config.status_file.with_file_name("interface.created")
+}
+
+/// Agent가 만들어 둔 인터페이스의 이름(표시 파일이 없으면 None).
+fn created_interface(config: &Config) -> Result<Option<String>, String> {
+    let marker = interface_marker_path(config);
+    match fs::read_to_string(&marker) {
+        Ok(name) => Ok(Some(name.trim().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{} 읽기 실패: {error}", marker.display())),
+    }
+}
+
+/// 설정의 interface를 Agent가 써도 되는지. 이미 있던 인터페이스(다른 VPN이나 랜카드일 수 있다)는 거부한다.
+/// 만들어 둔 이름과 설정이 다르면, 이전 것을 먼저 정리하게 한다(이전 설정으로 `agent cleanup`).
+fn interface_usable(config: &Config) -> Result<(), String> {
+    match created_interface(config)? {
+        Some(name) if name == config.interface => Ok(()),
+        Some(name) => Err(format!(
+            "Agent가 만든 인터페이스 {name}가 남아 있는데 설정은 {}. systemctl stop homevpn-agent(돌고 있지 않으면 homevpn agent cleanup) 뒤 다시",
+            config.interface
+        )),
+        None if net::interface_exists(&config.interface) => Err(format!(
+            "인터페이스 {}가 이미 있어 쓰지 않음(다른 VPN이나 랜카드일 수 있음). 설정의 interface를 없는 이름으로",
+            config.interface
+        )),
+        None => Ok(()),
+    }
 }
 
 /// 필터와 NAT를 먼저, 전달은 맨 마지막에 켠다. 중간에 실패해도 필터 없는 전달이 남지 않는다.
@@ -672,17 +709,10 @@ fn setup(config: &Config, private_key: &[u8; 32]) -> Result<(), String> {
             .map_err(|error| format!("{} 저장 실패: {error}", original.display()))?;
     }
     net::nft_apply(&ruleset(config))?;
+    interface_usable(config)?;
     let marker = interface_marker_path(config);
-    if !marker.exists() {
-        if net::interface_exists(&config.interface) {
-            return Err(format!(
-                "인터페이스 {}가 이미 있어 쓰지 않음(다른 VPN일 수 있음). 설정의 interface를 다른 이름으로",
-                config.interface
-            ));
-        }
-        fs::write(&marker, "")
-            .map_err(|error| format!("{} 저장 실패: {error}", marker.display()))?;
-    }
+    fs::write(&marker, &config.interface)
+        .map_err(|error| format!("{} 저장 실패: {error}", marker.display()))?;
     let address = format!("{}/{}", config.tunnel_address, config.tunnel_prefix.length);
     net::wireguard_interface_up(&config.interface, private_key, config.listen_port, &address)?;
     net::set_ip_forward("1")
@@ -703,14 +733,15 @@ fn teardown(config: &Config) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => errors.push(format!("{} 읽기 실패: {error}", original.display())),
     }
-    let marker = interface_marker_path(config);
-    if marker.exists() {
-        match net::wireguard_delete(&config.interface) {
+    match created_interface(config) {
+        Ok(Some(name)) => match net::wireguard_delete(&name) {
             Ok(()) => {
-                let _ = fs::remove_file(&marker);
+                let _ = fs::remove_file(interface_marker_path(config));
             }
             Err(error) => errors.push(error),
-        }
+        },
+        Ok(None) => {}
+        Err(error) => errors.push(error),
     }
     if let Err(error) = net::nft_delete_table(NFT_TABLE) {
         errors.push(error);
@@ -809,12 +840,42 @@ impl Drop for TeardownOnPanic<'_> {
     }
 }
 
-pub fn run() -> Result<ExitCode, String> {
+fn load_config() -> Result<Config, String> {
     let path =
         std::env::var("HOMEVPN_AGENT_CONFIG").unwrap_or_else(|_| "/etc/homevpn/agent.json".into());
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
-    let config = Arc::new(parse_config(&text)?);
+    parse_config(&text)
+}
+
+/// `homevpn agent cleanup`: Agent가 정리 없이 죽은 뒤(SIGKILL, 전원) 남은 것을 되돌린다.
+/// systemd 유닛의 ExecStopPost가 부른다. 돌고 있는 Agent가 없을 때만 쓴다. 반복해도 안전하다.
+pub fn cleanup() -> Result<ExitCode, String> {
+    teardown(&load_config()?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `homevpn agent check`: 설정, 개인키, 제어 서버 인증서를 읽어 보기만 한다. 시스템은 바꾸지 않는다.
+/// 설치 스크립트가 서비스를 켜기 전에 부른다(잘못된 설정으로 재시작을 반복하지 않게).
+pub fn check() -> Result<ExitCode, String> {
+    let config = load_config()?;
+    read_private_key(&config.private_key_file)?;
+    ControlClient::new(
+        config.control_server,
+        &config.control_certificate,
+        &config.control_key,
+        &config.control_ca,
+    )?;
+    // setup과 같은 규칙. 설치 스크립트가 이 이름을 firewalld의 trusted 영역에 넣으므로 그 전에 거른다.
+    interface_usable(&config)?;
+    eprintln!("설정 확인: 이상 없음");
+    // 설치 스크립트가 읽는다.
+    println!("{}", config.interface);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn run() -> Result<ExitCode, String> {
+    let config = Arc::new(load_config()?);
     let private_key = read_private_key(&config.private_key_file)?;
     let control = Arc::new(ControlClient::new(
         config.control_server,
@@ -832,6 +893,9 @@ pub fn run() -> Result<ExitCode, String> {
     let cleaned = teardown(&config);
     result?;
     cleaned?;
+    if TABLE_LOST.load(Ordering::Relaxed) {
+        return Err(format!("nft 표 inet {NFT_TABLE}가 사라져 멈춤(정리함)"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -886,6 +950,37 @@ mod tests {
             r#""status_file": "s", "control_unreachable_grace_seconds": 0"#
         )
         .is_err());
+    }
+
+    /// 집 PC는 원격 관리(SSH)로 쓰는 기기다. 표의 규칙은 터널 인터페이스나 WireGuard 포트만 건드려야 한다.
+    #[test]
+    fn ruleset_leaves_other_host_traffic_alone() {
+        let rules = ruleset(&parse_config(&sample()).unwrap());
+        let mut chain = false;
+        for line in rules.lines().map(str::trim) {
+            if line.starts_with("chain ") {
+                chain = true;
+                continue;
+            }
+            if !chain || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "}" {
+                chain = false;
+            } else if line.starts_with("type ") {
+                assert!(
+                    line.contains("hook postrouting") || line.ends_with("policy accept;"),
+                    "{line}"
+                );
+            } else {
+                assert!(
+                    line.starts_with(r#"iifname "wg0""#)
+                        || line.starts_with(r#"oifname "wg0""#)
+                        || line.starts_with(r#"iifname != "lo" udp dport 51820 "#),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]
