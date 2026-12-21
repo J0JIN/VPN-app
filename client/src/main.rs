@@ -13,6 +13,8 @@ mod config;
 mod control;
 #[cfg(target_os = "linux")]
 mod ice;
+#[cfg(not(any(target_os = "linux", windows)))]
+compile_error!("homevpn은 Linux와 Windows만 지원한다");
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
 #[cfg_attr(windows, path = "platform/windows.rs")]
 mod net;
