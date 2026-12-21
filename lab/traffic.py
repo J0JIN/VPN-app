@@ -1,4 +1,4 @@
-"""lab-measure가 네임스페이스 안에서 돌리는 송수신 도구. 표준 라이브러리만 쓴다(iperf3 대신).
+"""lab-measure가 네임스페이스 안에서 돌리는 송수신 도구(iperf3 대신). 송수신은 표준 라이브러리만, WireGuard 설정은 pyroute2를 쓴다.
 
 결과는 표준 출력에 JSON 한 줄로 쓴다.
 """
@@ -16,19 +16,20 @@ PROBE_HEADER = struct.Struct("!IQ")  # 순번, 보낸 시각(ns)
 
 def udp_sink(args):
     """첫 패킷 뒤 idle초 동안 아무것도 오지 않으면 끝낸다."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-    sock.bind(("0.0.0.0", args.port))
-    sock.settimeout(args.wait)
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+    udp_socket.bind(("0.0.0.0", args.port))
+    print(json.dumps({"ready": True}), flush=True)
+    udp_socket.settimeout(args.wait)
     packets = total_bytes = 0
     first = last = None
     try:
         while True:
-            data = sock.recv(65535)
+            data = udp_socket.recv(65535)
             last = time.monotonic()
             if first is None:
                 first = last
-                sock.settimeout(args.idle)
+                udp_socket.settimeout(args.idle)
             packets += 1
             total_bytes += len(data)
     except socket.timeout:
@@ -39,7 +40,7 @@ def udp_sink(args):
 
 def udp_blast(args):
     """rate가 0이면 할 수 있는 만큼 보낸다."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     payload = b"\xa5" * args.size
     sent = errors = 0
     start = time.monotonic()
@@ -52,7 +53,7 @@ def udp_blast(args):
                 time.sleep(next_send - now)
             next_send += interval
         try:
-            sock.sendto(payload, (args.host, args.port))
+            udp_socket.sendto(payload, (args.host, args.port))
             sent += 1
         except OSError:  # 송신 큐가 차면 ENOBUFS
             errors += 1
@@ -64,6 +65,7 @@ def tcp_sink(args):
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("0.0.0.0", args.port))
     server.listen(1)
+    print(json.dumps({"ready": True}), flush=True)
     server.settimeout(args.wait)
     connection, _ = server.accept()
     total_bytes = 0
@@ -89,18 +91,19 @@ def tcp_send(args):
 
 
 def udp_echo(args):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", args.port))
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.bind(("0.0.0.0", args.port))
+    print(json.dumps({"ready": True}), flush=True)
     while True:
-        data, address = sock.recvfrom(65535)
-        sock.sendto(data, address)
+        data, address = udp_socket.recvfrom(65535)
+        udp_socket.sendto(data, address)
 
 
 def udp_probe(args):
     """게임 트래픽 흉내: 작은 데이터그램을 일정 간격으로 보내고 에코의 왕복 시간을 잰다."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.connect((args.host, args.port))
-    sock.setblocking(False)
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.connect((args.host, args.port))
+    udp_socket.setblocking(False)
     padding = b"\0" * (args.size - PROBE_HEADER.size)
     rtts = {}
     interval = 1.0 / args.rate
@@ -110,7 +113,7 @@ def udp_probe(args):
     while True:
         now = time.monotonic()
         if sequence < args.count and now >= start + sequence * interval:
-            sock.send(PROBE_HEADER.pack(sequence, time.monotonic_ns()) + padding)
+            udp_socket.send(PROBE_HEADER.pack(sequence, time.monotonic_ns()) + padding)
             sequence += 1
             if sequence == args.count:
                 finish = now + 1.0  # 늦게 오는 에코를 1초 더 기다린다
@@ -118,8 +121,8 @@ def udp_probe(args):
         wake = finish if finish else start + sequence * interval
         if finish and now >= finish:
             break
-        if select.select([sock], [], [], max(0.0, wake - now))[0]:
-            data = sock.recv(65535)
+        if select.select([udp_socket], [], [], max(0.0, wake - now))[0]:
+            data = udp_socket.recv(65535)
             received_sequence, sent_ns = PROBE_HEADER.unpack_from(data)
             rtts[received_sequence] = (time.monotonic_ns() - sent_ns) / 1e6
     print(json.dumps(summarize(rtts, args.count)))
@@ -145,20 +148,20 @@ def summarize(rtts_by_sequence, count):
 
 def udp_bind(args):
     """다른 프로세스가 포트를 잡거나(squat) 데이터그램을 보내는 상황을 만든다."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for option in args.option:
-        sock.setsockopt(socket.SOL_SOCKET, getattr(socket, option), 1)
+        udp_socket.setsockopt(socket.SOL_SOCKET, getattr(socket, option), 1)
     try:
-        sock.bind((args.host, args.port))
+        udp_socket.bind((args.host, args.port))
     except OSError as error:
         print(json.dumps({"bound": False, "error": str(error)}))
         return
     print(json.dumps({"bound": True}), flush=True)
-    sock.settimeout(args.seconds)
+    udp_socket.settimeout(args.seconds)
     received = []
     try:
         while True:
-            data, address = sock.recvfrom(65535)
+            data, address = udp_socket.recvfrom(65535)
             received.append([len(data), list(address)])
     except socket.timeout:
         pass
@@ -166,25 +169,25 @@ def udp_bind(args):
 
 
 def udp_send(args):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for _ in range(args.count):
-        sock.sendto(bytes.fromhex(args.hex) * args.repeat, (args.host, args.port))
-    print(json.dumps({"sent": args.count, "from": list(sock.getsockname())}))
+        udp_socket.sendto(bytes.fromhex(args.hex), (args.host, args.port))
+    print(json.dumps({"sent": args.count, "from": list(udp_socket.getsockname())}))
 
 
 def raw_spoof(args):
     """출발지를 127.0.0.1:<src-port>로 꾸민 UDP. CAP_NET_RAW가 있어야 한다."""
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+        raw_socket = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
     except OSError as error:
         print(json.dumps({"sent": 0, "error": str(error)}))
         return
-    payload = bytes.fromhex(args.hex) * args.repeat
+    payload = bytes.fromhex(args.hex)
     udp = struct.pack("!HHHH", args.src_port, args.port, 8 + len(payload), 0) + payload  # IPv4는 체크섬 0 허용
     loopback = socket.inet_aton("127.0.0.1")
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, socket.IPPROTO_UDP, 0, loopback, loopback)
     for _ in range(args.count):
-        sock.sendto(ip + udp, ("127.0.0.1", 0))
+        raw_socket.sendto(ip + udp, ("127.0.0.1", 0))
     print(json.dumps({"sent": args.count}))
 
 
@@ -215,11 +218,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(function, *arguments):
-        sub = commands.add_parser(function.__name__.replace("_", "-"))
-        sub.set_defaults(function=function)
+        subparser = commands.add_parser(function.__name__.replace("_", "-"))
+        subparser.set_defaults(function=function)
         for name, kind, default in arguments:
-            sub.add_argument("--" + name, type=kind, default=default, required=default is None)
-        return sub
+            subparser.add_argument("--" + name, type=kind, default=default, required=default is None)
+        return subparser
 
     host, port = ("host", str, None), ("port", int, None)
     command(udp_sink, port, ("wait", float, 30.0), ("idle", float, 1.0))
@@ -229,8 +232,8 @@ def main():
     command(udp_echo, port)
     command(udp_probe, host, port, ("size", int, None), ("rate", float, None), ("count", int, None))
     command(udp_bind, host, port, ("seconds", float, None)).add_argument("--option", action="append", default=[])
-    command(udp_send, host, port, ("hex", str, None), ("repeat", int, 1), ("count", int, 1))
-    command(raw_spoof, port, ("src-port", int, None), ("hex", str, None), ("repeat", int, 1), ("count", int, 1))
+    command(udp_send, host, port, ("hex", str, None), ("count", int, 1))
+    command(raw_spoof, port, ("src-port", int, None), ("hex", str, None), ("count", int, 1))
     command(wg_direct, ("interface", str, None), ("key", str, None), ("peer-pubkey", str, None),
             ("endpoint", str, None), ("listen-port", int, None), ("address", str, None), ("peer-ip", str, None))
     command(wg_endpoint, ("interface", str, None))

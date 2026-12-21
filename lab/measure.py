@@ -28,7 +28,7 @@ TCP_SECONDS, UDP_SECONDS = 10, 5
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
 
-def netns(name, *command, unprivileged=False, **options):
+def netns(name, *command, unprivileged=False):
     # 같은 네임스페이스의 권한 없는 프로세스: 중첩 사용자 네임스페이스는 이 네트워크 네임스페이스에 대한 권한이 없다
     prefix = ["ip", "netns", "exec", name] + (["unshare", "-U"] if unprivileged else [])
     return prefix + list(command)
@@ -55,6 +55,15 @@ def tool(name, *arguments, unprivileged=False):
 def start_tool(name, *arguments, unprivileged=False):
     return subprocess.Popen(netns(name, PYTHON, "-m", "lab.traffic", *map(str, arguments), unprivileged=unprivileged),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def start_listener(name, *arguments):
+    """받는 쪽 도구를 띄우고 소켓을 연 뒤에 돌려준다. 고정 대기만 하면 느린 기동 때 첫 패킷을 잃는다."""
+    process = start_tool(name, *arguments)
+    ready = process.stdout.readline()
+    if "ready" not in ready:
+        raise RuntimeError(f"{name} {arguments[0]} 기동 실패: {ready.strip()}")
+    return process
 
 
 def finish_tool(process, timeout=60):
@@ -202,12 +211,18 @@ class Lab:
             time.sleep(0.01)
         raise RuntimeError(f"{name} 어댑터 집계를 읽지 못함")
 
-    def snapshot(self, tunnel):
-        """비용 계산용 계측값. 어댑터 집계는 어댑터 터널에서만 의미가 있다."""
+    def cpu_sample(self):
         busy, total = system_cpu_seconds()
-        values = {"time": time.monotonic(), "system_busy": busy, "system_total": total,
-                  "peer_cpu": {name: process_cpu_seconds(process.pid) for name, process in self.peers.items()},
-                  "snmp": {name: snmp(name) for name in ("cli", "home")},
+        return {"time": time.monotonic(), "busy": busy, "total": total,
+                "peers": {name: process_cpu_seconds(process.pid) for name, process in self.peers.items()}}
+
+    def mark_traffic(self):
+        """트래픽이 실제로 흐르는 구간의 시작과 끝. 표시하면 CPU는 이 구간으로만 계산한다(기동·수신 대기 제외)."""
+        self.traffic_marks.append(self.cpu_sample())
+
+    def snapshot(self, tunnel):
+        """집계 변화 계산용. 어댑터 집계는 어댑터 터널에서만 의미가 있다."""
+        values = {"snmp": {name: snmp(name) for name in ("cli", "home")},
                   "link": {name: link_stats(name, "wg0" if tunnel == "adapter" else "wg1") for name in ("cli", "home")}}
         if tunnel == "adapter":
             values["adapter"] = {name: self.adapter_stats(name) for name in self.peers}
@@ -216,16 +231,20 @@ class Lab:
     def measured(self, tunnel, action):
         """action을 실행하고 그동안의 CPU, 어댑터 집계, 커널 집계 변화를 붙인다."""
         load = load_average()
+        self.traffic_marks = []
         before = self.snapshot(tunnel)
+        cpu_before = self.cpu_sample()
         result = action()
+        cpu_after = self.cpu_sample()
         after = self.snapshot(tunnel)
-        change = difference(after, before)
-        elapsed = change.pop("time")
-        busy, total = change.pop("system_busy"), change.pop("system_total")
-        result.update(change, load_average=load, elapsed_seconds=round(elapsed, 3),
-                      peer_cpu_percent={name: round(100 * seconds / elapsed, 1)
-                                        for name, seconds in change.pop("peer_cpu").items()},
-                      system_busy_cores=round(busy / total * os.cpu_count(), 2) if total else None)
+        if len(self.traffic_marks) == 2:
+            cpu_before, cpu_after = self.traffic_marks
+        cpu_change = difference(cpu_after, cpu_before)
+        seconds = cpu_change["time"]
+        result.update(difference(after, before), load_average=load, cpu_window_seconds=round(seconds, 3),
+                      peer_cpu_percent={name: round(100 * used / seconds, 1) for name, used in cpu_change["peers"].items()},
+                      system_busy_cores=round(cpu_change["busy"] / cpu_change["total"] * os.cpu_count(), 2)
+                      if cpu_change["total"] else None)
         return result
 
 
@@ -239,17 +258,17 @@ def performance(lab, tunnel):
         return dict(tool("cli", "udp-probe", "--host", home_address, "--port", ECHO_PORT, "--size", 100,
                          "--rate", rate, "--count", count), rate=rate, size=100)
 
-    echo = start_tool("home", "udp-echo", "--port", ECHO_PORT)
-    time.sleep(0.3)
+    echo = start_listener("home", "udp-echo", "--port", ECHO_PORT)
     results["game"] = [lab.measured(tunnel, lambda: probe(rate, count)) for rate, count in GAME_PROFILES]
 
     def probe_during_download():
         """같은 방향으로 TCP 대량 전송이 도는 동안의 게임형 지연(내려받기 중 게임)."""
-        sink = start_tool("home", "tcp-sink", "--port", TCP_PORT)
-        time.sleep(0.3)
+        sink = start_listener("home", "tcp-sink", "--port", TCP_PORT)
         sender = start_tool("cli", "tcp-send", "--host", home_address, "--port", TCP_PORT, "--seconds", 12)
         time.sleep(1)
+        lab.mark_traffic()
         result = probe(60, 600)
+        lab.mark_traffic()
         finish_tool(sender)
         result["download"] = finish_tool(sink)
         return result
@@ -258,9 +277,10 @@ def performance(lab, tunnel):
     echo.wait()
 
     def tcp():
-        sink = start_tool("home", "tcp-sink", "--port", TCP_PORT)
-        time.sleep(0.3)
+        sink = start_listener("home", "tcp-sink", "--port", TCP_PORT)
+        lab.mark_traffic()
         sent = tool("cli", "tcp-send", "--host", home_address, "--port", TCP_PORT, "--seconds", TCP_SECONDS)
+        lab.mark_traffic()
         received = finish_tool(sink)
         return {"sent": sent, "received": received,
                 "mbit_per_second": round(received["bytes"] * 8 / received["seconds"] / 1e6, 1) if received.get("seconds") else None}
@@ -269,10 +289,11 @@ def performance(lab, tunnel):
     results["udp"] = []
     for rate in UDP_RATES:
         def udp():
-            sink = start_tool("home", "udp-sink", "--port", UDP_PORT)
-            time.sleep(0.3)
+            sink = start_listener("home", "udp-sink", "--port", UDP_PORT)
+            lab.mark_traffic()
             sent = tool("cli", "udp-blast", "--host", home_address, "--port", UDP_PORT, "--size", TUNNEL_PAYLOAD,
                         "--seconds", UDP_SECONDS, "--rate", rate)
+            lab.mark_traffic()
             received = finish_tool(sink)
             return {"rate": rate, "sent": sent, "received": received,
                     "loss_percent": round(100 * (1 - received["packets"] / sent["sent"]), 2) if sent.get("sent") else None,
@@ -315,8 +336,7 @@ def mtu_tests(lab):
 
 
 def tcp_brief(home_address):
-    sink = start_tool("home", "tcp-sink", "--port", TCP_PORT)
-    time.sleep(0.3)
+    sink = start_listener("home", "tcp-sink", "--port", TCP_PORT)
     tool("cli", "tcp-send", "--host", home_address, "--port", TCP_PORT, "--seconds", 3)
     received = finish_tool(sink)
     return {"bytes": received.get("bytes"),
