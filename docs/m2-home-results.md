@@ -179,14 +179,9 @@ PR②에서 볼 것(리뷰 참고 사항): 제어 서버가 세션 TTL 안에서
 - `homevpn status`의 텍스트 출력이 상태를 `Connected`처럼 쓰던 것을 JSON과 같은 `CONNECTED`로 맞췄다.
 - `control.admin`의 `pair`(역할 불일치)와 `revoke`(없는 기기, 이미 폐기)가 traceback 대신 한 줄 메시지와 0이 아닌 종료 코드로 끝난다. `make test`에 시험을 더했다.
 
-### 사용법과 설치에 들어갈 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`는 다른 작업이 고친다. 이 PR에서 그 문서에 들어갈 내용은 다음과 같다.
-
-- `homevpn peer`는 실험망 전용이다. 실제 설치에서 쓰는 명령은 PR②(`homevpn agent`)와 PR③(`homevpn connect home --path direct`)에서 생긴다.
-- 빌드에 필요한 것: Rust(검증 1.100.1), C 컴파일러(ring 빌드). `cargo build --release --locked`.
-- 실험망 명령: `make lab-rust`(판정), `make lab-measure-rust`(비용, 회차당 약 3분).
-- 제어 서버의 기기 인증서·키(`openssl req -newkey ec ... -noenc`가 만드는 PKCS#8 PEM)와 CA 인증서를 Rust 쪽이 그대로 읽는다.
+`homevpn peer`가 실험망 전용이라는 점, 빌드 요구 사항(Rust, C 컴파일러), `make lab-rust`·`make lab-measure-rust`, 기기 인증서·키 형식은 [porting-manual.md](porting-manual.md) 2·3장과 6.4로, `homevpn peer`의 제약은 [usage.md](usage.md)의 "알려진 제약"으로 옮겼다.
 
 ### 되돌리는 방법
 
