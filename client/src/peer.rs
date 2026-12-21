@@ -3,13 +3,15 @@
 //!
 //!   homevpn peer --name N --peer P --server IP --key F --pubkey K --peer-pubkey K --wg-addr A/len --peer-ip IP
 //!                --status F --control-cert F --control-key F --control-ca F [--control-port 8443] [--timeout 15] [--controlling]
+//!                [--fresh-session] [--full-tunnel]
 
 use crate::config::decode_key;
 use crate::control::ControlClient;
 use crate::ice::{Ended, IceLink};
 use crate::net;
+use crate::signals::{self, STATS_REQUESTED, STOP};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,29 +23,6 @@ use wireguard_uapi::{DeviceInterface, WgSocket};
 const INTERFACE: &str = "wg0";
 const WIREGUARD_PORT: u16 = 51820;
 const STUN_PORT: u16 = 3478;
-
-static STOP: AtomicBool = AtomicBool::new(false);
-static STATS_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(signal: libc::c_int) {
-    if signal == libc::SIGUSR1 {
-        STATS_REQUESTED.store(true, Ordering::Relaxed);
-    } else {
-        STOP.store(true, Ordering::Relaxed);
-    }
-}
-
-fn install_signal_handlers() {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1] {
-        // SAFETY: 처리기는 원자 변수에 쓰기만 하므로 신호 처리기 안에서 안전하다.
-        unsafe {
-            libc::signal(
-                signal,
-                on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            )
-        };
-    }
-}
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -74,17 +53,22 @@ const VALUE_ARGUMENTS: [&str; 14] = [
     "control-ca",
 ];
 
-/// `--이름 값` 쌍과 값 없는 `--controlling`을 읽는다.
-fn parse_arguments(arguments: &[&str]) -> Result<(HashMap<String, String>, bool), String> {
+/// 값 없는 인자. fresh-session과 full-tunnel은 Home Agent 실험(lab/agent.sh)의 클라이언트 쪽이 쓴다.
+const FLAG_ARGUMENTS: [&str; 3] = ["controlling", "fresh-session", "full-tunnel"];
+
+/// `--이름 값` 쌍과 값 없는 인자(FLAG_ARGUMENTS)를 읽는다.
+fn parse_arguments(
+    arguments: &[&str],
+) -> Result<(HashMap<String, String>, HashSet<String>), String> {
     let mut values = HashMap::new();
-    let mut controlling = false;
+    let mut flags = HashSet::new();
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         let name = argument
             .strip_prefix("--")
             .ok_or_else(|| format!("알 수 없는 인자: {argument}"))?;
-        if name == "controlling" {
-            controlling = true;
+        if FLAG_ARGUMENTS.contains(&name) {
+            flags.insert(name.to_string());
             continue;
         }
         if !VALUE_ARGUMENTS.contains(&name) {
@@ -93,7 +77,7 @@ fn parse_arguments(arguments: &[&str]) -> Result<(HashMap<String, String>, bool)
         let value = rest.next().ok_or_else(|| format!("--{name}의 값이 없음"))?;
         values.insert(name.to_string(), value.to_string());
     }
-    Ok((values, controlling))
+    Ok((values, flags))
 }
 
 struct Status {
@@ -187,10 +171,10 @@ fn configure_wireguard(
     private_key: &[u8; 32],
     peer_public_key: &[u8; 32],
     adapter: SocketAddr,
-    peer_ip: Ipv4Addr,
+    allowed: (Ipv4Addr, u8),
     tunnel_address: &str,
 ) -> Result<(), String> {
-    let peer_address = IpAddr::V4(peer_ip);
+    let peer_address = IpAddr::V4(allowed.0);
     let device = Device::from_ifname(INTERFACE)
         .private_key(private_key)
         .listen_port(WIREGUARD_PORT)
@@ -198,7 +182,7 @@ fn configure_wireguard(
             .endpoint(&adapter)
             .allowed_ips(vec![AllowedIp {
                 ipaddr: &peer_address,
-                cidr_mask: Some(32),
+                cidr_mask: Some(allowed.1),
             }])]);
     WgSocket::connect()
         .map_err(|error| format!("WireGuard netlink 연결 실패: {error}"))?
@@ -228,7 +212,7 @@ fn handshake_done() -> bool {
 /// 후보 수집부터 ICE 연결까지. 실패하면 이유를 돌려준다.
 fn establish(
     arguments: &HashMap<String, String>,
-    controlling: bool,
+    flags: &HashSet<String>,
     status: &mut Status,
     deadline: Instant,
 ) -> Result<IceLink, String> {
@@ -251,6 +235,7 @@ fn establish(
         get("control-key")?.as_ref(),
         get("control-ca")?.as_ref(),
     )?;
+    let controlling = flags.contains("controlling");
     status.step("후보 수집");
     let mut link = IceLink::gather(
         SocketAddrV4::new(server, STUN_PORT),
@@ -259,7 +244,7 @@ fn establish(
     )?;
     status.step("후보 교환");
     let session = control
-        .open_session(get("peer")?)
+        .open_session(get("peer")?, flags.contains("fresh-session"))
         .map_err(|error| error.to_string())?;
     // 신뢰할 공개키는 미리 등록한 값(--peer-pubkey)이다. 서버가 다른 값을 주면 연결하지 않는다.
     if session.peer_wg_pubkey != get("peer-pubkey")? {
@@ -284,7 +269,7 @@ fn establish(
         std::thread::sleep(Duration::from_millis(200));
     };
     status.step("ICE 연결성 검사");
-    link.start(&offer, controlling)?;
+    link.start(&offer, controlling, &|_| true)?;
     link.connect(deadline, &STOP).map_err(|error| {
         if Instant::now() >= deadline {
             "timeout".into()
@@ -307,7 +292,8 @@ fn establish(
 }
 
 pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
-    let (arguments, controlling) = parse_arguments(arguments)?;
+    let (arguments, flags) = parse_arguments(arguments)?;
+    let controlling = flags.contains("controlling");
     let get = |key: &str| {
         arguments
             .get(key)
@@ -329,7 +315,7 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
         .parse()
         .map_err(|_| "--peer-ip는 IPv4 주소".to_string())?;
     let tunnel_address = get("wg-addr")?;
-    install_signal_handlers();
+    signals::install();
 
     let started = unix_now();
     let mut status = Status {
@@ -343,7 +329,7 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
     status.to("CONNECTING", None);
     let deadline = Instant::now() + timeout;
 
-    let mut result = establish(&arguments, controlling, &mut status, deadline);
+    let mut result = establish(&arguments, &flags, &mut status, deadline);
     // 어댑터 소켓을 WireGuard 설정보다 먼저 연다. 커널이 고른 포트라 다른 프로세스가 미리 잡을 수 없다.
     let loopback = result.as_ref().ok().map(|_| UdpSocket::bind("127.0.0.1:0"));
     let adapter = match loopback {
@@ -368,7 +354,12 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
             &private_key,
             &peer_public_key,
             *address,
-            peer_ip,
+            // full-tunnel이면 상대(Home Agent)를 거쳐 인터넷으로 나갈 수 있게 모든 주소를 허용한다. 경로는 실험이 정한다.
+            if flags.contains("full-tunnel") {
+                (Ipv4Addr::UNSPECIFIED, 0)
+            } else {
+                (peer_ip, 32)
+            },
             &tunnel_address,
         ) {
             result = Err(error);
@@ -474,9 +465,9 @@ mod tests {
 
     #[test]
     fn parses_flag_and_value_arguments() {
-        let (values, controlling) =
+        let (values, flags) =
             parse_arguments(&["--name", "cli", "--controlling", "--timeout", "15"]).unwrap();
-        assert!(controlling);
+        assert!(flags.contains("controlling") && !flags.contains("full-tunnel"));
         assert_eq!(values["name"], "cli");
         assert_eq!(values["timeout"], "15");
         assert!(parse_arguments(&["--name"]).is_err());

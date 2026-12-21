@@ -289,11 +289,36 @@ impl IceLink {
         }
     }
 
-    pub fn start(&mut self, remote: &Offer, controlling: bool) -> Result<(), String> {
+    /// 상대 후보로 연결성 검사를 시작한다. 거른 후보 수를 돌려준다.
+    /// allowed가 거부한 주소, IPv4가 아니거나 루프백·미지정·멀티캐스트·브로드캐스트인 주소로는 STUN을 보내지 않는다.
+    /// 상대가 후보를 마음대로 적을 수 있어, 거르지 않으면 이쪽이 집 LAN 같은 곳으로 패킷을 보내게 만들 수 있다.
+    pub fn start(
+        &mut self,
+        remote: &Offer,
+        controlling: bool,
+        allowed: &dyn Fn(Ipv4Addr) -> bool,
+    ) -> Result<usize, String> {
+        let mut refused = 0;
         for line in &remote.candidates {
-            // 상대 후보 중 해석할 수 없는 것(IPv6, 형식 오류)은 건너뛴다. 남은 것으로 검사한다.
-            if let Ok(candidate) = unmarshal_candidate(line) {
-                let _ = self.agent.add_remote_candidate(candidate);
+            // 해석할 수 없는 후보(형식 오류)도 거른 것으로 센다. 남은 것으로 검사한다.
+            let usable =
+                unmarshal_candidate(line)
+                    .ok()
+                    .filter(|candidate| match candidate.addr().ip() {
+                        std::net::IpAddr::V4(address) => {
+                            !(address.is_loopback()
+                                || address.is_unspecified()
+                                || address.is_multicast()
+                                || address.is_broadcast())
+                                && allowed(address)
+                        }
+                        std::net::IpAddr::V6(_) => false,
+                    });
+            match usable {
+                Some(candidate) => {
+                    let _ = self.agent.add_remote_candidate(candidate);
+                }
+                None => refused += 1,
             }
         }
         self.agent
@@ -305,7 +330,7 @@ impl IceLink {
             )
             .map_err(ice_error("연결성 검사 시작 실패"))?;
         self.flush();
-        Ok(())
+        Ok(refused)
     }
 
     /// (내 후보 종류, 주소, 포트), (상대 후보 종류, 주소, 포트). 상태 보고용.
