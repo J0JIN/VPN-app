@@ -25,10 +25,10 @@
 ### 설치와 코드 갱신(한 명령)
 
 ```bash
-# 개발 PC에서: 필요한 파일만 서버로 보내고 서버에서 설치 스크립트를 돌린다
+# 개발 PC에서: 필요한 파일만 서버의 새 임시 디렉터리로 보내고 설치 스크립트를 돌린다. 종료 코드는 설치 스크립트의 것
 tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft scripts/homevpn-control.service |
-  ssh <서버> 'mkdir -p /tmp/homevpn-src && cd /tmp/homevpn-src && tar xf - && sudo bash scripts/install-control.sh; cd /; rm -rf /tmp/homevpn-src'
-# 처음 한 번만: 위 명령의 install-control.sh 뒤에 --init <서버 공인 IP>
+  ssh <서버> 'source=$(mktemp -d) && tar xf - -C "$source" && (cd "$source" && sudo bash scripts/install-control.sh); status=$?; rm -rf "$source"; exit $status'
+# 처음 한 번만: 위 명령의 install-control.sh 뒤에 --init <서버 공인 IP>. 데이터가 이미 있으면 스크립트가 거부한다
 ```
 
 갱신은 코드, nft 파일, 유닛을 바꾸고 서비스를 다시 시작한다. 데이터 디렉터리는 건드리지 않는다. 이번에 main `d8dd849`(m2-home-direct의 `fresh`, `GET /peers/<이름>`)로 이 방법으로 갱신했다. 그 변경은 DB 스키마를 바꾸지 않아(쿼리만 추가) 옮길 일이 없었다. 스키마가 바뀌는 갱신은 `CREATE TABLE IF NOT EXISTS`만으로는 기존 표에 열이 더해지지 않으므로, 그때는 이전 명령을 따로 만들어야 한다.
@@ -42,15 +42,16 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout devi
 openssl pkey -in device.key -pubout -outform DER | sha256sum
 ```
 
-서버에서는 아래처럼 승인한다. 승인은 `ca.key`를 읽으므로 root로 하고, 나머지 명령도 같은 방법으로 한다.
+서버에서는 아래처럼 승인한다. 승인만 `ca.key`를 읽으므로 root로 한다. CA가 필요 없는 명령(`pair`, `revoke`, `list`, `stats`)은 서비스 계정으로 한다. 서비스 계정 소유의 디렉터리에서 root가 SQLite를 다루는 일을 줄이기 위해서다.
 
 ```bash
+work=$(mktemp -d)   # CSR을 여기에 올리고 인증서도 여기에 받는다
 cd /opt/homevpn-control
-sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control approve <이름> client|home device.csr <WireGuard 공개키> --expect <지문> --out device.pem
-sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control pair <client 이름> <home 이름>
+sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control approve <이름> client|home $work/device.csr <WireGuard 공개키> --expect <지문> --out $work/device.pem
+sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control pair <client 이름> <home 이름>
 ```
 
-- root로 DB에 써도 DB 파일의 소유자는 바뀌지 않았다(`ls -l`로 확인). SQLite의 임시 저널은 트랜잭션 뒤 지워진다. 관리 명령이 도중에 죽어 root 소유의 `control.db-journal`이 남으면 서비스가 DB를 열지 못한다. 그때는 `sudo chown homevpn-control: /var/lib/homevpn-control/control.db-journal` 뒤 서비스를 다시 시작한다(코드로 판단한 것이고 재현하지 않았다).
+이번 시험의 관리 명령은 모두 root로 실행했다(문서를 고치기 전). DB 파일의 소유자는 바뀌지 않았다(`ls -l`로 확인).
 
 ## "실서버 배포 전에 남은 일" 8항목 처리
 
@@ -104,10 +105,10 @@ sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-c
 
 ### 인터넷 경유(Target PC의 격리 네임스페이스, `lab/real_control.sh`)
 
-기기 키는 Target PC에서 만들었고 서버에는 CSR만 보냈다. 통과 10·실패 0이었고 재부팅 전후 각 1회 돌렸다. 세션 발급은 25ms 걸렸다.
+기기 키는 Target PC에서 만들었고 서버에는 CSR만 보냈다. 통과 10·실패 0이었다. 재부팅 전후 각 1회, 리뷰 반영 뒤 새 기기 쌍(`tp2-*`, 위 "기기 등록" 절차대로 등록)으로 1회 돌렸다. 세션 발급은 24~25ms 걸렸다.
 
 - 세션 발급과 상대의 같은 세션, 후보를 그대로 읽음, 집계 조회.
-- `GET /peers/<이름>`이 활성 세션을 돌려주고 세션을 새로 만들지 않음.
+- `GET /peers/<이름>`이 활성 세션 ID를 돌려주고, 그 뒤 발급 요청도 같은 세션을 받음. 활성 세션이 없을 때 세션을 만들지 않는 것은 확인하지 않았다(세션이 늘 있는 순서라서). 이 동작은 main의 단위 시험이 본다.
 - `fresh` 발급이 새 세션을 주고 상대의 조회에도 보임. 이전 세션의 후보 읽기는 `session_expired`.
 - 인증서 없이는 TLS 단계에서 거부. 다른 신뢰 기준으로는 서버 인증서를 받지 않음.
 - 연결 제한이 걸리고 1분 뒤 풀림.
@@ -120,7 +121,10 @@ sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-c
 | `ca.key` 가림 | 서비스 마운트 공간에서 크기 0, 권한 없는 파일. 서비스 계정으로 읽으면 `Permission denied` |
 | 서버 재부팅 | 1분 안에 `homevpn-gateway`·`homevpn-egress`·`homevpn-control` active, nft 표 `homevpn_gateway`·`homevpn_control` 복구 |
 | 게이트웨이 회귀(`real_exit.sh`, 새 엔드포인트) | 재부팅 뒤 통과 32·실패 0 |
-| `install-control.sh` 갱신 모드 | 2회 실행(같은 코드, main `d8dd849` 코드). 데이터 디렉터리의 소유자와 권한 그대로 |
+| `install-control.sh` 갱신 모드 | 4회 실행(같은 코드, main `d8dd849` 코드, 리뷰 반영 2회. 반영 뒤에는 위 "설치와 코드 갱신"의 명령 그대로). 데이터 디렉터리의 소유자와 권한 그대로, 종료 코드 0 |
+| `install-control.sh --init`을 초기화된 서버에서 | "이미 초기화됨"으로 종료 코드 1. 데이터 그대로. 리뷰 반영 뒤에는 무엇도 바꾸기 전에 거부한다 |
+| 다시 읽기 | nft 표를 지운 뒤 `systemctl reload homevpn-control`로 규칙이 다시 걸림 |
+| 서비스 계정으로 관리 명령 | `stats`, `pair`, `revoke`, `list`가 `sudo -u homevpn-control`로 동작 |
 | `make test` / `make client-check` | 47개 통과 / 통과(Rust 21개) |
 | `make lab-exit` / `lab-exit-blocked` / `lab-agent` | 통과 53·0 / 37·0 / 35·0 |
 | `make lab-fixed` / `lab-direct`(3회) / `lab-blocked` / `lab-control` / `lab-rust` | 모두 합격 |
@@ -135,8 +139,10 @@ sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-c
 
 - 서울 출구 터널에 연결된 기기는 이 제어 서버에 닿지 못한다. 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막는다(차단 대역). 출구 연결과 집 직접 연결을 동시에 쓰지 않는 지금 설계에서는 문제가 없지만, 바뀌면 다시 본다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 동시에 몰리는 정상 요청이 많아지면 SYN 재전송이 생길 수 있다(관측하지 않음).
-- 시험 기기 다섯(`test-cli`, `test-home`, `test-revoked`, `tp-cli`, `tp-home`)은 모두 폐기했다. DB에는 행이 남아 그 이름은 다시 쓸 수 없다. 개인키는 개발 PC의 임시 폴더와 Target PC의 `~/VPN-app-seoul-services/.control-test`에 남아 있다(폐기됐으므로 쓸 수 없다).
+- 시험 기기 일곱(`test-cli`, `test-home`, `test-revoked`, `tp-cli`, `tp-home`, `tp2-cli`, `tp2-home`)은 모두 폐기했다. 활성 기기는 0이다. DB에는 행이 남아 그 이름은 다시 쓸 수 없다. 개인키는 개발 PC의 임시 폴더와 Target PC의 `~/VPN-app-seoul-services/.control-test`, `.control-test2`에 남아 있다(폐기됐으므로 쓸 수 없다).
 - 쌍 승인 해제 명령과 DB 자동 백업은 만들지 않았다(위 표).
+- `approve`는 아직 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 서비스가 탈취되면 그 디렉터리에 저널 파일이나 링크를 미리 심어 root의 쓰기를 엉뚱한 곳으로 돌릴 여지가 있다(추정, 재현하지 않음). 다음 PR에서 승인을 서명(서버 밖)과 등록(서버, 서비스 계정)으로 나누면 없어진다.
+- 서버의 `nftables.service`는 disabled·inactive다(읽어서 확인). 누가 켜거나 다시 읽게 하면 `/etc/nftables.conf`의 `flush ruleset`이 모든 표를 지운다. 제어 서버 유닛은 `PartOf`·`ReloadPropagatedFrom`으로 같이 다시 시작하거나 다시 읽어 연결 제한을 되건다. 게이트웨이 유닛은 다시 시작만 따라간다(`PartOf`). 다시 읽기를 따라가지 않으므로, 그때는 `systemctl restart homevpn-gateway`로 되살린다.
 
 ## 서버에서 한 변경
 
