@@ -185,31 +185,53 @@ class Store:
             raise Rejected("revoked_device")
         return row[0]
 
-    def open_session(self, device, peer):
-        """승인된 쌍이면 활성 세션을 돌려주고, 없으면 새로 발급한다. 상대의 WireGuard 공개키는 등록된 값이다."""
+    def _approved_pair(self, device, peer):
+        """(client, home, 상대의 등록 공개키). 둘 다 살아 있고 승인된 쌍이 아니면 거부한다."""
+        rows = dict((name, (role, revoked_at, wg_pubkey)) for name, role, revoked_at, wg_pubkey in self.db.execute(
+            "SELECT name, role, revoked_at, wg_pubkey FROM devices WHERE name IN (?, ?)", (device, peer)))
+        if device not in rows or rows[device][1] is not None:
+            raise Rejected("revoked_device")
+        if peer not in rows or rows[peer][1] is not None or rows[device][0] == rows[peer][0]:
+            raise Rejected("pair_not_approved")
+        client, home = (device, peer) if rows[device][0] == "client" else (peer, device)
+        if not self.db.execute("SELECT 1 FROM pairs WHERE client = ? AND home = ?", (client, home)).fetchone():
+            raise Rejected("pair_not_approved")
+        return client, home, rows[peer][2]
+
+    def _active_session(self, client, home, now):
+        return self.db.execute(
+            "SELECT id, expires_at FROM sessions WHERE client = ? AND home = ? AND ended_at IS NULL "
+            "AND expires_at > ? ORDER BY expires_at DESC LIMIT 1", (client, home, now)).fetchone()
+
+    def open_session(self, device, peer, fresh=False):
+        """승인된 쌍이면 활성 세션을 돌려주고, 없으면 새로 발급한다. 상대의 WireGuard 공개키는 등록된 값이다.
+
+        fresh면 활성 세션을 만료시키고 새로 발급한다. 연결 시도마다 새 세션을 쓰면 지난 시도의 후보를 받을 일이 없다.
+        """
         def open_or_create():
             now = self.clock()
-            rows = dict((name, (role, revoked_at, wg_pubkey)) for name, role, revoked_at, wg_pubkey in self.db.execute(
-                "SELECT name, role, revoked_at, wg_pubkey FROM devices WHERE name IN (?, ?)", (device, peer)))
-            if device not in rows or rows[device][1] is not None:
-                raise Rejected("revoked_device")
-            if peer not in rows or rows[peer][1] is not None or rows[device][0] == rows[peer][0]:
-                raise Rejected("pair_not_approved")
-            client, home = (device, peer) if rows[device][0] == "client" else (peer, device)
-            if not self.db.execute("SELECT 1 FROM pairs WHERE client = ? AND home = ?", (client, home)).fetchone():
-                raise Rejected("pair_not_approved")
+            client, home, peer_wg_pubkey = self._approved_pair(device, peer)
+            if fresh:
+                self.db.execute("UPDATE sessions SET expires_at = ? WHERE client = ? AND home = ? AND ended_at IS NULL "
+                                "AND expires_at > ?", (now, client, home, now))
             # 만료된 세션의 후보 주소는 더 둘 이유가 없다
             self.db.execute("DELETE FROM offers WHERE session_id IN (SELECT id FROM sessions WHERE expires_at <= ?)",
                             (now,))
-            row = self.db.execute(
-                "SELECT id, expires_at FROM sessions WHERE client = ? AND home = ? AND ended_at IS NULL "
-                "AND expires_at > ? ORDER BY expires_at DESC LIMIT 1", (client, home, now)).fetchone()
+            row = self._active_session(client, home, now)
             if row is None:
                 row = (secrets.token_urlsafe(24), now + self.session_ttl)
                 self.db.execute("INSERT INTO sessions (id, client, home, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
                                 (row[0], client, home, now, row[1]))
-            return {"session": row[0], "expires_at": row[1], "peer": peer, "peer_wg_pubkey": rows[peer][2]}
+            return {"session": row[0], "expires_at": row[1], "peer": peer, "peer_wg_pubkey": peer_wg_pubkey}
         return self._transaction(open_or_create)
+
+    def peer_status(self, device, peer):
+        """세션을 만들지 않는 조회. Home Agent가 폐기 확인과 새 연결 시도(활성 세션) 감지에 주기적으로 부른다."""
+        with self.lock:
+            now = self.clock()
+            client, home, peer_wg_pubkey = self._approved_pair(device, peer)
+            row = self._active_session(client, home, now)
+        return {"peer": peer, "peer_wg_pubkey": peer_wg_pubkey, "session": row and row[0]}
 
     def _member_session(self, device, session_id):
         """세션의 상대 이름. 세션이 없거나 이 기기가 속하지 않으면 같은 이유로 거부해 세션 존재를 드러내지 않는다."""
