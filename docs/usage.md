@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `cf3767e`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `d45071c`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -13,7 +13,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
-| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 실서버용 STUN 서버가 없다(사용자 승인 대기). 실제 집 PC에도 아직 설치하지 않았다 |
+| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 코드만 있고 서버에 설치하지 않았다(사용자 승인 대기). 실제 집 PC에도 아직 설치하지 않았다 |
 | Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊는 것을 검증했다(`make lab-agent` 3회). 실제 집 PC에는 아직 설치하지 않았다. 설치와 설정은 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
@@ -90,7 +90,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `reach_check` | **필수.** 전달 확인 대상 | `IPv4:포트`. 기본값은 없다 |
 | `control_server` | 제어 서버 | `IPv4:포트` |
 | `control_certificate`, `control_key`, `control_ca` | 이 기기의 제어 서버용 인증서·키, 사설 CA 인증서 | PEM 경로 |
-| `stun_server` | STUN 서버 | `IPv4:포트`. 실서버용은 아직 없다 |
+| `stun_server` | STUN 서버 | `IPv4:포트`. 실서버는 `<서울 서버 공인 IPv4>:3478`(STUN 응답기). 응답기는 코드만 있고 서버에 아직 설치하지 않았다(승인 대기). 차단표가 이 주소로 가는 STUN만 허용한다 |
 
 - 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다.
 - 게이트웨이의 **공인** IP를 확인 서버로 쓰면 항상 BLOCKED가 된다. 게이트웨이 공인 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다. 터널 주소(`10.66.0.1`)는 터널 안으로 가므로 괜찮다.
@@ -167,7 +167,7 @@ homevpn: seoul: CONNECTED
 
 ### `homevpn connect <집 이름> [--path direct]`
 
-설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 실서버용 STUN 서버가 아직 없어(사용자 승인 대기) 실제 회선에서는 아직 쓸 수 없다.
+설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 서울 서버의 STUN 응답기를 아직 설치하지 않아(사용자 승인 대기) 실제 회선에서는 아직 쓸 수 없다.
 
 - **연결 프로세스가 앞에서 계속 돈다.** 집 출구는 어댑터(루프백 UDP ↔ ICE 소켓)가 살아 있어야 터널이 흐르기 때문이다. CONNECTED를 출력한 뒤에도 명령이 끝나지 않는다. 다른 터미널에서 `status`를 본다. 서비스로 돌릴 때는 systemd 등이 이 명령을 그대로 띄운다(유닛은 아직 없다).
 - **끝낼 때는 `homevpn disconnect`.** 연결 프로세스에 SIGTERM을 보내고 끝날 때까지(최대 5초, 넘으면 SIGKILL) 기다린 뒤 클라우드 출구와 같은 순서로 정리한다. 연결 프로세스는 종료 코드 0으로 끝난다.
@@ -479,6 +479,6 @@ sudo systemctl restart homevpn-gateway
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
-- 실서버용 STUN 서버가 없어 집 출구는 실제 회선에서 아직 쓸 수 없다(사용자 승인 대기).
+- 서울 서버의 STUN 응답기를 설치하지 않아 집 출구는 실제 회선에서 아직 쓸 수 없다(코드는 있음, 사용자 승인 대기. 설치 절차는 [porting-manual.md](porting-manual.md) 6.10).
 - 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
