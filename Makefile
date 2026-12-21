@@ -1,4 +1,4 @@
-.PHONY: doctor test lab-fixed lab-direct lab-blocked lab-measure lab-clean
+.PHONY: doctor test client-check lab-fixed lab-direct lab-blocked lab-measure lab-exit lab-exit-blocked lab-clean
 
 doctor:
 	@sh scripts/doctor.sh
@@ -7,9 +7,18 @@ doctor:
 test:
 	python3 -m unittest discover -s tests -v
 
+# Rust 클라이언트의 형식, 정적 검사, 단위 테스트. 권한이 필요 없다.
+client-check:
+	cd client && cargo fmt --check
+	cd client && cargo clippy --all-targets -- -D warnings
+	cd client && cargo test
+
 .venv: pyproject.toml uv.lock
 	uv sync --locked
 	touch .venv
+
+client/target/release/homevpn: client/Cargo.toml client/Cargo.lock $(wildcard client/src/*.rs)
+	cd client && cargo build --release --locked
 
 lab-fixed: .venv
 	@bash lab/lab.sh fixed
@@ -27,6 +36,13 @@ lab-measure: .venv
 	  while pgrep -x 'cargo|rustc' > /dev/null; do echo "빌드 진행 중: 30초 대기"; sleep 30; done; \
 	  echo "== lab-measure $$i/3 =="; bash lab/lab.sh measure || exit 1; \
 	done
+
+# M1: 클라우드 출구. 게이트웨이 설정에 pyroute2(.venv)를 쓴다.
+lab-exit: .venv client/target/release/homevpn
+	@bash lab/lab.sh exit
+
+lab-exit-blocked: .venv client/target/release/homevpn
+	@bash lab/lab.sh exit-blocked
 
 lab-clean:
 	@bash lab/lab.sh clean

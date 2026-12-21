@@ -1,0 +1,374 @@
+//! homevpn: 클라우드 출구에 연결하는 CLI.
+//!
+//!   homevpn connect <출구 이름>
+//!   homevpn status [--json]
+//!   homevpn disconnect
+//!
+//! 설정 파일은 HOMEVPN_CONFIG(기본 /etc/homevpn/config.json)에서 읽는다.
+//! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
+
+mod config;
+mod net;
+mod plan;
+
+use config::{Config, Exit};
+use plan::{Event, Saved, State};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const USAGE: &str = "사용법: homevpn connect <출구 이름> | status [--json] | disconnect";
+
+fn log(message: &str) {
+    eprintln!("homevpn: {message}");
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_config() -> Result<Config, String> {
+    let path =
+        std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| "/etc/homevpn/config.json".into());
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
+    config::parse(&text)
+}
+
+fn state_path(config: &Config) -> PathBuf {
+    config.state_dir.join("state.json")
+}
+
+fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
+    let path = state_path(config);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| format!("상태 파일 {} 해석 실패: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("상태 파일 {} 읽기 실패: {error}", path.display())),
+    }
+}
+
+/// 손으로 복구할 때 그대로 복사할 수 있도록 resolv.conf 원본은 상태 파일과 따로 둔다.
+fn resolv_original_path(config: &Config) -> PathBuf {
+    config.state_dir.join("resolv.conf.original")
+}
+
+/// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
+fn write_durable(config: &Config, path: &Path, text: &str) -> Result<(), String> {
+    let directory = &config.state_dir;
+    let temporary = path.with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(directory)?.sync_all()
+    };
+    write().map_err(|error| format!("{} 저장 실패: {error}", path.display()))
+}
+
+fn store(config: &Config, saved: &Saved) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(saved).expect("상태는 항상 JSON으로 바뀜");
+    write_durable(config, &state_path(config), &text)
+}
+
+fn read_private_key(path: &Path) -> Result<[u8; 32], String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("개인키 파일 {} 읽기 실패: {error}", path.display()))?;
+    config::decode_key(&text).map_err(|error| format!("개인키 파일 {}: {error}", path.display()))
+}
+
+/// 피어 인증(핸드셰이크), 터널 내부 응답, 송신 IP를 차례로 확인한다. 셋 다 통과해야 연결 완료다.
+fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let expired = || Instant::now() >= deadline;
+    // 핸드셰이크는 보낼 트래픽이 있어야 시작되므로 터널 주소로 ping을 보낸다.
+    while !net::handshake_done(exit)? {
+        if expired() {
+            return Err(
+                "게이트웨이 핸드셰이크 시간 초과(게이트웨이에 닿지 않거나 피어 인증 실패)".into(),
+            );
+        }
+        net::ping(exit.tunnel_check_ip);
+    }
+    log("피어 인증(핸드셰이크) 확인");
+    while !net::ping(exit.tunnel_check_ip) {
+        if expired() {
+            return Err(format!("터널 내부 응답 없음({})", exit.tunnel_check_ip));
+        }
+    }
+    log("터널 내부 응답 확인");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
+        let attempt_timeout = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
+        match net::egress_ip(exit, attempt_timeout) {
+            Ok(seen) if seen == exit.expected_egress_ip => break,
+            Ok(seen) => {
+                return Err(format!(
+                    "송신 IP 불일치: 확인 서버가 본 주소 {seen}, 기대한 주소 {}",
+                    exit.expected_egress_ip
+                ))
+            }
+            Err(error) if expired() => return Err(format!("송신 IP 확인 실패: {error}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    log("송신 IP 확인");
+    Ok(())
+}
+
+fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
+    // 차단표를 먼저 건다. 이후 어느 단계에서 실패하거나 죽어도 평문으로 나가지 않는다.
+    net::apply_killswitch(exit)?;
+    log("차단표 적용");
+    let private_key = read_private_key(&config.private_key_file)?;
+    net::setup_tunnel(exit, &private_key)?;
+    net::setup_routing(*exit.endpoint.ip())?;
+    log("터널과 정책 라우팅 적용");
+    let current = net::read_resolv_conf()?;
+    let ours = plan::resolv_conf(exit);
+    // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
+    let original_path = resolv_original_path(config);
+    if !original_path.exists() {
+        write_durable(config, &original_path, &current)?;
+    }
+    net::write_resolv_conf(&ours)?;
+    log("DNS 설정");
+    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+}
+
+/// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
+/// 차단표는 남아 있으므로 평문으로도 나가지 않는다.
+fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
+    saved.state = plan::transition(saved.state, event)?;
+    saved.error = Some(match net::remove_tunnel() {
+        Ok(()) => error,
+        Err(remove_error) => format!("{error}; 터널 내리기 실패: {remove_error}"),
+    });
+    Ok(())
+}
+
+fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
+    let exit = config
+        .exits
+        .get(name)
+        .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
+    let mut saved = match load_saved(config)? {
+        Some(saved) if saved.exit != name => {
+            return Err(format!(
+                "출구 {}의 연결 상태가 남아 있음. 출구를 바꾸려면 먼저 homevpn disconnect",
+                saved.exit
+            ))
+        }
+        Some(saved) => saved,
+        None => {
+            refuse_other_connection(config, false)?;
+            Saved {
+                exit: name.into(),
+                gateway: *exit.endpoint.ip(),
+                state: State::Disconnected,
+                last_checked_unix: None,
+                error: None,
+            }
+        }
+    };
+    // 같은 출구라도 설정에서 게이트웨이 주소가 바뀌었으면 이전 주소의 규칙을 먼저 지운다.
+    if saved.gateway != *exit.endpoint.ip() {
+        net::remove_routing(Some(saved.gateway));
+        saved.gateway = *exit.endpoint.ip();
+    }
+    saved.state = plan::transition(saved.state, Event::ConnectRequested)?;
+    saved.error = None;
+    store(config, &saved)?;
+
+    let result = apply(config, exit);
+    saved.last_checked_unix = Some(now_unix());
+    match result {
+        Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
+        Err(error) => block(&mut saved, Event::VerificationFailed, error)?,
+    }
+    store(config, &saved)?;
+    match &saved.error {
+        None => {
+            log(&format!("{name}: CONNECTED"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(error) if net::killswitch_present() => {
+            log(&format!(
+                "{name}: BLOCKED ({error}). 차단 상태를 유지한다. 해제하려면 homevpn disconnect"
+            ));
+            Ok(ExitCode::from(1))
+        }
+        Some(error) => {
+            log(&format!("{name}: BLOCKED ({error}). {}", plan::UNPROTECTED));
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+/// 앱이 쓴 resolv.conf인데 이 설정의 상태 디렉터리에 상태도 원본도 없으면 다른 설정(state_dir)으로 연결 중이다.
+fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), String> {
+    if !has_state
+        && !resolv_original_path(config).exists()
+        && net::read_resolv_conf().is_ok_and(|text| text.starts_with(plan::RESOLV_MARKER))
+    {
+        return Err(format!(
+            "{}는 homevpn이 쓴 내용인데 원본이 상태 디렉터리 {}에 없음. 연결할 때와 같은 설정(HOMEVPN_CONFIG)으로 disconnect할 것",
+            net::RESOLV_CONF,
+            config.state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn restore_dns(config: &Config) -> Result<(), String> {
+    let managed_elsewhere = match fs::symlink_metadata(net::RESOLV_CONF) {
+        Ok(metadata) => metadata.file_type().is_symlink(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let original_path = resolv_original_path(config);
+    let original = match fs::read_to_string(&original_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{} 읽기 실패: {error}", original_path.display())),
+    };
+    // 연결 중에 DNS 관리자가 링크로 바꿨거나 지웠으면 그쪽이 관리한다. 여기서 멈추면 disconnect가 끝나지 않아 네트워크가 잠긴다.
+    let decision = if managed_elsewhere {
+        plan::DnsRestore::ChangedByOther
+    } else {
+        plan::dns_restore(&net::read_resolv_conf()?, &original)
+    };
+    match decision {
+        plan::DnsRestore::WriteOriginal => net::write_resolv_conf(&original)?,
+        plan::DnsRestore::AlreadyOriginal => {}
+        plan::DnsRestore::ChangedByOther => log(&format!(
+            "{}을 다른 프로그램이 바꿔서 그대로 둠",
+            net::RESOLV_CONF
+        )),
+    }
+    fs::remove_file(&original_path)
+        .map_err(|error| format!("{} 삭제 실패: {error}", original_path.display()))
+}
+
+/// 상태 파일이 없어도 앱이 만드는 항목(차단표, 터널, 정책 규칙)은 지운다. 반복 호출해도 안전하다.
+fn disconnect(config: &Config) -> Result<ExitCode, String> {
+    // 상태 파일이 깨져도 정리는 계속한다. 남은 것은 게이트웨이 경로 규칙 하나뿐이고 평문을 내보내지 않는다.
+    let saved = load_saved(config).unwrap_or_else(|error| {
+        log(&format!(
+            "상태 파일을 읽지 못해 없는 것으로 보고 정리함: {error}"
+        ));
+        None
+    });
+    // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
+    refuse_other_connection(config, saved.is_some())?;
+    match &saved {
+        Some(saved) => net::remove_routing(Some(saved.gateway)),
+        // 어느 게이트웨이였는지 모르므로 설정의 모든 출구 주소에 대해 앱 규칙(31999)을 지운다.
+        None => {
+            net::remove_routing(None);
+            for exit in config.exits.values() {
+                net::remove_routing(Some(*exit.endpoint.ip()));
+            }
+        }
+    }
+    // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
+    net::remove_tunnel()?;
+    restore_dns(config)?;
+    net::remove_killswitch()?;
+    match fs::remove_file(state_path(config)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("상태 파일 삭제 실패: {error}"))
+        }
+        _ => {}
+    }
+    log(if saved.is_some() {
+        "DISCONNECTED"
+    } else {
+        "이미 해제된 상태(남은 항목 확인 후 정리)"
+    });
+    Ok(ExitCode::SUCCESS)
+}
+
+/// 연결 상태라면 터널이 살아 있는지 다시 확인해 마지막 확인 시각을 갱신한다. 조회는 터널을 바꾸지 않는다.
+/// 상주 서비스가 없으므로 조회할 때 확인하지 않으면 끊긴 터널을 연결로 보고하게 된다.
+fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
+    let mut saved = load_saved(config)?;
+    let exit = saved
+        .as_ref()
+        .and_then(|saved| config.exits.get(&saved.exit));
+    let mut tunnel_dead = false;
+    if let Some(saved) = saved
+        .as_mut()
+        .filter(|saved| saved.state == State::Connected)
+    {
+        let alive = match exit {
+            Some(exit) => {
+                net::handshake_done(exit).unwrap_or(false)
+                    && (0..3).any(|_| net::ping(exit.tunnel_check_ip))
+            }
+            None => false,
+        };
+        saved.last_checked_unix = Some(now_unix());
+        store(config, saved)?;
+        tunnel_dead = !alive;
+    }
+    if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
+        // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.
+        saved.state = plan::transition(saved.state, Event::CheckFailed)?;
+        saved.error = Some("터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into());
+    }
+    let killswitch_active = saved.is_some() && net::killswitch_present();
+    let report = plan::status(saved.as_ref(), exit, killswitch_active);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("상태 출력은 항상 JSON으로 바뀜")
+        );
+    } else {
+        println!(
+            "{:?} {} {}",
+            report.state,
+            report.exit.as_deref().unwrap_or("-"),
+            report.error.as_deref().unwrap_or("")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let run = || -> Result<ExitCode, String> {
+        match arguments.as_slice() {
+            ["connect", name] => connect(&load_config()?, name),
+            ["disconnect"] => disconnect(&load_config()?),
+            ["status"] => status(&load_config()?, false),
+            ["status", "--json"] => status(&load_config()?, true),
+            _ => Err(USAGE.into()),
+        }
+    };
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            log(&error);
+            ExitCode::from(2)
+        }
+    }
+}
