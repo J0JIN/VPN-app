@@ -1,6 +1,6 @@
 # HomeVPN 포팅 매뉴얼(설치·배포 안내서)
 
-기준: `main` `40b7179`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
+기준: `main` `5a7f5b8`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
 **검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`)과 Home Agent(`make lab-agent`). 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 실제 집 PC의 Home Agent 설치, 실서버용 STUN 서버(아직 없음). 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
@@ -458,7 +458,7 @@ Windows용은 개발 중이다(설계와 진행: [m5-results.md](m5-results.md))
 
 서울 서버에 상주 서비스로 배포되어 있다(2026-12-22, PR #17. 결과: [control-deploy-results.md](control-deploy-results.md)). 6.1~6.5는 그 배포를 실제로 한 절차다. 6.6~6.7은 개발 PC나 실험망에서 손으로 띄울 때 쓴다.
 
-**CA 개인키에 대해 정확히:** 지금 `ca.key`는 서버 안에 있는 root 전용 파일(0600)이다. 서비스에서는 가려 두어 서비스 계정은 읽지 못한다. 서버 밖 보관으로 바꾸는 작업이 진행 중이다(사용자 결정, 2026-12-22). 그 작업이 병합되면 승인을 "서버 밖 서명"과 "서버 등록"으로 나누고 서버의 `ca.key`를 없앤다. 그러면 6.4의 승인 절차가 바뀐다.
+**CA 개인키에 대해 정확히:** 코드는 승인을 "CA 키가 있는 곳의 서명(`sign`)"과 "서버의 등록(`register`)"으로 나눴다(PR #19). 그러나 지금 실서버의 `ca.key`는 아직 서버 안의 root 전용 파일(0600)이다. 서비스에서는 가려 두어 서비스 계정은 읽지 못한다. 서버 밖으로 옮기는 일은 사용자와 함께 할 예정이다(사용자 결정, 2026-12-22). 그때까지 실서버에서는 6.4의 두 절차가 모두 된다.
 
 ### 6.1 배포 형태 **[실서버 실행 확인]**
 
@@ -466,7 +466,7 @@ Windows용은 개발 중이다(설계와 진행: [m5-results.md](m5-results.md))
 |---|---|
 | 계정 | `homevpn-control`(시스템 계정, 로그인 셸·홈 없음). `install-control.sh`가 없으면 만든다 |
 | 코드 | `/opt/homevpn-control/control/*.py`(root 소유, 0644). 서버의 시스템 `python3`으로 돈다(표준 라이브러리만 쓴다. 가상환경 없음). `admin`은 `openssl` 3.0 이상이 필요하다 |
-| 데이터 | `/var/lib/homevpn-control`(서비스 계정, 0700). `server.key`·`server.pem`·`ca.pem`·`control.db`는 서비스 계정 0600. `ca.key`는 root 0600 |
+| 데이터 | `/var/lib/homevpn-control`(서비스 계정, 0700). `server.key`·`server.pem`·`ca.pem`·`control.db`는 서비스 계정 0600. `ca.key`는 root 0600(서버 밖으로 옮기기 전까지) |
 | 유닛 | `scripts/homevpn-control.service`. `ExecStart=/usr/bin/python3 -m control.server --dir /var/lib/homevpn-control --port 8443`, `Restart=always`. 샌드박스: `ProtectSystem=strict`, 쓰기는 데이터 디렉터리만(`ReadWritePaths`), `InaccessiblePaths=-…/ca.key`, `CapabilityBoundingSet=` 비움, `SystemCallFilter=@system-service`, `MemoryMax=256M`, `TasksMax=128` |
 | 앞단 방화벽 | `scripts/control-firewall.nft`(별도 표 `inet homevpn_control`). TCP 8443의 새 연결을 출발지별로 분당 120개(몰아서 20개)까지만 받고 넘치면 버린다(카운터). 유닛의 `ExecStartPre=+`와 `ExecReload=+`가 root로 건다 |
 | nftables와의 관계 | `PartOf=nftables.service`, `ReloadPropagatedFrom=nftables.service`. `nftables.service`가 다시 시작하거나 다시 읽어 ruleset을 비우면 연결 제한을 다시 건다 |
@@ -489,7 +489,7 @@ tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft sc
 1. 데이터 디렉터리에 `control.db`나 `server.key`가 이미 있으면 `이미 초기화됨`으로 종료 코드 1. 무엇도 바꾸기 전에 거부한다.
 2. `homevpn-control` 계정이 없으면 만든다.
 3. 저장소 사본의 최상위가 아니면 멈춘다. `/opt/homevpn-control/control/*.py`를 비우고 다시 넣는다. nft 파일과 유닛을 설치한다.
-4. `control.admin init --server-name <주소>`로 CA, 서버 인증서, DB를 만든다(파일은 6.6의 표). `ca.key`만 root에 남기고 나머지는 서비스 계정 소유로 바꾼다.
+4. `control.admin init --server-name <주소>`로 CA, 서버 인증서, DB를 만든다(파일은 6.6의 표). `ca.key`만 root에 남기고 나머지는 서비스 계정 소유로 바꾼다. 그 뒤 `ca.key`는 서버 밖으로 옮긴다(9장 "CA 키 보관").
 5. `systemctl enable`과 `restart` 뒤 2초 기다려 `systemctl is-active`를 출력한다(`active`가 정상).
 
 이어서 Lightsail 콘솔에서 TCP 8443을 연다. `--server-name`은 기기가 접속할 주소다. IP면 IP SAN으로 들어가므로, 고정 IP를 바꾸면 서버 인증서를 새로 만들어야 한다.
@@ -504,16 +504,36 @@ nft를 바꾸기 전에는 4.6처럼 `systemd-run` 자동 되돌림을 걸고 �
 - Home Agent가 붙으려면 PR #15 이후의 `control/`이어야 한다(7.6). 서울 서버는 `d8dd849` 코드로 갱신했다.
 - 연결 제한만 다시 걸 때: `sudo systemctl reload homevpn-control`.
 
-### 6.4 기기 등록 **[실서버 실행 확인]** (CA 서버 밖 보관 작업이 병합되면 바뀐다)
+### 6.4 기기 등록
 
-기기에서 키와 CSR을 만들고 공개키 지문을 본다. 개인키는 기기 밖으로 보내지 않고 CSR만 서버로 보낸다. 명령은 [usage.md](usage.md#기기-승인)의 "기기 승인" 1단계와 같다.
+승인은 두 단계다(PR #19, `control/admin.py`). 서명은 CA 키가 있는 곳에서 하고, 등록은 서버에서 CA 키 없이 한다. **지금 실서버의 CA 키는 아직 서버 안에 있다.** 서버 밖으로 옮기는 일은 사용자와 함께 할 예정이다(절차: [ca-offline.md](ca-offline.md)의 "이전 절차"). 그래서 실서버에서는 당분간 아래 두 절차가 모두 된다. 이전이 끝나면 "이전 뒤"만 남는다.
 
-서버에서 어느 계정으로 하는지:
+| 명령 | 어디서 | `--dir`에 필요한 것 | 하는 일 |
+|---|---|---|---|
+| `sign NAME CSR --expect 지문 --out 인증서` | CA 키가 있는 곳 | `ca.key`, `ca.pem` | CSR 자체 서명과 공개키 지문을 확인하고, 주체가 정확히 `CN=NAME`일 때만 기기 인증서(clientAuth, 825일)를 서명한다. DB를 만들지 않는다 |
+| `register NAME ROLE 인증서 WG_PUBKEY` | 서버, 서비스 계정 | `ca.pem`, `control.db` | `openssl verify -purpose sslclient`로 이 CA의 기기 인증서인지, 주체가 `CN=NAME`인지, 이름이 새것인지 확인하고 인증서 SHA-256을 등록한다 |
+| `sign-server CSR --server-name 주소 --out 인증서` | CA 키가 있는 곳 | `ca.key`, `ca.pem` | 주체가 `CN=control`인 CSR에 serverAuth와 SAN(IP 또는 DNS)을 넣어 서명한다(9장의 서버 인증서 갱신) |
+| `approve NAME ROLE CSR WG_PUBKEY --expect 지문 --out 인증서` | CA 키와 DB가 한곳에 있을 때 | 전부 | `sign` 뒤 `register`. 실험망과 이전 전의 실서버용. CA 키가 없으면 `CA 키 없음: … 서버에서는 register를 쓴다`로 멈춘다 |
+
+- 거부(코드와 단위 시험으로 확인): `sign`은 지문이 다르거나 주체가 `CN=NAME`이 아닌 CSR을 거부하고 인증서 파일을 만들지 않는다. `register`는 다른 CA의 인증서, 기기용이 아닌 인증서(서버 인증서 등), 이름이 다른 인증서, 이미 있는 이름을 거부하고 DB에 넣지 않는다. 모두 한 줄 메시지로 끝난다.
+- openssl: `init`은 3.0 이상, `sign`·`sign-server`·`register`는 1.1.1에서도 된다(Windows의 Git 동봉 openssl로 확인).
+- **CSR의 주체는 정확히 `CN=<이름>`이어야 한다.** 예전 `approve`는 주체를 덮어썼지만 지금은 대조만 한다. 기기 쪽 명령은 원래 `-subj /CN=<이름>`이라 그대로다.
+
+**1단계, 기기(모든 경우 같다).** 키와 CSR을 만들고 공개키 지문을 본다. 개인키는 기기 밖으로 보내지 않는다. 지문은 기기 화면에서 읽어 CSR과 다른 경로로 전한다.
+
+```bash
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout device.key -out device.csr -subj /CN=<이름>
+openssl pkey -in device.key -pubout -outform DER | sha256sum
+```
+
+**Git Bash 주의.** 개발 PC(Windows)의 Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾼다. Git Bash에서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다(예: `MSYS_NO_PATHCONV=1 openssl req … -subj /CN=<이름>`).
+
+#### 이전 전(지금 실서버): 서버에서 `approve` **[실서버 실행 확인]**
 
 | 명령 | 계정 | 이유 |
 |---|---|---|
-| `approve` | root(`sudo`) | `ca.key`를 읽는 것은 승인뿐이다 |
-| `pair`, `revoke`, `list`, `stats` | 서비스 계정(`sudo -u homevpn-control`) | 서비스 계정 소유 디렉터리의 SQLite를 root가 다루는 일을 줄인다 |
+| `approve` | root(`sudo`) | `ca.key`가 root 0600이다 |
+| `register`, `pair`, `revoke`, `list`, `stats` | 서비스 계정(`sudo -u homevpn-control`) | 서비스 계정 소유 디렉터리의 SQLite를 root가 다루는 일을 줄인다 |
 
 ```bash
 work=$(mktemp -d)   # CSR을 여기에 올리고 인증서도 여기에 받는다
@@ -522,10 +542,31 @@ sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-c
 sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control pair <client 이름> <home 이름>
 ```
 
-`$work/device.pem`과 `/var/lib/homevpn-control/ca.pem`을 기기로 돌려준다. Rust 클라이언트(rustls)는 `openssl req -newkey ec ... -noenc`가 만든 PKCS#8 PEM 키와 PEM 인증서를 그대로 읽는다(`make lab-rust`로 확인).
+남은 우려: `approve`는 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 이전 뒤에는 서버의 관리 명령이 모두 서비스 계정으로 돌아 없어진다(배포 결과 문서, 추정이며 재현하지 않음).
 
-- 시험 기기 일곱 개는 모두 폐기했다(활성 기기 0). DB에 행이 남아 그 이름은 다시 쓸 수 없다. 목록은 결과 문서의 "알려진 사항".
-- 남은 우려: `approve`는 아직 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 승인을 나누는 작업에서 없어진다(결과 문서, 추정이며 재현하지 않음).
+#### 이전 뒤: 개발 PC에서 `sign`, 서버에서 `register` **[실험망·Target PC 실행 확인 / 실서버 미실행]**
+
+```bash
+# 개발 PC(저장소 최상위의 Git Bash): CSR만 받아 서명한다
+python -m control.admin --dir <CA 보관 폴더> sign <이름> device.csr --expect <지문> --out <이름>.pem
+
+# 개발 PC → 서버: 인증서를 서비스 계정이 읽을 수 있는 곳에 둔다(인증서는 공개 정보다)
+cat <이름>.pem | ssh <서버> 'sudo -u homevpn-control tee /var/lib/homevpn-control/<이름>.pem > /dev/null'
+
+# 서버(서비스 계정): 확인해 등록하고 쌍을 승인한 뒤 올린 인증서를 지운다
+cd /opt/homevpn-control
+sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control register <이름> client|home /var/lib/homevpn-control/<이름>.pem <WireGuard 공개키>
+sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control pair <client 이름> <home 이름>
+sudo -u homevpn-control rm /var/lib/homevpn-control/<이름>.pem
+```
+
+- `<CA 보관 폴더>`에는 `ca.key`와 `ca.pem`만 있다. 보관 위치는 9장의 "CA 키 보관".
+- `make lab-control`과 `make lab-agent`가 이 흐름(CA 키를 서버 디렉터리 밖으로 옮긴 뒤 `sign` + `register`)으로 돈다. 개발 PC의 `sign`과 Target PC의 `register`도 따로 확인됐다. 위 셸 명령 전체를 실서버에서 이 순서로 돌리지는 않았다. 이전할 때 시험 기기로 함께 확인한다.
+- `register`를 쓰려면 서버의 `control/`이 PR #19 이후여야 한다(6.3의 코드 갱신).
+
+**공통 마무리.** 인증서(`device.pem` 또는 `<이름>.pem`)와 `ca.pem`을 기기로 돌려준다. Rust 클라이언트(rustls)는 `openssl req -newkey ec ... -noenc`가 만든 PKCS#8 PEM 키와 PEM 인증서를 그대로 읽는다(`make lab-rust`로 확인).
+
+- 배포 때 쓴 시험 기기 일곱 개는 모두 폐기했다(활성 기기 0). DB에 행이 남아 그 이름은 다시 쓸 수 없다. 목록은 [control-deploy-results.md](control-deploy-results.md)의 "알려진 사항".
 
 ### 6.5 실서버 검증(`lab/real_control.sh`) **[실행 확인]**
 
@@ -579,7 +620,7 @@ HV_CONTROL=<제어 서버 공인 IPv4> HV_CONTROL_DIR=<디렉터리> bash lab/re
 
 ### 6.8 남은 일
 
-- CA 개인키 서버 밖 보관(진행 중, 위). 서버 인증서 갱신 명령 묶음도 그 작업에서 정한다.
+- 실서버 CA 키의 서버 밖 이전(코드는 병합됨, 이전은 사용자와 함께 예정). 이전 뒤 6.4의 "이전 뒤" 절차와 9장의 서버 인증서 갱신을 실서버에서 확인한다.
 - 실서버용 STUN 서버: 아직 없다(사용자 승인 대기). 집 직접 연결을 실서버에서 쓰려면 필요하다(7.2).
 - 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업, 쌍 승인 해제 명령(제안: `admin unpair CLIENT HOME`). 지금은 9장의 수동 절차를 쓴다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 정상 요청이 한꺼번에 몰리면 SYN 재전송이 생길 수 있다(관측하지 않음).
@@ -687,7 +728,7 @@ sudo userdel homevpn-control
 ### 7.5 기기 등록 **[실험망 실행 확인]**
 
 1. 집 PC에서 WireGuard 키(4.3과 같은 명령)와 제어 서버용 키·CSR(6.4)을 만든다.
-2. 제어 서버에서 home 역할로 승인한다(6.4의 `approve`, root): `approve <집 PC 이름> home <CSR> <집 PC WireGuard 공개키> --expect <지문> --out <인증서>`.
+2. home 역할로 승인한다(6.4). 이전 전에는 서버에서 `approve <집 PC 이름> home <CSR> <집 PC WireGuard 공개키> --expect <지문> --out <인증서>`(root), 이전 뒤에는 CA 키가 있는 곳에서 `sign` 뒤 서버에서 `register <집 PC 이름> home <인증서> <집 PC WireGuard 공개키>`(서비스 계정).
 3. 클라이언트와 쌍을 승인한다(6.4의 `pair`, 서비스 계정): `pair <클라이언트 이름> <집 PC 이름>`.
 4. Agent 설정의 `peer_public_key`에는 클라이언트를 승인할 때 등록한 WireGuard 공개키를 적는다.
 
@@ -768,7 +809,7 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 
 ### 저장소에 넣지 않는 것
 
-- [ ] WireGuard 개인키(클라이언트, 게이트웨이), 제어 서버의 `ca.key`, `server.key`, 기기 TLS 키
+- [ ] WireGuard 개인키(클라이언트, 게이트웨이), 제어 서버의 `ca.key`, `server.key`, 기기 TLS 키. CA 보관 폴더는 저장소와 동기화 폴더 밖에 둔다
 - [ ] 인증서와 `control.db`(기기 목록, 후보 주소가 있다)
 - [ ] 서버·집 PC의 실제 주소, 계정, `.env`, 실제 값이 든 `config.json`·`gateway.conf`·`agent.json`
 - [ ] 커밋 전에 `git diff --cached`로 위 내용이 없는지 본다. 파일은 `git add <파일>`로 지정해 올린다
@@ -777,7 +818,7 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 
 - [ ] 클라이언트 `private_key_file`: 0600, root 소유(앱이 검사하지 않는다)
 - [ ] 게이트웨이 `PRIVATE_KEY_FILE`과 `gateway.conf`: 0600, root 소유(`gateway.conf`는 root가 셸로 실행한다)
-- [ ] 제어 서버 디렉터리 0700, 모든 파일 0600. `ca.key`만 root 소유, 나머지와 디렉터리는 `homevpn-control` 소유(`install-control.sh --init`이 맞춘다). `ca.key`는 지금 서버 안에 있고 서비스에서 가려져 있다(`InaccessiblePaths`). 서버 밖 보관으로 바꾸는 작업이 진행 중이다(6장 머리말)
+- [ ] 제어 서버 디렉터리 0700, 모든 파일 0600. `ca.key`만 root 소유, 나머지와 디렉터리는 `homevpn-control` 소유(`install-control.sh --init`이 맞춘다). `ca.key`는 지금 서버 안에 있고 서비스에서 가려져 있다(`InaccessiblePaths`, 파일이 없으면 무시된다). 서버 밖으로 옮긴 뒤에는 서버에 `ca.key`가 없어야 한다(아래 "CA 키 보관")
 - [ ] Agent `private_key_file`과 `control_key`: 0600, root 소유. `status_file`의 디렉터리는 Agent가 0700으로 만든다. 상태 파일에는 키가 들어가지 않는다(`make lab-agent`가 확인)
 - [ ] 클라이언트 `state_dir` 0700(앱이 만든다). 상태 파일에는 키가 들어가지 않는다(`make lab-exit`가 확인)
 
@@ -790,9 +831,9 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 - [ ] `BLOCKED_DESTINATIONS`에 게이트웨이 공인 IPv4(/32)가 있는지
 - [ ] `homevpn-control` 유닛이 enabled이고 active인지. 연결 제한 표가 있는지: `sudo nft list table inet homevpn_control`. `counter packets N`은 제한에 걸려 버린 새 연결 수다. 표가 없으면 `sudo systemctl reload homevpn-control`
 
-### 제어 서버 운영 **[실서버 실행 확인. 갱신 절차는 코드로만 확인]**
+### 제어 서버 운영 **[실서버 실행 확인. 인증서 갱신 절차는 실서버 미실행]**
 
-명령은 서버 안에서 `cd /opt/homevpn-control` 뒤에 부른다. 아래 `admin`은 `sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control`의 줄임이다(`approve`만 root, 6.4).
+명령은 서버 안에서 `cd /opt/homevpn-control` 뒤에 부른다. 아래 `admin`은 `sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control`의 줄임이다(이전 전의 `approve`만 root, 6.4).
 
 | 확인 | 명령 | 정상 |
 |---|---|---|
@@ -807,11 +848,21 @@ rm <status_file 디렉터리>/ip_forward.original <status_file 디렉터리>/int
 **기기 인증서 갱신.** 이름은 다시 쓸 수 없으므로 새 이름으로 등록한다.
 
 1. 기기가 새 키와 CSR을 만든다(6.4).
-2. 새 이름(예: `<이름>-2`)으로 `approve`, 이어서 `pair`.
+2. 새 이름(예: `<이름>-2`)으로 6.4의 절차(이전 전 `approve`, 이전 뒤 `sign` + `register`), 이어서 `pair`.
 3. 새 인증서로 동작을 확인한다.
 4. 옛 이름을 `revoke`.
 
-**서버 인증서 갱신.** root로 새 키와 CSR을 만들고 `ca.key`로 서명한다(`admin init`의 서버 인증서 부분과 같은 openssl 명령). 명령 묶음은 CA 서버 밖 보관 작업에서 정한다(준비 중). 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다.
+**서버 인증서 갱신.** 만료(2029-03-25)나 고정 IP 변경 때 한다. 새 키는 서버에서 서비스 계정으로 만들고, CSR만 CA 키가 있는 곳으로 가져가 `sign-server`로 서명한다. 서버는 새 인증서가 CA로 확인되고 새 키와 짝이 맞을 때만 옛 파일을 `.old`로 남기고 바꾼 뒤 다시 시작한다. 명령 블록은 [ca-offline.md](ca-offline.md)의 "서버 인증서 갱신"에 있다. Target PC에서 `ssh`와 `sudo -u`만 빼고 그대로 실행해 확인했다(실서버 미실행). 이 절차는 CA 키가 서버 밖에 있는 것을 전제로 한다. 만료가 멀어 이전 전에 갱신할 일은 없다. 되돌리기는 서비스 계정으로 `server.key.old`, `server.pem.old`를 원래 이름으로 되돌리고 다시 시작한다. 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다.
+
+**CA 자체의 만료(2036-12-18).** 새 CA를 만들고 모든 기기의 인증서를 다시 발급해야 한다. 절차는 아직 없다.
+
+**CA 키 보관.** 사용자 결정(2026-12-22)은 서버 밖 보관이다. **지금 실서버의 `ca.key`는 아직 서버 안**(root 0600, 서비스에서 가림)이고, 이전은 사용자와 함께 한다([ca-offline.md](ca-offline.md)의 "이전 절차": 가져오기 → 해시와 짝 확인 → 시험 서명 → 오프라인 사본 → 서버 사본 `shred`).
+
+- 권장 위치: 관리 PC(개발 PC)에서 OneDrive 같은 동기화 대상이 아니고 저장소 밖인 폴더. 사용자만 읽게 권한을 좁힌다(Windows는 `icacls`로 상속을 끊고 본인만 허용). 사본 하나는 사용자가 오프라인 매체(USB 등)에 둔다.
+- 이유: 관리 PC는 이미 서버의 SSH 키(sudo 가능)를 가져 이 PC가 뚫리면 서버 root도 넘어간다. 그래서 CA 키를 두어도 새로 믿을 곳이 생기지 않고, 서버만 뚫린 경우에는 CA가 넘어가지 않는다.
+- 관리 PC의 디스크 암호화(BitLocker) 상태는 확인하지 못했다. 사용자가 확인한다.
+- `shred`는 SSD와 저널링 파일 시스템에서 완전 삭제를 보장하지 않는다. 손으로 만든 Lightsail 스냅숏이 있으면 그 안에 키가 남으니 함께 지운다.
+- 서버에 다시 둘 때: `cat <CA 보관 폴더>/ca.key | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
 
 **DB 백업.** 자동 백업은 없다(미정). `control.db`를 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업:
 
