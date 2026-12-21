@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from control.store import RateLimiter, Rejected, Store, validate_offer
@@ -129,6 +132,33 @@ class RateLimiterTest(unittest.TestCase):
         limiter.check("home")  # 기기별로 따로 센다
         now[0] = 10.0
         limiter.check("cli")
+
+
+class AdminCommandTest(unittest.TestCase):
+    """store가 거부한 관리 명령은 traceback 없이 한 줄 메시지와 0이 아닌 종료 코드로 끝난다."""
+
+    def admin(self, directory, *arguments):
+        return subprocess.run([sys.executable, "-m", "control.admin", "--dir", directory, *arguments],
+                              capture_output=True, text=True)
+
+    def test_rejected_commands_exit_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(f"{directory}/control.db")
+            store.approve_device("cli", "client", "aa", KEY_A)
+            store.approve_device("home", "home", "bb", KEY_B)
+            store.db.close()
+            self.assertEqual(self.admin(directory, "revoke", "cli").returncode, 0)
+            cases = {
+                ("pair", "home", "cli"): "client 역할",
+                ("revoke", "nosuch"): "없거나 이미 폐기된 기기: nosuch",
+                ("revoke", "cli"): "없거나 이미 폐기된 기기: cli",
+            }
+            for arguments, message in cases.items():
+                result = self.admin(directory, *arguments)
+                self.assertNotEqual(result.returncode, 0, arguments)
+                self.assertNotIn("Traceback", result.stderr, arguments)
+                self.assertEqual(len(result.stderr.strip().splitlines()), 1, arguments)
+                self.assertIn(message, result.stderr, arguments)
 
 
 if __name__ == "__main__":
