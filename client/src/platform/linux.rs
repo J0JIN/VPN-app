@@ -287,6 +287,24 @@ pub fn nft_delete_table(table: &str) -> Result<(), String> {
     run("nft", &["-f", "-"], Some(&text)).map(drop)
 }
 
+/// 이미 걸린 표의 blocked_destinations 집합(auto-merge)에 넣는다.
+pub fn nft_add_blocked(table: &str, addresses: &[Ipv4Addr]) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    let elements = addresses
+        .iter()
+        .map(Ipv4Addr::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = format!("add element inet {table} blocked_destinations {{ {elements} }}\n");
+    run("nft", &["-f", "-"], Some(&text)).map(drop)
+}
+
+pub fn interface_exists(interface: &str) -> bool {
+    run("ip", &["-o", "link", "show", "dev", interface], None).is_ok()
+}
+
 /// 인터페이스가 없으면 None, 있으면 WireGuard인지.
 fn interface_is_wireguard(interface: &str) -> Option<bool> {
     let text = run("ip", &["-d", "-o", "link", "show", "dev", interface], None).ok()?;

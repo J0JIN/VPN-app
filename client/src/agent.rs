@@ -31,6 +31,17 @@ const NFT_TABLE: &str = "homevpn_agent";
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 const DIAGNOSTIC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EGRESS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// 거부된 동안의 조회 간격. 2초마다 물으면 서버에 거부 로그가 하루 4만 줄 넘게 쌓인다.
+const REJECTED_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// 설정과 무관하게 늘 막는 대역: 사설망, 링크 로컬(클라우드 메타데이터 포함), CGNAT, 멀티캐스트.
+const ALWAYS_BLOCKED: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "224.0.0.0/4",
+];
 
 /// IPv4 대역(주소/길이). 주소의 호스트 부분은 버린다.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +136,7 @@ struct Config {
     listen_port: u16,
     /// 인터넷 방향 인터페이스. 터널에서 온 것은 이쪽으로만 나간다.
     wan_interface: String,
-    /// 터널에서 가면 안 되는 대역(집 LAN, 공유기 관리 주소, 링크 로컬 등). ICE 후보 필터에도 쓴다.
+    /// 터널에서 가면 안 되는 대역. ALWAYS_BLOCKED에 설정의 것을 더한다. ICE 후보 필터에도 쓴다.
     blocked_destinations: Vec<Prefix>,
     control_server: SocketAddrV4,
     control_certificate: PathBuf,
@@ -177,9 +188,6 @@ fn parse_config(text: &str) -> Result<Config, String> {
     if !tunnel_prefix.contains(peer_tunnel_address) || peer_tunnel_address == tunnel_address {
         return Err("peer_tunnel_address는 tunnel_address 대역 안의 다른 주소여야 함".into());
     }
-    if raw.blocked_destinations.is_empty() {
-        return Err("blocked_destinations가 비어 있음(집 LAN 등을 막아야 함)".into());
-    }
     let seconds = |field: &str, value: u64| {
         (value > 0)
             .then(|| Duration::from_secs(value))
@@ -197,11 +205,12 @@ fn parse_config(text: &str) -> Result<Config, String> {
         tunnel_prefix,
         listen_port: raw.listen_port,
         wan_interface: checked_name("wan_interface", &raw.wan_interface, 15)?,
-        blocked_destinations: raw
-            .blocked_destinations
+        blocked_destinations: ALWAYS_BLOCKED
             .iter()
+            .map(|text| text.to_string())
+            .chain(raw.blocked_destinations)
             .map(|text| {
-                Prefix::parse(text).map_err(|error| format!("blocked_destinations: {error}"))
+                Prefix::parse(&text).map_err(|error| format!("blocked_destinations: {error}"))
             })
             .collect::<Result<_, _>>()?,
         control_server: socket_address("control_server", &raw.control_server)?,
@@ -237,7 +246,7 @@ fn ruleset(config: &Config) -> String {
         r#"add table inet {NFT_TABLE}
 delete table inet {NFT_TABLE}
 table inet {NFT_TABLE} {{
-  set blocked_destinations {{ type ipv4_addr; flags interval; elements = {{ {blocked} }} }}
+  set blocked_destinations {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {blocked} }} }}
   chain input {{
     type filter hook input priority 0; policy accept;
     # WireGuard 포트는 어댑터(루프백)로만 받는다. 바깥에서 바로 오면 어댑터의 출처 검사를 건너뛴다.
@@ -277,6 +286,22 @@ fn candidate_allowed(config: &Config, address: Ipv4Addr) -> bool {
             .blocked_destinations
             .iter()
             .any(|prefix| prefix.contains(address)))
+}
+
+/// 내 후보 중 srflx(NAT가 붙인 바깥 주소)의 주소들.
+fn public_addresses(candidates: &[String]) -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<Ipv4Addr> = candidates
+        .iter()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            (fields.get(7) == Some(&"srflx"))
+                .then(|| fields.get(4)?.parse().ok())
+                .flatten()
+        })
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
 }
 
 fn unix_now() -> f64 {
@@ -353,7 +378,13 @@ fn monitor(control: Arc<ControlClient>, config: Arc<Config>, check: Arc<Mutex<Ch
             result,
             &config.peer_public_key,
         );
-        let next = started + config.check_interval;
+        let rejected = check.lock().expect("감시 상태 잠금").rejected.is_some();
+        let next = started
+            + if rejected {
+                REJECTED_CHECK_INTERVAL.max(config.check_interval)
+            } else {
+                config.check_interval
+            };
         while Instant::now() < next && !signals::stopping() {
             std::thread::sleep(LOOP_WAIT.min(next.saturating_duration_since(Instant::now())));
         }
@@ -477,6 +508,29 @@ impl Attempt<'_> {
         }
     }
 
+    /// 제어 서버 요청을 마감까지 다시 한다. 거부(403)와 이 시도를 그만둘 이유가 생기면 멈춘다.
+    fn retry<T>(
+        &self,
+        deadline: Instant,
+        call: impl Fn() -> Result<T, ControlError>,
+    ) -> Result<T, String> {
+        loop {
+            match call() {
+                Ok(value) => return Ok(value),
+                Err(ControlError::Rejected {
+                    status: 403,
+                    reason,
+                }) => return Err(format!("제어 서버 거부: {reason}")),
+                Err(error) if Instant::now() >= deadline => return Err(error.to_string()),
+                Err(_) => {}
+            }
+            if let Some(reason) = self.leave_reason(&self.verdict().1) {
+                return Err(reason);
+            }
+            std::thread::sleep(LOOP_WAIT);
+        }
+    }
+
     /// 터널을 잇고 끊길 때까지 전달한다. 끊긴 이유(연결 전 실패 포함)와 연결 여부를 돌려준다.
     fn run(&self, report: &mut Report) -> (String, bool) {
         let config = self.config;
@@ -485,14 +539,23 @@ impl Attempt<'_> {
             Ok(link) => link,
             Err(error) => return (error, false),
         };
-        if let Err(error) = self.control.put_offer(self.session, &link.local_offer()) {
-            return (error.to_string(), false);
+        let local_offer = link.local_offer();
+        // 터널에서 집의 공인 주소로 가면 공유기에 LAN 쪽 접속으로 닿는다(관리 화면, 포트포워딩). 그 주소도 막는다.
+        let public_addresses = public_addresses(&local_offer.candidates);
+        if let Err(error) = net::nft_add_blocked(NFT_TABLE, &public_addresses) {
+            return (error, false);
+        }
+        report.set("blocked_public_addresses", json!(public_addresses));
+        if let Err(error) = self.retry(deadline, || {
+            self.control.put_offer(self.session, &local_offer)
+        }) {
+            return (error, false);
         }
         let offer = loop {
-            match self.control.get_offer(self.session) {
+            match self.retry(deadline, || self.control.get_offer(self.session)) {
                 Ok(Some(offer)) => break offer,
                 Ok(None) => {}
-                Err(error) => return (error.to_string(), false),
+                Err(error) => return (error, false),
             }
             if let Some(reason) = self.leave_reason(&self.verdict().1) {
                 return (reason, false);
@@ -588,6 +651,11 @@ fn forward_original_path(config: &Config) -> PathBuf {
     config.status_file.with_file_name("ip_forward.original")
 }
 
+/// Agent가 터널 인터페이스를 만들었다는 표시. 이미 있던 인터페이스(다른 VPN일 수 있다)는 쓰지도 지우지도 않는다.
+fn interface_marker_path(config: &Config) -> PathBuf {
+    config.status_file.with_file_name("interface.created")
+}
+
 /// 필터와 NAT를 먼저, 전달은 맨 마지막에 켠다. 중간에 실패해도 필터 없는 전달이 남지 않는다.
 fn setup(config: &Config, private_key: &[u8; 32]) -> Result<(), String> {
     if let Some(directory) = config.status_file.parent() {
@@ -603,12 +671,24 @@ fn setup(config: &Config, private_key: &[u8; 32]) -> Result<(), String> {
             .map_err(|error| format!("{} 저장 실패: {error}", original.display()))?;
     }
     net::nft_apply(&ruleset(config))?;
+    let marker = interface_marker_path(config);
+    if !marker.exists() {
+        if net::interface_exists(&config.interface) {
+            return Err(format!(
+                "인터페이스 {}가 이미 있어 쓰지 않음(다른 VPN일 수 있음). 설정의 interface를 다른 이름으로",
+                config.interface
+            ));
+        }
+        fs::write(&marker, "")
+            .map_err(|error| format!("{} 저장 실패: {error}", marker.display()))?;
+    }
     let address = format!("{}/{}", config.tunnel_address, config.tunnel_prefix.length);
     net::wireguard_interface_up(&config.interface, private_key, config.listen_port, &address)?;
     net::set_ip_forward("1")
 }
 
 /// 종료할 때 Agent가 만든 것만 되돌린다. 하나가 실패해도 나머지는 계속한다.
+/// ip_forward는 시작 때 값으로 되돌린다. 그 사이 다른 프로그램이 켰다면 그것까지 끈다(알려진 한계).
 fn teardown(config: &Config) -> Result<(), String> {
     let original = forward_original_path(config);
     let mut errors = Vec::new();
@@ -622,8 +702,14 @@ fn teardown(config: &Config) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => errors.push(format!("{} 읽기 실패: {error}", original.display())),
     }
-    if let Err(error) = net::wireguard_delete(&config.interface) {
-        errors.push(error);
+    let marker = interface_marker_path(config);
+    if marker.exists() {
+        match net::wireguard_delete(&config.interface) {
+            Ok(()) => {
+                let _ = fs::remove_file(&marker);
+            }
+            Err(error) => errors.push(error),
+        }
     }
     if let Err(error) = net::nft_delete_table(NFT_TABLE) {
         errors.push(error);
@@ -706,6 +792,22 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
     Ok(())
 }
 
+/// 주 스레드가 panic해도 전달과 nft 표, 인터페이스를 남기지 않는다.
+struct TeardownOnPanic<'a> {
+    config: &'a Config,
+    armed: bool,
+}
+
+impl Drop for TeardownOnPanic<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(error) = teardown(self.config) {
+                eprintln!("homevpn agent: 정리 실패: {error}");
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<ExitCode, String> {
     let path =
         std::env::var("HOMEVPN_AGENT_CONFIG").unwrap_or_else(|_| "/etc/homevpn/agent.json".into());
@@ -720,7 +822,12 @@ pub fn run() -> Result<ExitCode, String> {
         &config.control_ca,
     )?);
     signals::install();
+    let mut guard = TeardownOnPanic {
+        config: &config,
+        armed: true,
+    };
     let result = setup(&config, &private_key).and_then(|()| serve(config.clone(), control));
+    guard.armed = false;
     let cleaned = teardown(&config);
     result?;
     cleaned?;
@@ -752,9 +859,9 @@ mod tests {
         let config = parse_config(&sample()).unwrap();
         assert_eq!(config.check_interval, Duration::from_secs(2));
         assert_eq!(config.unreachable_grace, Duration::from_secs(60));
-        assert_eq!(config.blocked_destinations[1].to_string(), "192.168.0.0/16");
+        assert_eq!(config.blocked_destinations[7].to_string(), "192.168.0.0/16");
         assert_eq!(
-            config.blocked_destinations[2].to_string(),
+            config.blocked_destinations[8].to_string(),
             "169.254.169.254/32"
         );
         assert_eq!(config.tunnel_prefix.to_string(), "10.99.0.0/24");
@@ -766,7 +873,11 @@ mod tests {
         assert!(broken(r#""wg0""#, r#""wg0\"; drop""#).is_err());
         assert!(broken(r#""cli""#, r#""../stats""#).is_err());
         assert!(broken(r#""10.99.0.1""#, r#""10.98.0.1""#).is_err());
-        assert!(broken(r#""10.0.0.0/8", "192.168.1.77/16", "169.254.169.254""#, "").is_err());
+        let without_extra = broken(r#""10.0.0.0/8", "192.168.1.77/16", "169.254.169.254""#, "");
+        assert_eq!(
+            without_extra.unwrap().blocked_destinations.len(),
+            ALWAYS_BLOCKED.len()
+        );
         assert!(broken("10.0.0.0/8", "10.0.0.0/33").is_err());
         assert!(broken(r#""status_file""#, r#""typo": 1, "status_file""#).is_err());
         assert!(broken(
@@ -784,11 +895,24 @@ mod tests {
             r#"iifname "wg0" ip saddr 10.99.0.1 ip daddr 10.99.0.2 tcp dport 8080 accept"#,
             r#"iifname "wg0" counter drop"#,
             r#"iifname "wg0" ip saddr != 10.99.0.1 drop"#,
-            "elements = { 10.0.0.0/8, 192.168.0.0/16, 169.254.169.254/32 }",
+            "auto-merge; elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 10.0.0.0/8, 192.168.0.0/16, 169.254.169.254/32 }",
             r#"iifname "wg0" oifname "eth0" masquerade"#,
         ] {
             assert!(rules.contains(line), "{line}");
         }
+    }
+
+    #[test]
+    fn finds_public_addresses_in_own_candidates() {
+        let candidates = [
+            "1 1 udp 2130706431 10.2.0.2 40000 typ host".to_string(),
+            "2 1 udp 1694498815 203.0.113.20 50000 typ srflx raddr 10.2.0.2 rport 40000".into(),
+            "3 1 udp 1694498815 203.0.113.20 50001 typ srflx raddr 10.2.0.3 rport 40001".into(),
+        ];
+        assert_eq!(
+            public_addresses(&candidates),
+            vec![Ipv4Addr::new(203, 0, 113, 20)]
+        );
     }
 
     #[test]
@@ -798,6 +922,7 @@ mod tests {
         assert!(allowed("203.0.113.10"));
         assert!(!allowed("10.2.0.1"));
         assert!(!allowed("192.168.200.1"));
+        assert!(!allowed("100.64.0.1"));
         assert!(!allowed("169.254.1.1"));
         assert!(!allowed("10.99.0.1"));
     }
