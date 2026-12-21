@@ -13,7 +13,6 @@
   "control_key": "/etc/homevpn/agent-control.key",
   "control_ca": "/etc/homevpn/ca.pem",
   "stun_server": "203.0.113.1:3478",
-  "egress_check": "198.51.100.80:80",
   "diagnostic_port": 8080,
   "status_file": "/var/lib/homevpn-agent/status.json"
 }

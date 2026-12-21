@@ -338,7 +338,7 @@ push 전에 분리된 맥락의 리뷰 에이전트로 브랜치 범위(`origin/
 
 - 제어 서버 API 변경 두 가지(위 표). 실서버 제어 서버를 이 버전으로 올려야 Home Agent가 동작한다.
 - Home Agent 실행: `HOMEVPN_AGENT_CONFIG=/etc/homevpn/agent.json homevpn agent`(root 필요: nft, 인터페이스, `ip_forward`). SIGTERM으로 끝내면 만든 것을 되돌린다. 상태는 `status_file`의 JSON.
-- 설정 항목: `peer`(클라이언트 기기 이름), `peer_public_key`(관리자가 확인한 클라이언트 WireGuard 공개키), `peer_tunnel_address`, `private_key_file`, `interface`(Agent가 새로 만들 이름. 이미 있는 이름은 거부), `tunnel_address`(주소/길이, 피어 주소가 그 대역 안), `listen_port`, `wan_interface`, `blocked_destinations`(늘 막는 대역에 더할 것. 집 LAN이 사설 대역이 아니면 여기에 적는다), `control_server`, `control_certificate`, `control_key`, `control_ca`, `stun_server`, `egress_check`, `diagnostic_port`, `status_file`, 선택 항목 `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60).
+- 설정 항목: `peer`(클라이언트 기기 이름), `peer_public_key`(관리자가 확인한 클라이언트 WireGuard 공개키), `peer_tunnel_address`, `private_key_file`, `interface`(Agent가 새로 만들 이름. 이미 있는 이름은 거부), `tunnel_address`(주소/길이, 피어 주소가 그 대역 안), `listen_port`, `wan_interface`, `blocked_destinations`(늘 막는 대역에 더할 것. 집 LAN이 사설 대역이 아니면 여기에 적는다), `control_server`, `control_certificate`, `control_key`, `control_ca`, `stun_server`, `diagnostic_port`, `status_file`, 선택 항목 `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60).
 - 기기 등록: home 역할로 등록하고(`control.admin approve <이름> home ...`), 클라이언트와 쌍을 승인한다(`pair`). 클라이언트를 폐기하면 2초 안팎에 터널이 끊긴다.
 - 막힌 시도 보기: `nft list table inet homevpn_agent`의 카운터.
 - 손으로 정리(Agent가 SIGKILL로 죽은 뒤): `nft delete table inet homevpn_agent`, `ip link del <interface>`, `sysctl -w net.ipv4.ip_forward=<상태 디렉터리의 ip_forward.original 값>`, 표시 파일 두 개(`ip_forward.original`, `interface.created`) 삭제.
@@ -599,7 +599,6 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 | 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
 | 실서버 STUN | 응답기 코드는 있음(`scripts/stun_responder.py`, [stun-results.md](stun-results.md)). 서버 설치와 UDP 3478 개방은 승인 대기 | 승인 뒤 설치(포팅 매뉴얼 6.10). 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
 | 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
-| Agent의 `egress_check` | 정해지지 않음 | 집 PC의 송신 IP를 IP 한 줄로 돌려주는 평문 HTTP 서버(`IPv4:포트`)가 필요하다. 서울 서버에 공개 엔드포인트를 둘지, 공용 서비스를 쓸지 결정 필요(사용자 결정) |
 | 외부 기기의 `reach_check` | 정해지지 않음 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. 권장: 애니캐스트로 운영되는 큰 공용 서비스의 443(사용자 결정) |
 | 외부 기기의 `dns` | 정해지지 않음 | 공용 DNS(집 LAN과 사설 대역은 Agent가 막는다) |
 | 집 PC 설정 값 | - | `wan_interface`(기본 경로의 dev), `interface`와 `listen_port`(겹치지 않게), `tunnel_address`. 이름·주소는 저장소에 적지 않는다 |
@@ -637,3 +636,62 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 
 - 코드: 병합 커밋을 `git revert -m 1 <병합 커밋>`.
 - 설치한 뒤: `sudo bash scripts/install-agent.sh --remove`. 스크립트 없이 하려면 [home-agent-install.md](home-agent-install.md)의 "손으로 정리"를 한다.
+
+## ⑤ 진단 포트가 STUN으로 얻은 집 주소를 돌려줌(Agent의 `egress_check` 삭제)
+
+### 결론
+
+- Agent의 진단 포트는 이제 별도의 평문 HTTP 확인 서버에 묻지 않는다. 이번 연결 시도에서 STUN으로 얻은 집의 공인 주소(srflx)를 돌려준다.
+- 그래서 Agent 설정의 `egress_check`를 없앴다. 실제 회선 시험에 서울 서버의 새 엔드포인트나 TCP 포트 개방이 필요 없다.
+- 클라이언트는 바꾸지 않았다. 지금처럼 연결 확인 때 진단 포트를 한 번 읽어 집 송신 IP로 기록한다.
+
+### 동작
+
+| 경우 | 진단 포트 응답 |
+|---|---|
+| 서로 다른 srflx가 하나 | 그 주소 |
+| srflx 없음(STUN 무응답, 집 PC가 공인 IP를 직접 가짐) | 공인 대역(사설, 루프백, 링크 로컬, CGNAT 100.64/10, 멀티캐스트 제외)의 host 주소가 하나면 그 주소 |
+| 그 밖(없음, 여러 개) | 502. 클라이언트는 "진단 포트 확인 실패"로 BLOCKED |
+
+- 주소는 시도마다 정하고, 시도가 끝나면 비운다. 상태 파일의 `home_address`로도 볼 수 있다.
+- 선택된 후보 쌍의 내 쪽은 쓰지 않는다. ICE가 srflx를 base(host)로 바꿔 보고해서, 실험망에서도 `host 10.2.0.2`로 나온다.
+
+### 검토(마스터 요청 4항목)
+
+1. **STUN 주소와 전달 트래픽의 송신 주소가 다를 수 있는가**
+   - 두 방식 모두 집 PC 자신이 보낸 흐름 하나를 관찰한다. 이전 방식은 TCP로 확인 서버에, 지금 방식은 UDP로 STUN 서버에 보낸다.
+   - 터널 트래픽의 masquerade도 같은 집 PC 주소에서 나간다.
+   - 공유기나 CGN이 같은 내부 주소를 같은 공인 주소로 묶으면 셋은 같다. RFC 4787의 paired 풀링이 권장 동작이고, CGN에는 RFC 6888이 이를 요구한다.
+   - 묶지 않는 NAT라면 어느 방식도 특정 전달 흐름의 송신 IP를 보장하지 않는다. srflx는 터널을 실은 바로 그 UDP 흐름의 주소다.
+   - 이 판단은 RFC 지식이고, 실제 회선에서는 측정하지 않았다.
+2. **srflx가 없을 때**: 위 표대로다. STUN이 답하지 않으면 ICE는 host 후보만으로 진행한다(`ice.rs`, 코드 확인).
+3. **연결 중 집 IP가 바뀌면**
+   - 진단 포트는 클라이언트의 연결 확인 때 한 번만 쓰인다. status는 핸드셰이크와 연결 프로세스만 본다(코드 확인).
+   - IP가 바뀌면 UDP 매핑이 깨져 ICE 동의 확인 실패로 끊긴다. 다시 연결하면 새 srflx를 얻는다. 이전 방식도 연결 때 한 번이라 차이가 없다.
+4. **크기**
+   - `agent.rs`에서 설정 항목과 HTTP 조회를 지우고, 주소 고르기 함수와 공유 상태를 더했다.
+   - 클라이언트와 의존성은 그대로다.
+   - 잃는 것은 집 PC 자신의 TCP 외부 연결 확인이다. 전달 경로의 TCP는 `reach_check`가 확인한다.
+
+### 검증
+
+- 단위 시험 `home_address_prefers_single_reflexive_then_single_public_host`: srflx 하나, 서로 다른 srflx 둘(거부), STUN 무응답에 공인 host 하나, 사설만, 공인 host 둘(거부).
+- `make lab-agent`:
+  - 진단 포트가 돌려준 주소(srflx 203.0.113.20)가, 클라이언트가 터널을 거쳐 확인 서버에서 본 송신 IP와 같다.
+  - 상태의 `home_address`가 진단 포트 응답과 같다.
+- 실행하지 않음: 502 경로의 실험망 판정.
+  - 이 실험망의 NAT(Linux masquerade)는 목적지마다 들어오는 것을 거른다. 그래서 Agent의 STUN을 막으면 ICE가 먼저 실패하고, 진단 포트까지 가지 않는다.
+  - 고르는 규칙은 단위 시험으로만 확인했다.
+
+### 매뉴얼에 넣을 내용(porting-manual.md의 Home Agent 절)
+
+- 748행 용어표의 "확인 서버" 행: Agent에 대한 설명을 지운다. 클라우드 출구의 `egress_check`만 남긴다.
+- 771행 설정 예시: `"egress_check": ...` 줄을 지운다(남아 있으면 Agent가 모르는 항목으로 거부한다).
+- 793행 설정표: `egress_check` 행을 지운다.
+- 811행 진단 포트: 이렇게 바꾼다. "피어 터널 주소에서 온 요청에만, 이번 연결 시도에서 STUN으로 얻은 집의 공인 주소(srflx, 없으면 공인 host 주소)를 본문 한 줄로 돌려준다. 고를 수 없으면 502이고, 클라이언트는 BLOCKED가 된다." 뒤 문장(전달 고장은 `reach_check`)은 그대로 둔다.
+
+### 되돌리는 방법
+
+- 병합 커밋을 `git revert -m 1 <병합 커밋>`.
+- 되돌린 Agent는 `egress_check`가 필수다. 설치한 집 PC의 `agent.json`에 확인 서버 주소를 다시 넣는다.
+

@@ -31,9 +31,10 @@ const NFT_TABLE: &str = "homevpn_agent";
 /// 다른 프로그램(nftables.service의 다시 읽기, `nft flush ruleset`)이 표를 지웠는지.
 /// 표 없이 전달을 켜 두면 터널에서 집 LAN과 호스트로 열리므로, 알아차리면 정리하고 실패로 끝낸다.
 static TABLE_LOST: AtomicBool = AtomicBool::new(false);
+/// 지금 연결 시도에서 STUN으로 얻은 집의 공인 주소. 진단 포트가 돌려준다. 시도가 끝나면 비운다.
+static HOME_ADDRESS: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 const DIAGNOSTIC_IO_TIMEOUT: Duration = Duration::from_secs(2);
-const EGRESS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// 거부된 동안의 조회 간격. 2초마다 물으면 서버에 거부 로그가 하루 4만 줄 넘게 쌓인다.
 const REJECTED_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// 설정과 무관하게 늘 막는 대역: 사설망, 링크 로컬(클라우드 메타데이터 포함), CGNAT, 멀티캐스트.
@@ -112,7 +113,6 @@ struct RawConfig {
     control_key: PathBuf,
     control_ca: PathBuf,
     stun_server: String,
-    egress_check: String,
     diagnostic_port: u16,
     status_file: PathBuf,
     #[serde(default = "default_connect_timeout")]
@@ -146,8 +146,6 @@ struct Config {
     control_key: PathBuf,
     control_ca: PathBuf,
     stun_server: SocketAddrV4,
-    /// 접속자의 출발지 IP를 본문으로 돌려주는 HTTP 서버. 클라이언트도 터널을 거쳐 같은 곳에 묻는다.
-    egress_check: SocketAddrV4,
     diagnostic_port: u16,
     status_file: PathBuf,
     connect_timeout: Duration,
@@ -221,7 +219,6 @@ fn parse_config(text: &str) -> Result<Config, String> {
         control_key: raw.control_key,
         control_ca: raw.control_ca,
         stun_server: socket_address("stun_server", &raw.stun_server)?,
-        egress_check: socket_address("egress_check", &raw.egress_check)?,
         diagnostic_port: raw.diagnostic_port,
         status_file: raw.status_file,
         connect_timeout: seconds("connect_timeout_seconds", raw.connect_timeout_seconds)?,
@@ -305,6 +302,37 @@ fn public_addresses(candidates: &[String]) -> Vec<Ipv4Addr> {
     addresses.sort();
     addresses.dedup();
     addresses
+}
+
+/// 진단 포트가 알려 줄 집의 공인 주소. srflx가 하나면 그것, 없으면(STUN 무응답, 집 PC가 공인 IP를 직접 가짐)
+/// 공인 대역의 host 주소가 하나일 때 그것. 여러 개라 고를 수 없으면 None(클라이언트는 BLOCKED).
+fn home_address(candidates: &[String]) -> Option<Ipv4Addr> {
+    let only = |addresses: Vec<Ipv4Addr>| (addresses.len() == 1).then(|| addresses[0]);
+    let reflexive = public_addresses(candidates);
+    if !reflexive.is_empty() {
+        return only(reflexive);
+    }
+    let mut hosts: Vec<Ipv4Addr> = candidates
+        .iter()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            (fields.get(7) == Some(&"host"))
+                .then(|| fields.get(4)?.parse().ok())
+                .flatten()
+        })
+        .filter(|address: &Ipv4Addr| {
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.is_broadcast()
+                || Prefix::parse("100.64.0.0/10").is_ok_and(|shared| shared.contains(*address)))
+        })
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    only(hosts)
 }
 
 fn unix_now() -> f64 {
@@ -400,20 +428,20 @@ fn monitor(control: Arc<ControlClient>, config: Arc<Config>, check: Arc<Mutex<Ch
     }
 }
 
-/// 진단 포트: 승인된 피어의 터널 주소에서 온 요청에만, Agent가 지금 확인 서버에 물은 송신 IP를 돌려준다.
-/// 응답 형식은 확인 서버와 같다(본문이 IP 한 줄). 다른 일은 하지 않는다.
-fn serve_diagnostic(listener: TcpListener, peer: Ipv4Addr, check: SocketAddrV4) {
+/// 진단 포트: 승인된 피어의 터널 주소에서 온 요청에만, 이번 연결 시도에서 STUN으로 얻은 집의 공인 주소를 돌려준다.
+/// 응답 형식은 송신 IP 확인 서버와 같다(본문이 IP 한 줄). 다른 일은 하지 않는다.
+fn serve_diagnostic(listener: TcpListener, peer: Ipv4Addr) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         // nft가 먼저 거르지만 규칙이 빠졌을 때도 피어 주소만 받는다.
         if stream.peer_addr().map(|address| address.ip()).ok() != Some(IpAddr::V4(peer)) {
             continue;
         }
-        let _ = answer_diagnostic(&mut stream, check);
+        let _ = answer_diagnostic(&mut stream);
     }
 }
 
-fn answer_diagnostic(stream: &mut TcpStream, check: SocketAddrV4) -> std::io::Result<()> {
+fn answer_diagnostic(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(DIAGNOSTIC_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(DIAGNOSTIC_IO_TIMEOUT))?;
     // 요청 머리를 끝까지 읽되(최대 2KiB) 내용은 보지 않는다.
@@ -426,15 +454,16 @@ fn answer_diagnostic(stream: &mut TcpStream, check: SocketAddrV4) -> std::io::Re
         }
         request.extend_from_slice(&buffer[..count]);
     }
-    let response = match net::egress_ip_at(check, EGRESS_CHECK_TIMEOUT) {
-        Ok(address) => {
+    let address = *HOME_ADDRESS.lock().expect("집 주소 잠금");
+    let response = match address {
+        Some(address) => {
             let body = format!("{address}\n");
             format!(
                 "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         }
-        Err(_) => "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".into(),
+        None => "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".into(),
     };
     stream.write_all(response.as_bytes())
 }
@@ -556,6 +585,9 @@ impl Attempt<'_> {
             return (error, false);
         }
         report.set("blocked_public_addresses", json!(public_addresses));
+        let address = home_address(&local_offer.candidates);
+        *HOME_ADDRESS.lock().expect("집 주소 잠금") = address;
+        report.set("home_address", json!(address));
         if let Err(error) = self.retry(deadline, || {
             self.control.put_offer(self.session, &local_offer)
         }) {
@@ -763,8 +795,8 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
         std::thread::spawn(move || monitor(control, config, check));
     }
     {
-        let (peer, egress_check) = (config.peer_tunnel_address, config.egress_check);
-        std::thread::spawn(move || serve_diagnostic(listener, peer, egress_check));
+        let peer = config.peer_tunnel_address;
+        std::thread::spawn(move || serve_diagnostic(listener, peer));
     }
     let mut report = Report {
         path: config.status_file.clone(),
@@ -801,6 +833,7 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
                     session: &session,
                 };
                 let (reason, connected) = attempt.run(&mut report);
+                *HOME_ADDRESS.lock().expect("집 주소 잠금") = None;
                 // 피어를 지우면 터널 키가 사라진다. 그 뒤 클라이언트의 데이터그램은 복호화되지 않는다.
                 if let Err(error) = net::wireguard_clear_peers(&config.interface) {
                     eprintln!("homevpn agent: {error}");
@@ -913,7 +946,7 @@ mod tests {
   "listen_port": 51820, "wan_interface": "eth0",
   "blocked_destinations": ["10.0.0.0/8", "192.168.1.77/16", "169.254.169.254"],
   "control_server": "203.0.113.1:8443", "control_certificate": "c", "control_key": "k", "control_ca": "a",
-  "stun_server": "203.0.113.1:3478", "egress_check": "203.0.113.80:80", "diagnostic_port": 8080,
+  "stun_server": "203.0.113.1:3478", "diagnostic_port": 8080,
   "status_file": "/run/agent/status.json"
 }}"#
         )
@@ -996,6 +1029,37 @@ mod tests {
         ] {
             assert!(rules.contains(line), "{line}");
         }
+    }
+
+    #[test]
+    fn home_address_prefers_single_reflexive_then_single_public_host() {
+        let host = |address: &str| format!("1 1 udp 2130706431 {address} 40000 typ host");
+        let reflexive = |address: &str| {
+            format!("2 1 udp 1694498815 {address} 50000 typ srflx raddr 10.2.0.2 rport 40000")
+        };
+        let public = Ipv4Addr::new(203, 0, 113, 20);
+        assert_eq!(
+            home_address(&[
+                host("10.2.0.2"),
+                reflexive("203.0.113.20"),
+                reflexive("203.0.113.20")
+            ]),
+            Some(public)
+        );
+        assert_eq!(
+            home_address(&[reflexive("203.0.113.20"), reflexive("198.51.100.7")]),
+            None
+        );
+        // STUN 무응답: 공인 IP를 직접 가진 집 PC
+        assert_eq!(
+            home_address(&[host("203.0.113.20"), host("10.2.0.2"), host("100.64.0.5")]),
+            Some(public)
+        );
+        assert_eq!(home_address(&[host("10.2.0.2"), host("192.168.0.9")]), None);
+        assert_eq!(
+            home_address(&[host("203.0.113.20"), host("198.51.100.7")]),
+            None
+        );
     }
 
     #[test]

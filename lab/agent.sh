@@ -36,7 +36,7 @@ cat > $R/agent.json << EOF
  "blocked_destinations": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
  "control_server": "$SERVER:$CONTROL_PORT", "control_certificate": "$R/home-control.pem",
  "control_key": "$R/home-control.key", "control_ca": "$C/ca.pem",
- "stun_server": "$SERVER:3478", "egress_check": "$CHECK:80", "diagnostic_port": 8080,
+ "stun_server": "$SERVER:3478", "diagnostic_port": 8080,
  "status_file": "$R/agent/status.json", "connect_timeout_seconds": $TIMEOUT,
  "control_unreachable_grace_seconds": $GRACE}
 EOF
@@ -152,8 +152,9 @@ check "터널 ping 100개 모두 응답" sh -c "ip netns exec cli ping -q -c 100
 seen=$(egress)
 check "송신 IP: 터널을 거친 확인 서버 응답이 집 NAT 주소(203.0.113.20)" test "$seen" = 203.0.113.20
 reported=$(diagnostic)
-check "진단 포트: Agent가 같은 확인 서버에서 본 주소를 돌려주고 클라이언트가 본 주소와 같음" test -n "$reported" -a "$reported" = "$seen"
-note "확인 서버가 본 주소: 클라이언트(터널) $seen, Agent 진단 포트 $reported"
+check "진단 포트: Agent가 STUN으로 얻은 집 주소(srflx)를 돌려주고, 터널을 거친 확인 서버가 본 송신 IP와 같음" test -n "$reported" -a "$reported" = "$seen"
+check "Agent 상태의 home_address가 진단 포트 응답과 같음" test "$(field $R/agent/status.json 's["home_address"]')" = "$reported"
+note "송신 IP: 확인 서버가 본 클라이언트(터널) $seen, Agent 진단 포트(srflx) $reported"
 blocked_before=$(agent_counter "@blocked_destinations")
 lines() { cat $R/router-admin.log $R/lanhost.log $R/home-ssh.log 2> /dev/null | wc -l; }
 lines_before=$(lines)

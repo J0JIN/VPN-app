@@ -76,7 +76,6 @@ sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward �
 | `wan_interface` | 집 PC가 공유기로 나가는 인터페이스(`ip route show default`의 dev). 기본 경로가 다른 인터페이스(와이파이 등)로 바뀌면 전달이 끊긴다 |
 | `blocked_destinations` | 늘 막는 대역(사설, 링크 로컬, CGNAT, 멀티캐스트)에 더할 것. 집 LAN이 사설 대역이면 비워 둔다 |
 | `control_*`, `stun_server` | 실서버 제어 서버와 STUN |
-| `egress_check` | 집 PC의 송신 IP를 IP 한 줄로 돌려주는 HTTP 확인 서버(`IPv4:포트`) |
 | `diagnostic_port` | 외부 기기 설정의 `diagnostic_port`와 같게 |
 | `status_file` | `/var/lib/homevpn-agent/status.json`. 유닛에서 쓸 수 있는 곳은 이 상태 디렉터리뿐이다(`ProtectSystem=strict`). `agent check`는 이것을 확인하지 않는다 |
 | 선택 | `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60) |
