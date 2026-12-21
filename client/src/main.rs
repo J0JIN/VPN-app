@@ -7,12 +7,14 @@
 //! 설정 파일은 HOMEVPN_CONFIG(기본 /etc/homevpn/config.json)에서 읽는다.
 //! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
+mod agent;
 mod config;
 mod control;
 mod ice;
 mod net;
 mod peer;
 mod plan;
+mod signals;
 
 use config::{Config, Exit};
 use plan::{Event, Saved, State};
@@ -365,6 +367,8 @@ fn main() -> ExitCode {
             ["connect", name] => connect(&load_config()?, name),
             // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
             ["peer", rest @ ..] => peer::run(rest),
+            // 집 PC의 Home Agent. 설정은 HOMEVPN_AGENT_CONFIG(기본 /etc/homevpn/agent.json).
+            ["agent"] => agent::run(),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),
