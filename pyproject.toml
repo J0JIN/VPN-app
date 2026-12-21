@@ -1,0 +1,9 @@
+[project]
+name = "homevpn"
+version = "0.0.0"
+description = "개인용 VPN. 현재는 M0 실험 코드만 있다."
+requires-python = ">=3.9"
+dependencies = [
+    "aioice==0.10.2",
+    "pyroute2==0.9.8",
+]
