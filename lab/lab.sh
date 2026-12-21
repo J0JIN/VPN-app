@@ -129,7 +129,9 @@ for n in cli home; do  # 실행할 때마다 새 키를 만든다
   ip -n $n link add wg0 type wireguard
 done
 printf '{"cli": "%s", "home": "%s"}' "$(cat $R/cli.pub)" "$(cat $R/home.pub)" > $R/peers.json
-if [ "$MODE" = control ]; then . lab/control.sh; fi  # M2: 후보 교환을 제어 서버로
+# M2: 후보 교환을 제어 서버로. Rust 피어(HV_PEER=rust)는 제어 서버로만 교환하므로 모든 모드에서 띄운다.
+RUST_PEER=; [ "${HV_PEER:-}" = rust ] && RUST_PEER=1
+if [ "$MODE" = control ] || [ -n "$RUST_PEER" ]; then . lab/control.sh; fi
 
 if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마다 다시 띄워야 해서 measure.py가 직접 띄운다
   set +e
@@ -147,10 +149,12 @@ for i in $(seq 50); do
 done
 
 peer() { # peer <이름> <상대> <내 터널 IP> <상대 터널 IP> [추가 인자]
-  ip netns exec $1 "$PY" -m lab.peer --name $1 --peer $2 --server $SERVER \
+  local command=("$PY" -m lab.peer)
+  if [ -n "$RUST_PEER" ]; then command=("$PWD/client/target/release/homevpn" peer); fi
+  ip netns exec $1 "${command[@]}" --name $1 --peer $2 --server $SERVER \
     --key $R/$1.key --pubkey "$(cat $R/$1.pub)" --peer-pubkey "$(cat $R/$2.pub)" \
     --wg-addr $3/24 --peer-ip $4 --timeout $TIMEOUT --status $R/$1.json ${5:-} \
-    $(if [ "$MODE" = control ]; then control_args $1; fi) 2> $R/$1.log &
+    $(if [ "$MODE" = control ] || [ -n "$RUST_PEER" ]; then control_args $1; fi) 2> $R/$1.log &
 }
 start=$(date +%s.%N)
 peer cli home 10.99.0.1 10.99.0.2 --controlling; cli_pid=$!
@@ -186,7 +190,7 @@ kill -TERM $cli_pid $home_pid
 (sleep 5; kill -KILL $cli_pid $home_pid 2> /dev/null) &
 wait $cli_pid $home_pid
 
-"$PY" -m lab.judge "$MODE" $R "$TIMEOUT" ".lab/results/$MODE-$(date +%Y%m%dT%H%M%S).json"
+HV_PEER=${HV_PEER:-} "$PY" -m lab.judge "$MODE" $R "$TIMEOUT" ".lab/results/$MODE-$(date +%Y%m%dT%H%M%S).json"
 rc=$?
 if [ $rc -ne 0 ]; then tail -n 20 $R/*.log; fi
 exit $rc

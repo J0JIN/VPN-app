@@ -51,3 +51,11 @@ lab-clean:
 .PHONY: lab-control
 lab-control: .venv
 	@for i in 1 2 3; do echo "== lab-control $$i/3 =="; bash lab/lab.sh control || exit 1; done
+
+# M2 집 직접 연결 ①: lab/peer.py 대신 Rust 피어(homevpn peer, 어댑터 포함)로 같은 판정을 돌린다. 후보 교환은 제어 서버로만 한다.
+.PHONY: lab-rust
+lab-rust: .venv client/target/release/homevpn
+	@HV_PEER=rust bash lab/lab.sh fixed
+	@for i in 1 2 3; do echo "== lab-rust control $$i/3 =="; HV_PEER=rust bash lab/lab.sh control || exit 1; done
+	@HV_PEER=rust bash lab/lab.sh blocked
+

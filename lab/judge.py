@@ -1,5 +1,6 @@
 """실험 한 회의 관측값을 모아 합격 여부를 판정하고 JSON으로 남긴다."""
 import json
+import os
 import re
 import sys
 
@@ -23,6 +24,13 @@ def ping(path):
         "received": int(sent.group(2)) if sent else 0,
         "rtt_ms": dict(zip(("min", "avg", "max", "mdev"), map(float, rtt.groups()))) if rtt else None,
     }
+
+
+def control_log(run):
+    try:
+        return open(f"{run}/control.log").read()
+    except OSError:
+        return ""
 
 
 def control_checks(run, test_server_puts):
@@ -93,6 +101,9 @@ def main(mode, run, timeout, out):
             "터널 내부 응답 없음": pings["cli_to_home"]["received"] == 0 and pings["home_to_cli"]["received"] == 0,
             "제어 서버에는 양쪽 모두 도달": puts.get("cli", 0) >= 1 and puts.get("home", 0) >= 1,
         }
+        if os.environ.get("HV_PEER") == "rust":  # Rust 피어는 후보를 제어 서버에만 올린다
+            checks["제어 서버에는 양쪽 모두 도달"] = all(
+                re.search(rf"device={name} op=put_offer .*status=200", control_log(run)) for name in ("cli", "home"))
     result = {
         "mode": mode, "pass": all(checks.values()), "checks": checks, "timeout_seconds": float(timeout),
         "settle_seconds": settle, "ping": pings, "server": server, "cli": cli, "home": home,
