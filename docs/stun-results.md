@@ -77,13 +77,6 @@ Lightsail 방화벽의 UDP 3478도 닫는다. 응답기는 데이터를 남기�
 - `homevpn peer`(실험용 피어): 별도 STUN 설정이 없다. `--server` 주소의 3478 고정이다(`client/src/peer.rs`의 `STUN_PORT`). 실서버에서는 `--server`가 STUN 서버를 가리켜야 한다.
 - 노트북 쪽 `connect home`: 설정의 `stun_server`가 있다(`client/src/home.rs`, `lab/home.sh`). 킬 스위치가 이 주소로 가는 STUN만 허용한다.
 
-## 매뉴얼에 넣을 내용
+## 매뉴얼
 
-- `docs/porting-manual.md`
-  - 서버 구성에 STUN 응답기(`homevpn-stun.service`, UDP 3478, nft 표 `inet homevpn_stun`)를 넣는다.
-  - 열린 포트 목록에 UDP 3478(모든 IPv4)을 넣는다.
-  - 설치, 갱신, 되돌리기는 위 절을 옮긴다.
-  - "실서버용 STUN 서버: 아직 없다"는 설치 뒤 지운다.
-  - 용어표의 STUN 서버 행에 실서버는 `scripts/stun_responder.py`라고 적는다.
-- `docs/usage.md`: Home Agent 설정과 `connect home` 설정의 `stun_server`에 서울 서버의 공인 IP와 3478을 넣는다. 설치 뒤 "실서버용 STUN 서버가 아직 없다"를 지운다.
-- 점검: `systemctl is-active homevpn-stun`, `sudo nft list table inet homevpn_stun`(counter가 출발지별 제한으로 버린 수). 표가 없으면 누가 `nftables.service`를 시작해 ruleset이 비워진 것이다(`PartOf`는 start를 전파하지 않는다). `sudo systemctl reload homevpn-stun`으로 다시 건다.
+구성, 반사 공격 방지, 설치·갱신, 점검, 되돌리기는 [porting-manual.md](porting-manual.md) 6.10으로, 포트는 2장, `make lab-stun`은 3장, `stun_server` 설정은 [usage.md](usage.md)의 "설정 파일"로 옮겼다.
