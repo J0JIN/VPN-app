@@ -213,7 +213,7 @@ push 전 분리된 맥락의 리뷰(2회)에서 나온 지적 가운데 반영�
 
 ## 실서버(AWS Lightsail 서울)
 
-실행일: 2026-12-21~22(KST). 배포 절차는 아래 "이식 매뉴얼 4장에 넣을 내용". 주소와 키는 적지 않는다.
+실행일: 2026-12-21~22(KST). 배포 절차는 [porting-manual.md](porting-manual.md) 4장. 주소와 키는 적지 않는다.
 
 ### 구성
 
@@ -290,41 +290,11 @@ MTU: 터널(1420)에서 DF 1420바이트 ICMP가 게이트웨이 터널 주소�
 
 ### 서버에서 한 변경과 되돌리는 명령
 
-아래 "이식 매뉴얼 4장에 넣을 내용"의 되돌리기와 같다. 바꾼 것: `python3-pyroute2` 설치(apt), `/etc/homevpn-gateway/`(키, 설정), `/usr/local/lib/homevpn-gateway/gateway.sh`, `/etc/systemd/system/homevpn-gateway.service`(enabled), `/var/lib/homevpn-gateway/`(ip_forward 원래 값 0), 실행 중인 wg0·nft 표·ip_forward=1. sshd, 사용자, ufw, Lightsail 방화벽은 바꾸지 않았다.
+되돌리는 명령은 [porting-manual.md](porting-manual.md) 4.10에 있다. 바꾼 것: `python3-pyroute2` 설치(apt), `/etc/homevpn-gateway/`(키, 설정), `/usr/local/lib/homevpn-gateway/gateway.sh`, `/etc/systemd/system/homevpn-gateway.service`(enabled), `/var/lib/homevpn-gateway/`(ip_forward 원래 값 0), 실행 중인 wg0·nft 표·ip_forward=1. sshd, 사용자, ufw, Lightsail 방화벽은 바꾸지 않았다.
 
-### 이식 매뉴얼 4장에 넣을 내용
+### 배포 절차
 
-`docs/porting-manual.md` 4장(다른 세션이 고친다)에 넣을 내용이다. 절 번호는 그 문서 기준. `<서버>`는 SSH 접속 대상, `<공인 IPv4>`는 고정 IP.
-
-- **4.1 인스턴스와 방화벽 → [실서버 실행 확인]**: Lightsail 방화벽은 UDP 51820(모든 IPv4), TCP 22(관리 주소만). ping은 막혀 있어도 된다(터널 확인 ping은 터널 안이다). 바깥 인터페이스 `ens5`, MTU 9001, 커널 WireGuard 모듈 있음, `wg` 명령 없음, ufw 꺼짐, `nftables.service` 꺼짐(켜져 있어도 유닛이 `After`·`PartOf`로 따라간다).
-- **4.2 키 생성 → [실서버 실행 확인]**: 지금 문서의 명령 그대로 썼다(`/etc/homevpn-gateway` 0700, 키 0600, root). 개인키는 서버 밖으로 내보내지 않는다.
-- **4.3 pyroute2 → [실서버 실행 확인]**: `sudo apt-get install -y python3-pyroute2`(Ubuntu 24.04에서 0.7.11). `gateway.sh`의 `WireGuard().set(...)` 호출이 그대로 동작했다. `PYTHON=/usr/bin/python3`.
-- **4.4 설정 파일**: `scripts/gateway.conf.example`을 `/etc/homevpn-gateway/gateway.conf`(root, 0600)로 복사해 채운다. 스크립트는 `/usr/local/lib/homevpn-gateway/gateway.sh`(root, 0755)에 둔다(유닛이 이 경로를 쓴다). `BLOCKED_DESTINATIONS`에 `<공인 IPv4>/32`를 빼먹고 자리표시자를 그대로 두면 nft 문법 오류로 전달을 켜기 전에 멈춘다.
-- **4.5 올리기 → [실서버 실행 확인]**: 처음 올릴 때는 SSH가 끊길 때를 대비해 자동 `down`을 먼저 예약한다.
-  ```
-  sudo systemd-run --unit=homevpn-gateway-failsafe --on-active=5min \
-    /usr/local/lib/homevpn-gateway/gateway.sh down /etc/homevpn-gateway/gateway.conf
-  sudo /usr/local/lib/homevpn-gateway/gateway.sh up /etc/homevpn-gateway/gateway.conf
-  # 새 터미널에서 SSH가 되는지 확인한 뒤
-  sudo systemctl stop homevpn-gateway-failsafe.timer
-  ```
-  SSH가 돌아오지 않으면 5분을 기다리거나 Lightsail 브라우저 SSH에서 `gateway.sh down`. 확인 명령에 `nft list table inet homevpn_gateway`의 차단 대역 규칙 `counter`(터널에서 막힌 패킷 수)를 더한다.
-- **4.6 되돌리기**: 유닛을 쓰면 `sudo systemctl disable --now homevpn-gateway`가 `down`을 부른다. 서버에서 모두 지우려면
-  ```
-  sudo systemctl disable --now homevpn-gateway
-  sudo rm /etc/systemd/system/homevpn-gateway.service && sudo systemctl daemon-reload
-  sudo rm -r /usr/local/lib/homevpn-gateway /var/lib/homevpn-gateway
-  sudo rm -r /etc/homevpn-gateway        # 게이트웨이 키도 지워진다. 다시 만들면 모든 기기 설정을 바꿔야 한다
-  sudo apt-get remove -y python3-pyroute2
-  ```
-- **4.7 재부팅 뒤 유지 → [실서버 실행 확인: 재부팅 1회]**:
-  ```
-  sudo install -m 644 scripts/homevpn-gateway.service /etc/systemd/system/
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now homevpn-gateway
-  ```
-  oneshot 유닛이 부팅 때 `gateway.sh up`, 멈출 때 `down`을 부른다. 필터 → 터널 → `ip_forward` 순서는 스크립트 안에서 지키고, 부팅 기본값이 `ip_forward=0`이라 유닛 전에는 전달이 없다. `up`이 중간에 실패하면 유닛은 failed로 남고 `ip_forward`는 켜지지 않는다(닫힌 쪽). 그때 남은 wg0·nft 표는 `ExecStop`이 돌지 않으므로 원인을 고친 뒤 `systemctl restart homevpn-gateway`로 정리된다. `nftables.service`를 재시작하면 유닛도 따라 다시 올라간다(`PartOf`). 손으로 `nft flush ruleset`을 했으면 필터만 사라지고 wg0와 `ip_forward=1`이 남으므로 바로 `systemctl restart homevpn-gateway`를 부른다.
-- **9장 폐기 절차(서울 출구)**: 제어 서버에서 기기를 폐기해도 게이트웨이의 `PEERS`는 바뀌지 않는다(자동화하지 않았다). 서울 출구에서도 막으려면 `/etc/homevpn-gateway/gateway.conf`의 `PEERS`에서 그 기기의 공개키 항목을 지우고 `sudo systemctl restart homevpn-gateway`. 인터페이스를 다시 만들어 남은 피어만 두므로 폐기한 기기의 핸드셰이크는 거부되고, 다른 기기는 잠깐 끊겼다가 다시 붙는다. 실서버에서 확인했다(위 "게이트웨이 스크립트"의 폐기).
+서버 설치, 재부팅 뒤 유지, 운영 중 확인, 폐기, 되돌리기 절차는 [porting-manual.md](porting-manual.md)의 4장과 9장으로 옮겼다. 이 절의 관측값이 그 절차를 실행한 결과다.
 
 ### 실제 기기 시험 전에 남은 일
 
