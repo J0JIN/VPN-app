@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `5a7f5b8`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `d45071c`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -13,7 +13,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
-| 집 출구(`connect home`) | 준비 중 | 클라이언트의 `homevpn connect home`은 다음 PR이라 아직 쓸 수 없다 |
+| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 코드만 있고 서버에 설치하지 않았다(사용자 승인 대기). 실제 집 PC에도 아직 설치하지 않았다 |
 | Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊는 것을 검증했다(`make lab-agent` 3회). 실제 집 PC에는 아직 설치하지 않았다. 설치와 설정은 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
@@ -37,18 +37,37 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
       "tunnel_check_ip": "10.66.0.1",
       "dns": ["<공용 DNS IPv4>"],
       "egress_check": "10.66.0.1:8080",
-      "expected_egress_ip": "<게이트웨이 공인 IPv4>"
+      "expected_egress_ip": "<게이트웨이 공인 IPv4>",
+      "reach_check": "<바깥 대상 IPv4>:443"
+    }
+  },
+  "homes": {
+    "home": {
+      "peer": "<Home Agent 기기 이름>",
+      "public_key": "<Home Agent WireGuard 공개키>",
+      "tunnel_address": "10.99.0.1/32",
+      "tunnel_check_ip": "10.99.0.2",
+      "diagnostic_port": 8080,
+      "dns": ["<공용 DNS IPv4>"],
+      "reach_check": "<바깥 대상 IPv4>:443",
+      "control_server": "<제어 서버 IPv4>:8443",
+      "control_certificate": "/etc/homevpn/control/device.pem",
+      "control_key": "/etc/homevpn/control/device.key",
+      "control_ca": "/etc/homevpn/control/ca.pem",
+      "stun_server": "<STUN 서버 IPv4>:3478"
     }
   }
 }
 ```
 
+`exits`와 `homes`의 이름은 출구 이름이다(`connect <이름>`). 둘에 같은 이름이 있으면 거부한다. `homes`는 넣지 않아도 된다. 둘 다 비면 거부한다.
+
 | 항목 | 뜻 | 형식과 검사 |
 |---|---|---|
 | `private_key_file` | 이 기기의 WireGuard 개인키 파일 | base64 32바이트 한 줄. 차단표를 건 뒤에 읽는다 |
 | `state_dir` | 상태 파일(`state.json`)과 DNS 원본(`resolv.conf.original`)을 두는 디렉터리 | 필수. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`). 앱이 0700으로 만든다 |
-| `connect_timeout_seconds` | 핸드셰이크, 터널 응답, 송신 IP 확인을 모두 마쳐야 하는 시간(초) | 1 이상 |
-| `exits` | 출구 이름 → 출구 설정. 이름은 자유(코드에 없다) | 비어 있으면 거부 |
+| `connect_timeout_seconds` | 핸드셰이크, 터널 응답, 송신 IP 확인, 전달 확인을 모두 마쳐야 하는 시간(초). 집 출구는 후보 교환과 ICE도 이 안에 | 1 이상 |
+| `exits` | 클라우드 출구 이름 → 출구 설정. 이름은 자유(코드에 없다) | `homes`도 비어 있으면 거부 |
 | `endpoint` | 게이트웨이의 WireGuard 주소 | `IPv4:포트`. 도메인과 IPv6는 받지 않는다(터널 전에 DNS를 쓰지 않으려고) |
 | `public_key` | 게이트웨이의 WireGuard 공개키 | base64 32바이트 |
 | `tunnel_address` | 이 기기의 터널 주소 | `IPv4/길이`. 게이트웨이 `PEERS`에 적은 주소와 같아야 한다 |
@@ -56,26 +75,52 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `dns` | 연결 중 `/etc/resolv.conf`에 쓸 DNS 서버 | IPv4 1개 이상. 터널 안으로 질의한다. 사설 대역은 게이트웨이가 막으므로 공용 DNS를 쓴다 |
 | `egress_check` | 송신 IP를 HTTP 본문으로 돌려주는 확인 서버 | `IPv4:포트`. 게이트웨이의 확인 엔드포인트(`10.66.0.1:8080`)나 공용 확인 서비스(아래 참고) |
 | `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
+| `reach_check` | 선택. 연결 전에 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(전달 확인, 아래) | `IPv4:포트`. 없으면 확인을 건너뛰고 `전달 확인 생략(reach_check 없음)`을 기록한다. **넣기를 권한다** |
+
+`homes.<이름>`(집 출구, Linux 전용):
+
+| 항목 | 뜻 | 형식과 검사 |
+|---|---|---|
+| `peer` | 제어 서버에 등록된 Home Agent의 기기 이름 | 영문, 숫자, `_.-` 1~64자 |
+| `public_key` | Home Agent의 WireGuard 공개키(관리자가 확인한 값). 제어 서버가 다른 값을 주면 연결하지 않는다 | base64 32바이트 |
+| `tunnel_address` | 이 기기의 터널 주소. Agent 설정의 `peer_tunnel_address`와 같은 주소 | `IPv4/길이` |
+| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트에 쓴다 | IPv4 |
+| `diagnostic_port` | Agent의 진단 포트(Agent 설정과 같게) | 포트 |
+| `dns` | 연결 중 쓸 DNS | IPv4 1개 이상. 집 LAN과 사설 대역은 Agent가 막으므로 공용 DNS |
+| `reach_check` | **필수.** 전달 확인 대상 | `IPv4:포트`. 기본값은 없다 |
+| `control_server` | 제어 서버 | `IPv4:포트` |
+| `control_certificate`, `control_key`, `control_ca` | 이 기기의 제어 서버용 인증서·키, 사설 CA 인증서 | PEM 경로 |
+| `stun_server` | STUN 서버 | `IPv4:포트`. 실서버는 `<서울 서버 공인 IPv4>:3478`(STUN 응답기). 응답기는 코드만 있고 서버에 아직 설치하지 않았다(승인 대기). 차단표가 이 주소로 가는 STUN만 허용한다 |
 
 - 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다.
 - 게이트웨이의 **공인** IP를 확인 서버로 쓰면 항상 BLOCKED가 된다. 게이트웨이 공인 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다. 터널 주소(`10.66.0.1`)는 터널 안으로 가므로 괜찮다.
 
-`egress_check`에 넣을 수 있는 것은 둘이다. **어느 쪽을 기본으로 할지는 사용자 결정을 기다리고 있다.**
+**송신 IP 확인의 권장 구성(사용자 결정, 2026-12-22): 출구의 터널 안 엔드포인트 + 전달 확인.** 클라우드 출구는 `egress_check`를 게이트웨이 엔드포인트(`"10.66.0.1:8080"`)로 두고 `reach_check`를 넣는다. 집 출구는 Agent 진단 포트가 같은 역할을 하고 `reach_check`가 필수다. 엔드포인트는 "연결한 출구가 기대한 출구다"를, 전달 확인은 "내 트래픽이 그 출구에서 실제로 밖으로 나간다"를 확인한다.
+
+`egress_check`에 넣을 수 있는 것은 둘이다. 비교는 아래와 같다. 엔드포인트의 약점(전달 고장)은 `reach_check`가 메운다.
 
 | 방식 | 값 | 확인하는 것 | 확인하지 못하는 것과 제약 |
 |---|---|---|---|
 | 게이트웨이의 확인 엔드포인트 | `"10.66.0.1:8080"` | 연결한 게이트웨이(피어 인증으로 확인)가 아는 자기 송신 공인 IP가 `expected_egress_ip`와 같다. 다른 서버를 잘못 넣었거나 고정 IP가 바뀐 경우를 잡는다. 터널 안이라 구간 위조가 안 된다 | **내 트래픽이 실제로 전달되어 그 주소로 나가는지는 확인하지 못한다.** 게이트웨이의 전달이 고장 나면(`ip_forward` 꺼짐, forward 규칙) CONNECTED인데 통신이 안 될 수 있다. 이때도 평문으로 새지는 않는다(차단표) |
 | 공용 확인 서비스 | 예: `checkip.amazonaws.com`의 IPv4와 80 | 내 트래픽의 실제 출발지. 전달 고장도 잡는다 | 주소가 여럿이고 바뀐다(IPv4 하나만 넣을 수 있어 바뀌면 BLOCKED). 평문 HTTP라 게이트웨이와 서비스 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다 |
 
-서울 서버의 확인 엔드포인트는 2026-12-22부터 8080(터널 안에서만)으로 가동 중이다. 실험망은 `lab/exit_servers.py http`를 쓴다(실제 출발지를 보는 방식).
+서울 서버의 확인 엔드포인트는 2026-12-22부터 8080(터널 안에서만)으로 가동 중이다. 실험망의 `lab-exit`는 이제 엔드포인트 역할(`lab/exit_servers.py fixed`)과 `reach_check`를 함께 쓴다.
+
+**전달 확인(`reach_check`).** 검증의 마지막 단계다.
+
+- 터널을 거쳐 대상과 TCP 연결이 맺어지는지만 본다. 데이터는 보내지도 읽지도 않는다. 그래서 대상의 응답이 무엇이든 송신 IP 판정에는 영향이 없다.
+- 연결 거부(RST)는 통과로 보지 않는다. 시도마다 최대 2초, 마감까지 다시 한다.
+- 대상이 죽거나 막혀 있으면 BLOCKED가 된다. 의도한 동작이다(전달을 확인하지 못했다). 권장 대상은 애니캐스트로 운영되는 큰 공용 서비스의 443 포트다. 연결을 한 번 맺을 뿐이라 그 서비스에는 접속 기록 정도만 남는다. 기본값은 코드에 두지 않았다.
+- 연결 때 한 번만 한다. `status`는 다시 하지 않는다.
+- 실험망에서 게이트웨이의 `ip_forward`를 끄면 `reach_check` 없는 설정은 CONNECTED(실제로는 밖에 닿지 않음), 있는 설정은 BLOCKED(`전달 확인 실패`)였다(`make lab-exit-blocked`). 집 PC의 전달을 끊어도 진단 포트는 통과하지만 전달 확인이 잡아 BLOCKED가 됐다(`make lab-home-blocked`).
 - 오류 메시지는 키 값을 출력하지 않는다.
 
 ## 명령
 
-모든 명령은 root로 실행한다(nft, 경로 규칙, WireGuard 인터페이스, `/etc/resolv.conf`를 바꾼다). 상주 서비스는 없다. 연결은 커널 WireGuard와 규칙이 유지한다.
+모든 명령은 root로 실행한다(nft, 경로 규칙, WireGuard 인터페이스, `/etc/resolv.conf`를 바꾼다). 클라우드 출구는 상주 프로세스 없이 커널 WireGuard와 규칙이 연결을 유지한다. 집 출구는 `connect`가 앞에서 계속 돈다(아래).
 
 ```
-homevpn connect <출구 이름>
+homevpn connect <출구 이름> [--path direct]
 homevpn status [--json]
 homevpn disconnect
 ```
@@ -83,10 +128,10 @@ homevpn disconnect
 인자가 틀리면 아래를 출력하고 종료 코드 2로 끝난다(Target PC에서 실행해 확인).
 
 ```
-homevpn: 사용법: homevpn connect <출구 이름> | status [--json] | disconnect
+homevpn: 사용법: homevpn connect <출구 이름> [--path direct] | status [--json] | disconnect
 ```
 
-### `homevpn connect <출구 이름>`
+### `homevpn connect <출구 이름>`(클라우드 출구)
 
 설정의 `exits`에서 그 이름을 찾아 연결한다. 순서는 다음과 같다.
 
@@ -95,7 +140,7 @@ homevpn: 사용법: homevpn connect <출구 이름> | status [--json] | disconne
 3. 터널: 커널 WireGuard 인터페이스 `hv0`(fwmark 18518, keepalive 25초, 허용 대역 0.0.0.0/0).
 4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
 5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 처음 한 번만 저장하고, 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
-6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지. 셋 다 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
+6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지 → 전달 확인(`reach_check`가 있을 때). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
 
 성공했을 때 표준 오류(실험망에서 실제 관측):
 
@@ -109,6 +154,8 @@ homevpn: 송신 IP 확인
 homevpn: seoul: CONNECTED
 ```
 
+위는 `reach_check`를 넣기 전의 관측이다. 지금 코드는 `송신 IP 확인` 다음 줄에 `전달 확인` 또는 `전달 확인 생략(reach_check 없음)`을 출력한다(코드로 확인).
+
 | 종료 코드 | 뜻 |
 |---|---|
 | 0 | CONNECTED |
@@ -117,6 +164,46 @@ homevpn: seoul: CONNECTED
 
 - 같은 출구로 다시 `connect`해도 된다(규칙이 겹치지 않는다).
 - 다른 출구의 상태가 남아 있으면 거부한다: `출구 seoul의 연결 상태가 남아 있음. 출구를 바꾸려면 먼저 homevpn disconnect`.
+
+### `homevpn connect <집 이름> [--path direct]`
+
+설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 서울 서버의 STUN 응답기를 아직 설치하지 않아(사용자 승인 대기) 실제 회선에서는 아직 쓸 수 없다.
+
+- **연결 프로세스가 앞에서 계속 돈다.** 집 출구는 어댑터(루프백 UDP ↔ ICE 소켓)가 살아 있어야 터널이 흐르기 때문이다. CONNECTED를 출력한 뒤에도 명령이 끝나지 않는다. 다른 터미널에서 `status`를 본다. 서비스로 돌릴 때는 systemd 등이 이 명령을 그대로 띄운다(유닛은 아직 없다).
+- **끝낼 때는 `homevpn disconnect`.** 연결 프로세스에 SIGTERM을 보내고 끝날 때까지(최대 5초, 넘으면 SIGKILL) 기다린 뒤 클라우드 출구와 같은 순서로 정리한다. 연결 프로세스는 종료 코드 0으로 끝난다.
+- **Ctrl+C는 해제가 아니다.** 터널을 내리고 차단표를 남긴 채 BLOCKED(`연결 프로세스 중단(Ctrl+C)`)로 끝난다(종료 코드 1). 인터넷을 다시 쓰려면 `disconnect`한다.
+- `--path`는 지금 `direct`만 받는다(집 중계는 M3). 클라우드 출구에 붙여도 같은 동작이다.
+- 연결 중에 다시 `connect`하면 종료 코드 0으로 `이미 연결됨(연결 프로세스 <pid>)`만 알린다. 연결 프로세스가 있는데 연결되지 않은 상태면 `연결 프로세스(<pid>)가 이미 있음. 먼저 homevpn disconnect`로 거부한다.
+- 연결 프로세스는 `state_dir/connect.pid`에 배타 잠금을 쥔 채 돈다. `status`와 `disconnect`는 그 잠금으로 살아 있는지 본다.
+
+순서:
+
+1. 차단표: 클라우드 출구와 같은 표(`inet homevpn`, 출력·전달 기본 차단)를 건다. 루프백과 `hv0`의 IPv4는 늘 허용한다. 바깥으로는 표시(fwmark 18518)를 단 이 프로세스의 소켓만, 아래 표의 곳으로만 나간다. 표시는 root만 달 수 있다.
+2. 후보 수집(STUN)과 후보 교환(제어 서버, `fresh` 세션). 제어 서버가 준 Home Agent 공개키가 설정의 `public_key`와 다르면 바로 멈춘다. 상대 후보는 0.5초 간격으로 조회한다.
+3. ICE 연결성 검사로 직접 경로를 고른다.
+4. 터널(`hv0`), 정책 라우팅(게이트웨이 주소 자리에 선택된 상대 주소), DNS. 클라우드 출구와 같다.
+5. 검증: 핸드셰이크 → `tunnel_check_ip`(Agent 터널 주소) ping → 진단 포트(집 송신 IP) → 전달 확인(`reach_check`). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다. 집 공인 IP는 바뀌므로 기대값을 두지 않는다. 집 출구임은 Home Agent의 WireGuard 키로 확인한다.
+
+**단계마다 바깥으로 나갈 수 있는 것**(나머지는 차단표가 막는다):
+
+| 단계 | 바깥으로 허용 |
+|---|---|
+| 후보 수집, 후보 교환 | 제어 서버 TCP, STUN 서버 UDP |
+| 연결성 검사 | 위에 더해 Home Agent가 알린 후보 주소로 가는 UDP |
+| 연결 뒤 | 제어 서버 TCP, 선택된 상대 주소:포트로 가는 UDP. 나머지는 모두 터널로 |
+| 실패, Ctrl+C, 연결 프로세스가 죽은 뒤, 폐기 뒤 | 없음(차단표 유지, 터널로도 흐르지 않음) |
+
+실험망에서 연결 시도 중 바깥으로 나간 패킷은 제어 서버, STUN, Home Agent 후보뿐이었다(137개 중 허용 밖 0개). 연결 프로세스를 SIGKILL한 뒤와 폐기 뒤에는 바깥 패킷이 0개였다.
+
+성공했을 때 표준 오류의 마지막 두 줄(코드로 확인한 문구, 앞 줄은 클라우드 출구와 비슷하다):
+
+```
+homevpn: 전달 확인
+homevpn: home: CONNECTED (경로 direct)
+```
+
+연결 뒤 끊기면(폐기, Agent 종료, 회선 변경) 다시 연결하지 않고 BLOCKED로 남는다. 다시 `connect`한다(자동 재연결은 M3).
+
 
 ### `homevpn status [--json]`
 
@@ -143,7 +230,7 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 | 항목 | 뜻 |
 |---|---|
 | `exit` | 연결한 출구 이름. 연결 상태가 없으면 `null` |
-| `path` | 경로. 클라우드 출구는 항상 `direct` |
+| `path` | 경로. 지금은 클라우드·집 출구 모두 `direct` |
 | `endpoint` | 게이트웨이 주소. 저장된 연결이 아니라 **현재 설정**에서 읽는다. 연결 중 설정을 바꾸면 실제와 다를 수 있다 |
 | `state` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `BLOCKED` |
 | `killswitch_active` | 앱의 nft 차단표가 지금 실제로 있는지 |
@@ -153,9 +240,16 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 
 `--json` 없이 부르면 `상태 출구 오류` 한 줄을 출력한다. 상태 이름은 JSON과 같은 표기(`CONNECTED` 등)이고, 출구가 없으면 `-`다. 예: `CONNECTED seoul `(코드로 확인, 실행하지 않음).
 
+집 출구에서 `status`는 연결 프로세스도 본다. 연결 프로세스가 없으면 BLOCKED와 아래 오류를 보고한다(연결 도중에 죽었어도 CONNECTING이 아니라 BLOCKED). 차단표는 남아 있고, 어댑터가 없어 터널로도 흐르지 않는다.
+
+```
+연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect
+연결 프로세스 없음(연결 도중 끝남, 차단표는 유지). 다시 connect하거나 disconnect
+```
+
 ### `homevpn disconnect`
 
-앱이 만든 것만 되돌린다: 정책 규칙 → `hv0` → `/etc/resolv.conf` → 차단표 → 상태 파일. 다른 프로그램의 경로·규칙·nft 표는 건드리지 않는다.
+집 출구의 연결 프로세스가 있으면 먼저 끝낸다(SIGTERM, 최대 5초 기다리고 넘으면 SIGKILL). 그 뒤 앱이 만든 것만 되돌린다: 정책 규칙 → `hv0` → `/etc/resolv.conf` → 차단표 → 상태 파일. 다른 프로그램의 경로·규칙·nft 표는 건드리지 않는다.
 
 - 반복해도 된다. 상태 파일이 없어도 차단표, `hv0`, 규칙 32000·32001은 지운다. 이때 `이미 해제된 상태(남은 항목 확인 후 정리)`를 출력한다.
 - 중간 단계가 실패하면 차단표를 남긴 채 멈춘다. 원인을 고치고 다시 부르면 이어서 정리한다.
@@ -167,8 +261,8 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 | 상태 | 뜻 | 트래픽 | 할 일 |
 |---|---|---|---|
 | DISCONNECTED | 연결 상태 파일이 없다 | 앱이 관여하지 않음 | 쓰려면 `connect` |
-| CONNECTING | `connect`가 진행 중이거나, 진행 중에 죽었다 | 차단표가 걸렸다면 막힘 | 진행 중이 아니면 `connect`를 다시 하거나 `disconnect` |
-| CONNECTED | 세 가지 검증을 통과했다 | 터널로만 나감 | 없음 |
+| CONNECTING | `connect`가 진행 중이거나, 진행 중에 죽었다(집 출구는 죽었으면 `status`가 BLOCKED로 보고) | 차단표가 걸렸다면 막힘. 집 출구는 위 단계별 허용만 | 진행 중이 아니면 `connect`를 다시 하거나 `disconnect` |
+| CONNECTED | 검증을 모두 통과했다 | 터널로만 나감 | 없음 |
 | BLOCKED | 검증 실패, 또는 조회 때 터널 응답 없음 | 막힘(평문 없음) | 아래 "연결이 안 될 때" |
 
 **BLOCKED는 고장이 아니라 보호 동작이다.** 고른 출구를 확인하지 못했으므로 트래픽을 내보내지 않는다. 다른 출구로 자동으로 넘기지 않는다. 인터넷을 다시 쓰려면 원인을 고쳐 `connect`하거나, VPN 없이 쓰기로 하고 `disconnect`한다.
@@ -194,6 +288,16 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `터널 내부 응답 없음(<주소>)` | `tunnel_check_ip`가 게이트웨이 터널 주소인가, `tunnel_address`가 게이트웨이 `PEERS`의 허용 주소와 같은가 |
 | `송신 IP 불일치: 확인 서버가 본 주소 A, 기대한 주소 B` | `expected_egress_ip`가 게이트웨이 공인 IPv4인가. 실서버는 사설 주소 뒤 1:1 변환이라 인스턴스의 주소가 아니라 공인 주소를 적는다 |
 | `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, `egress_check` 주소와 포트. 게이트웨이 엔드포인트를 쓰면: 서버에서 `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress`에 `메타데이터 조회 실패`가 있는가(그때 엔드포인트는 503으로 답한다. 기록되는 오류는 `확인 서버 응답 코드가 200이 아님: HTTP/1.0 503 ...` 또는 마감 직전이면 `확인 서버 응답 읽기 실패: ...`), 터널 대역을 바꿨다면 유닛의 `IPAddressAllow`도 바꿨는가 |
+| `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent)과, 대상이 그 포트를 듣는지. 대상이 죽어도 이 오류다 |
+| `ICE 연결성 검사 시간 초과` | 집 출구. 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계가 필요), Agent가 떠 있는지 |
+| `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인 |
+| `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 Agent 공개키 |
+| `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
+| `진단 포트 확인 실패: ...` | 집 출구. `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 |
+| `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
+| `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 `connect` |
+| `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
+| `연결 프로세스 중단(Ctrl+C)` | Ctrl+C로 끝냄. 해제가 아니다. `disconnect`로 해제 |
 | `/etc/resolv.conf가 심볼릭 링크라 DNS를 바꾸지 않음(DNS 관리자 연동 미구현)` | systemd-resolved 등이 관리하는 기기. 지금은 지원하지 않는다(준비 중) |
 | `hv0가 WireGuard가 아닌 인터페이스로 이미 있음` | 다른 프로그램이 같은 이름을 쓴다. 앱은 지우지 않는다 |
 
@@ -229,6 +333,7 @@ nft delete table inet homevpn
 - 규칙은 같은 내용으로 여러 번 들어 있을 수 있다. 규칙 줄은 오류가 날 때까지 반복해 지운다(앱의 `disconnect`도 그렇게 한다).
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
+- **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). `<게이트웨이>` 자리에는 `<state_dir>/state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
 
 ## 제어 서버 관리 명령
 
@@ -365,12 +470,15 @@ sudo systemctl restart homevpn-gateway
 - 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
 - 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
-- 송신 IP 확인의 기본 방식이 정해지지 않았다(사용자 결정 대기). 게이트웨이 엔드포인트는 전달 고장을 잡지 못하고(CONNECTED인데 통신이 안 될 수 있음, 누수는 아님), 공용 확인 서비스는 주소가 바뀌고 평문이다. 위 "설정 파일"의 표.
+- `reach_check` 대상이 죽거나 막히면 출구가 정상이어도 BLOCKED가 된다. 클라우드 출구에서 `reach_check`를 비우면 게이트웨이 전달 고장 때 CONNECTED인데 통신이 안 될 수 있다(누수는 아님).
+- 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
+- 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
+- 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다. Windows에서는 쓸 수 없다.
 - 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
-- `homevpn`의 제어 서버 클라이언트는 실험 전용 `homevpn peer`와 집 PC의 `homevpn agent`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
+- `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
-- 제어 서버는 실서버에 있지만 그것을 쓰는 클라이언트 쪽 `connect home`과 실서버용 STUN 서버가 아직 없다. STUN 서버는 사용자 승인을 기다린다.
+- 서울 서버의 STUN 응답기를 설치하지 않아 집 출구는 실제 회선에서 아직 쓸 수 없다(코드는 있음, 사용자 승인 대기. 설치 절차는 [porting-manual.md](porting-manual.md) 6.10).
 - 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
