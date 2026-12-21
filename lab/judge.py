@@ -46,12 +46,15 @@ def main(mode, run, timeout, out):
             "선택 경로가 중계 아님": "relay" not in pair_types and "없음" not in pair_types,
             "서버 경유 비STUN UDP 0바이트": server.get("non_stun_udp_bytes") == 0,
         }
+        if mode == "fixed":  # lab.sh가 제3자 주소에서 cli로 보낸 5개
+            checks["제3자 데이터그램 5개를 버림"] = (cli.get("adapter") or {}).get("dropped_foreign_packets") == 5
     else:
         checks = {
             "양쪽 BLOCKED": reached == ["BLOCKED", "BLOCKED"],
             "ICE 단계에서 실패": all(peer.get("ice") is False for peer in peers),
             "거짓 CONNECTED 없음": all("CONNECTED" not in peer.get("history", ["CONNECTED"]) for peer in peers),
             "제한 시간 내 실패": all(peer.get("connect_seconds", 1e9) <= float(timeout) + 2 for peer in peers),
+            "터널 인터페이스 내려감": all(peer.get("tunnel_interface_up") is False for peer in peers),
             "터널 내부 응답 없음": pings["cli_to_home"]["received"] == 0 and pings["home_to_cli"]["received"] == 0,
             "제어 서버에는 양쪽 모두 도달": puts.get("cli", 0) >= 1 and puts.get("home", 0) >= 1,
         }

@@ -8,10 +8,12 @@ import asyncio
 import json
 import os
 import signal
+import struct
 import subprocess
 import time
 
 import aioice
+from aioice import stun
 from pyroute2 import WireGuard
 
 from lab.core import Session, attempt_connect
@@ -21,10 +23,48 @@ WG_PORT, ADAPTER_PORT = 51820, 51821
 WG_ADDR = ("127.0.0.1", WG_PORT)
 
 
+def is_stun(data):
+    try:
+        stun.parse_message(data)
+    except (ValueError, struct.error):  # 속성 길이가 잘린 메시지는 struct.error
+        return False
+    return True
+
+
 class Adapter(asyncio.DatagramProtocol):
     def __init__(self, connection):
         self.connection = connection
-        self.stats = {"to_peer_packets": 0, "to_peer_bytes": 0, "from_peer_packets": 0, "from_peer_bytes": 0}
+        self.stats = {"to_peer_packets": 0, "to_peer_bytes": 0, "from_peer_packets": 0, "from_peer_bytes": 0,
+                      "dropped_foreign_packets": 0}
+
+    def drop_foreign_data(self):
+        """상대가 아닌 곳에서 온 STUN 아닌 데이터그램을 버린다. 후보 수집 직후, 후보를 알리기 전에 부른다.
+
+        WireGuard에는 모든 패킷이 127.0.0.1에서 온 것으로 보여 출발지별 핸드셰이크 제한이 듣지 않으므로
+        출처는 여기서 거른다. STUN은 aioice가 무결성 검사로 처리하므로 그대로 넘긴다.
+        """
+        connection = self.connection
+
+        def allowed_sources():
+            pair = connection._nominated.get(1)
+            if pair:
+                return {pair.remote_addr}
+            # 선택 전에는 상대가 알린 후보(무결성 검사를 통과한 요청으로 배운 prflx 포함)만 허용한다.
+            # 상대의 첫 핸드셰이크가 이쪽 connect()가 끝나기 전에 올 수 있다.
+            return {(candidate.host, candidate.port) for candidate in connection._remote_candidates}
+
+        # aioice 0.10에는 출처 주소를 주는 수신 API가 없어 내부의 _protocols, _nominated, _remote_candidates, _queue를 쓴다.
+        for protocol in connection._protocols:
+            def filtered(data, addr, original=protocol.datagram_received):
+                if (addr[0], addr[1]) not in allowed_sources() and not is_stun(data):
+                    self.stats["dropped_foreign_packets"] += 1
+                    return
+                original(data, addr)
+            protocol.datagram_received = filtered
+        # 소켓은 후보 수집 중에 열린다. 아직 후보를 알리지 않았으니 그동안 쌓인 데이터는 상대가 보낸 것일 수 없다.
+        while not connection._queue.empty():
+            connection._queue.get_nowait()
+            self.stats["dropped_foreign_packets"] += 1
 
     def connection_made(self, transport):
         self.transport = transport
@@ -49,6 +89,19 @@ class Adapter(asyncio.DatagramProtocol):
             self.stats["from_peer_packets"] += 1
             self.stats["from_peer_bytes"] += len(data)
             self.transport.sendto(data, WG_ADDR)
+
+
+def bring_tunnel_down():
+    # 터널 확인 단계에서 실패하면 WireGuard 설정과 인터페이스가 남아 BLOCKED 상태와 어긋난다
+    subprocess.run(["ip", "link", "set", "wg0", "down"], check=False)
+
+
+def tunnel_interface_up():
+    """wg0가 없거나 조회에 실패하면 None. 판정에서 '내려감'으로 세지 않게 한다."""
+    result = subprocess.run(["ip", "-o", "link", "show", "wg0"], capture_output=True, text=True)
+    if result.returncode != 0:
+        return None
+    return "UP" in result.stdout.partition("<")[2].partition(">")[0].split(",")
 
 
 def wg_peer_info():
@@ -97,6 +150,7 @@ async def main(args):
         nonlocal pump
         step("후보 수집")
         await connection.gather_candidates()
+        adapter.drop_foreign_data()
         step("후보 교환")
         await signal_rpc(op="put", offer={
             "ufrag": connection.local_username,
@@ -158,6 +212,8 @@ async def main(args):
     write()
     connected = await attempt_connect(session, attempt, args.timeout)
     status["connect_seconds"] = round(time.time() - status["started"], 3)
+    if not connected:
+        bring_tunnel_down()
     write()
 
     stopping = asyncio.ensure_future(stop.wait())
@@ -165,10 +221,12 @@ async def main(args):
         await asyncio.wait([stopping, pump], return_when=asyncio.FIRST_COMPLETED)
         if not stopping.done():
             session.to("BLOCKED", "경로 단절")
+            bring_tunnel_down()
             write()
     await stopping
 
-    status.update(reached=session.state, reached_reason=session.reason, wg=await asyncio.to_thread(wg_peer_info), adapter=adapter.stats)
+    status.update(reached=session.state, reached_reason=session.reason, wg=await asyncio.to_thread(wg_peer_info),
+                  adapter=adapter.stats, tunnel_interface_up=tunnel_interface_up())
     session.disconnect()
     if pump:  # 시간 초과로 attempt가 취소돼도 pump는 남아 있다
         pump.cancel()

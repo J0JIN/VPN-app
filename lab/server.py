@@ -6,6 +6,7 @@ import json
 from lab.core import Mailbox
 
 STUN_PORT, SIGNAL_PORT = 3478, 8080
+REQUEST_READ_TIMEOUT = 5.0  # 연결만 열고 요청을 보내지 않는 클라이언트가 연결을 쌓지 못하게 닫는다
 
 
 async def rpc(host, req):
@@ -54,7 +55,12 @@ async def serve(peers):
 
     async def handle(reader, writer):
         try:
-            req = json.loads(await reader.readline())
+            line = await asyncio.wait_for(reader.readline(), REQUEST_READ_TIMEOUT)
+        except (asyncio.TimeoutError, ValueError, ConnectionError):  # ValueError: 64KiB 넘는 줄
+            writer.close()
+            return
+        try:
+            req = json.loads(line)
             if req["op"] == "put":
                 box.put(req["name"], req["pubkey"], req["offer"])
                 stats["signal_puts"][req["name"]] = stats["signal_puts"].get(req["name"], 0) + 1

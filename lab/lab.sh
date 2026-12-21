@@ -63,6 +63,12 @@ if [ -z "${HV_INNER:-}" ]; then
 fi
 
 # ---- 여기부터 격리된 네임스페이스 안 ----
+# HV_INNER는 누구나 설정할 수 있어 격리 증거가 못 된다. 격리가 아니면 호스트에서 mount와 nft가 실행되므로 셋 다 확인한다:
+# 새 PID 네임스페이스의 첫 프로세스, root가 실제 root에 대응하지 않음(호스트 mount 불가), lo만 있는 새 네트워크.
+read -r _ outside_uid _ < /proc/self/uid_map
+if [ $$ -ne 1 ] || [ "$outside_uid" = 0 ] || [ "$(ip -o link show | wc -l)" -ne 1 ]; then
+  echo "격리된 네임스페이스 밖이라 중단: make lab-*로 실행할 것" >&2; exit 1
+fi
 set -e
 umask 077
 R=/run/hv
@@ -147,6 +153,17 @@ done
 echo "$(date +%s.%N) - $start" | bc > $R/settle_seconds 2> /dev/null || echo "" > $R/settle_seconds
 
 set +e
+if [ "$MODE" = fixed ]; then
+  # NAT가 없어 제3자도 cli의 ICE 소켓에 닿는다. 테스트 서버 주소에서 STUN 아닌 데이터그램 5개를 보낸다.
+  ip netns exec pub "$PY" -c '
+import json, socket, sys
+local = json.load(open(sys.argv[1]))["pair"]["local"]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(5):
+    sock.sendto(b"x" * 48, (local[1], local[2]))
+' $R/cli.json
+  sleep 0.2
+fi
 if [ "$MODE" = blocked ]; then count=3; else count=100; fi
 ip netns exec cli ping -q -c $count -i 0.02 -W 1 10.99.0.2 > $R/ping-cli.txt 2>&1
 ip netns exec home ping -q -c $count -i 0.02 -W 1 10.99.0.1 > $R/ping-home.txt 2>&1
