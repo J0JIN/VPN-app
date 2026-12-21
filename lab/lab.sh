@@ -8,7 +8,7 @@
 # 실험망, 프로세스, 임시 키(/run tmpfs)는 이 스크립트가 끝나면 네임스페이스와 함께 사라진다.
 set -u
 cd "$(dirname "$0")/.."
-MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|control|agent|clean}
+MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|control|agent|home|home-blocked|clean}
 SELF=$PWD/lab/lab.sh
 PY=$PWD/.venv/bin/python
 TIMEOUT=${HV_TIMEOUT:-15}
@@ -131,7 +131,7 @@ done
 printf '{"cli": "%s", "home": "%s"}' "$(cat $R/cli.pub)" "$(cat $R/home.pub)" > $R/peers.json
 # M2: 후보 교환을 제어 서버로. Rust 피어(HV_PEER=rust)는 제어 서버로만 교환하므로 모든 모드에서 띄운다.
 RUST_PEER=; [ "${HV_PEER:-}" = rust ] && RUST_PEER=1
-if [ "$MODE" = control ] || [ "$MODE" = agent ] || [ -n "$RUST_PEER" ]; then . lab/control.sh; fi
+case $MODE in control|agent|home|home-blocked) . lab/control.sh ;; *) if [ -n "$RUST_PEER" ]; then . lab/control.sh; fi ;; esac
 
 if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마다 다시 띄워야 해서 measure.py가 직접 띄운다
   set +e
@@ -155,6 +155,7 @@ for i in $(seq 50); do
 done
 
 if [ "$MODE" = agent ]; then . lab/agent.sh; fi  # Home Agent 실험은 lab/agent.sh가 진행하고 끝낸다
+case $MODE in home|home-blocked) . lab/home.sh ;; esac  # 집 직접 연결 실험은 lab/home.sh가 진행하고 끝낸다
 
 peer() { # peer <이름> <상대> <내 터널 IP> <상대 터널 IP> [추가 인자]
   local command=("$PY" -m lab.peer)

@@ -3,12 +3,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
+/// SIGINT(Ctrl+C)였는지. 집 출구 연결은 disconnect가 보내는 SIGTERM과 구별해 알린다.
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub static STATS_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(signal: libc::c_int) {
     if signal == libc::SIGUSR1 {
         STATS_REQUESTED.store(true, Ordering::Relaxed);
     } else {
+        if signal == libc::SIGINT {
+            INTERRUPTED.store(true, Ordering::Relaxed);
+        }
         STOP.store(true, Ordering::Relaxed);
     }
 }

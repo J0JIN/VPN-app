@@ -77,3 +77,11 @@ lab-stun: .venv client/target/release/homevpn
 .PHONY: lab-agent
 lab-agent: .venv client/target/release/homevpn
 	@for i in 1 2 3; do echo "== lab-agent $$i/3 =="; bash lab/lab.sh agent || exit 1; done
+
+# M2: cli의 `homevpn connect home --path direct`와 home의 Home Agent. 연결, 누수, 해제, 폐기 / 막힌 경우의 BLOCKED.
+.PHONY: lab-home lab-home-blocked
+lab-home: .venv client/target/release/homevpn
+	@bash lab/lab.sh home
+
+lab-home-blocked: .venv client/target/release/homevpn
+	@bash lab/lab.sh home-blocked

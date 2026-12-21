@@ -1,6 +1,6 @@
 //! homevpn: 클라우드 출구에 연결하는 CLI.
 //!
-//!   homevpn connect <출구 이름>
+//!   homevpn connect <출구 이름> [--path direct]
 //!   homevpn status [--json]
 //!   homevpn disconnect
 //!
@@ -13,6 +13,8 @@ mod config;
 // 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
 #[cfg(target_os = "linux")]
 mod control;
+#[cfg(target_os = "linux")]
+mod home;
 #[cfg(target_os = "linux")]
 mod ice;
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -29,11 +31,13 @@ mod signals;
 use config::{Config, Exit};
 use plan::{Event, Saved, State};
 use std::fs;
+use std::net::{SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "사용법: homevpn connect <출구 이름> | status [--json] | disconnect";
+const USAGE: &str =
+    "사용법: homevpn connect <출구 이름> [--path direct] | status [--json] | disconnect";
 
 fn log(message: &str) {
     eprintln!("homevpn: {message}");
@@ -126,7 +130,38 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
         }
     }
     log("송신 IP 확인");
+    match exit.reach_check {
+        Some(target) => {
+            check_forwarding(target, deadline, &|| false)?;
+            log("전달 확인");
+        }
+        None => log("전달 확인 생략(reach_check 없음)"),
+    }
     Ok(())
+}
+
+/// 터널을 거쳐 출구 밖의 대상과 TCP 연결이 맺어지는지 본다. 출구의 전달과 주소 변환이 동작한다는 증거다.
+/// 연결만 보고 응답은 읽지 않으므로 대상이 무엇을 답하든 송신 IP 판정에는 영향이 없다.
+/// cancelled가 참이 되면 마감 전에 멈춘다.
+fn check_forwarding(
+    target: SocketAddrV4,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    loop {
+        if cancelled() {
+            return Err("중단됨".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
+        let attempt = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
+        match TcpStream::connect_timeout(&target.into(), attempt) {
+            Ok(_) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(format!("전달 확인 실패({target}): {error}"))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
 }
 
 fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
@@ -137,16 +172,19 @@ fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
     net::setup_tunnel(exit, &private_key)?;
     net::setup_routing(*exit.endpoint.ip())?;
     log("터널과 정책 라우팅 적용");
+    apply_dns(config, exit)?;
+    log("DNS 설정");
+    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+}
+
+fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
-    let ours = plan::resolv_conf(exit);
     // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
     let original_path = resolv_original_path(config);
     if !original_path.exists() {
         write_durable(config, &original_path, &current)?;
     }
-    net::write_resolv_conf(&ours)?;
-    log("DNS 설정");
-    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+    net::write_resolv_conf(&plan::resolv_conf(exit))
 }
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
@@ -161,6 +199,14 @@ fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
 }
 
 fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(home) = config.homes.get(name) {
+        return home::connect(config, name, home);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if config.homes.contains_key(name) {
+        return Err(format!("{name}은 집 출구라 Linux에서만 연결할 수 있음"));
+    }
     let exit = config
         .exits
         .get(name)
@@ -264,6 +310,10 @@ fn restore_dns(config: &Config) -> Result<(), String> {
 
 /// 상태 파일이 없어도 앱이 만드는 항목(차단표, 터널, 정책 규칙)은 지운다. 반복 호출해도 안전하다.
 fn disconnect(config: &Config) -> Result<ExitCode, String> {
+    // 집 출구의 연결 프로세스가 돌고 있으면 먼저 끝낸다. 그 뒤에 상태를 읽어야 그 프로세스가 마지막에 남긴
+    // 상대 주소(경로 규칙)를 지울 수 있고, 그 프로세스가 정리 뒤에 상태를 다시 쓰지 않는다.
+    #[cfg(target_os = "linux")]
+    home::stop(config)?;
     // 상태 파일이 깨져도 정리는 계속한다. 남은 것은 게이트웨이 경로 규칙 하나뿐이고 평문을 내보내지 않는다.
     let saved = load_saved(config).unwrap_or_else(|error| {
         log(&format!(
@@ -318,16 +368,37 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
                 net::handshake_done(exit).unwrap_or(false)
                     && (0..3).any(|_| net::ping(exit.tunnel_check_ip))
             }
-            None => false,
+            None => home_alive(config, &saved.exit),
         };
         saved.last_checked_unix = Some(now_unix());
-        store(config, saved)?;
+        // 확인하는 동안 집 출구의 연결 프로세스가 상태를 바꿨으면(BLOCKED와 이유) 덮어쓰지 않는다.
+        if load_saved(config)?.is_some_and(|current| current.state == State::Connected) {
+            store(config, saved)?;
+        }
         tunnel_dead = !alive;
+    }
+    // 연결 시도 중에 죽은 집 출구 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    if let Some(saved) = saved.as_mut().filter(|saved| {
+        saved.state == State::Connecting
+            && config.homes.contains_key(&saved.exit)
+            && !home_running(config)
+    }) {
+        saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
+        saved.error = Some(
+            "연결 프로세스 없음(연결 도중 끝남, 차단표는 유지). 다시 connect하거나 disconnect"
+                .into(),
+        );
     }
     if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
         // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.
         saved.state = plan::transition(saved.state, Event::CheckFailed)?;
-        saved.error = Some("터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into());
+        saved.error = Some(
+            if config.homes.contains_key(&saved.exit) && !home_running(config) {
+                "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect".into()
+            } else {
+                "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into()
+            },
+        );
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();
     let report = plan::status(saved.as_ref(), exit, killswitch_active);
@@ -349,6 +420,29 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(target_os = "linux")]
+fn home_alive(config: &Config, name: &str) -> bool {
+    config
+        .homes
+        .get(name)
+        .is_some_and(|home| home::alive(config, home))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn home_alive(_config: &Config, _name: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn home_running(config: &Config) -> bool {
+    home::running_pid(config).is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn home_running(_config: &Config) -> bool {
+    false
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -357,7 +451,10 @@ fn main() -> ExitCode {
             return Err(reason.into());
         }
         match arguments.as_slice() {
-            ["connect", name] => connect(&load_config()?, name),
+            // 출구까지의 경로. 지금은 direct뿐이다(집 중계는 M3).
+            ["connect", name] | ["connect", name, "--path", "direct"] => {
+                connect(&load_config()?, name)
+            }
             // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
             #[cfg(target_os = "linux")]
             ["peer", rest @ ..] => peer::run(rest),
