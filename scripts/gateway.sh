@@ -27,7 +27,7 @@ wireguard_exists() { ip -d -o link show dev "$WG_INTERFACE" 2> /dev/null | grep 
 
 refuse_foreign_interface() {
   if ! wireguard_exists && ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then
-    echo "$WG_INTERFACE가 WireGuard가 아닌 인터페이스로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
+    echo "WireGuard가 아닌 인터페이스가 같은 이름($WG_INTERFACE)으로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
   fi
 }
 
