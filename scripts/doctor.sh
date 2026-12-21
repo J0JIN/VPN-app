@@ -13,9 +13,9 @@ printf 'OS    %s\n' "$(uname -srm)"
 for c in ip nft ping python3 make bash openssl unshare bc uv curl dig cargo cc; do
   if command -v "$c" >/dev/null 2>&1; then ok "명령 $c"; else bad "명령 $c 없음"; fi
 done
-# 실서버 검증(lab/real_exit.sh)에만 쓴다. lab-* 실행에는 필요 없다.
+# 실서버 검증(lab/real_exit.sh, lab/real_control.sh)에만 쓴다. lab-* 실행에는 필요 없다.
 if command -v slirp4netns >/dev/null 2>&1; then ok "명령 slirp4netns(실서버 검증용)"
-else warn "slirp4netns 없음: lab/real_exit.sh(실서버 검증)만 실행할 수 없다"; fi
+else warn "slirp4netns 없음: 실서버 검증(lab/real_exit.sh, lab/real_control.sh)만 실행할 수 없다"; fi
 command -v python3 >/dev/null 2>&1 && printf 'VER   %s\n' "$(python3 --version 2>&1)"
 
 # 실험망은 사용자 네임스페이스 안에 만들므로 root가 필요 없다.

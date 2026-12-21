@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `40b7179`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `5a7f5b8`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -232,18 +232,23 @@ nft delete table inet homevpn
 
 ## 제어 서버 관리 명령
 
-제어 서버 기기에서 실행하는 로컬 명령이다. 원격 관리 API는 없다. openssl 3.0 이상이 필요하다. 아래 예는 개발 환경의 형태다(저장소 루트에서 `uv sync --locked`로 만든 가상환경, `<디렉터리>`는 `init`이 만든 디렉터리).
+제어 서버 기기에서 실행하는 로컬 명령이다. 원격 관리 API는 없다. openssl은 `init`에 3.0 이상, `sign`·`sign-server`·`register`에는 1.1.1 이상이 필요하다. 아래 예는 개발 환경의 형태다(저장소 루트에서 `uv sync --locked`로 만든 가상환경, `<디렉터리>`는 `init`이 만든 디렉터리).
 
 ```
 .venv/bin/python -m control.admin --dir <디렉터리> <명령> ...
 ```
 
-**서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`는 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4. 승인 절차는 CA 개인키를 서버 밖에 두는 작업이 병합되면 바뀐다.
+**서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`만 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4.
+
+**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. 지금 실서버의 CA 키는 아직 서버 안에 있고, 서버 밖으로 옮기는 일은 사용자와 함께 할 예정이다. 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
 
 | 명령 | 하는 일 |
 |---|---|
 | `init --server-name <주소 또는 도메인>` | 사설 CA와 서버 인증서를 만든다. 이미 있으면 멈춘다 |
-| `approve <이름> <client\|home> <CSR 파일> <WireGuard 공개키> --expect <공개키 지문> --out <인증서 파일>` | 기기 승인과 인증서 발급 |
+| `sign <이름> <CSR 파일> --expect <공개키 지문> --out <인증서 파일>` | CA 키가 있는 곳에서 기기 인증서만 서명한다. CSR 주체가 `CN=<이름>`이어야 한다. DB를 쓰지 않는다 |
+| `register <이름> <client\|home> <인증서 파일> <WireGuard 공개키>` | 서버에서 CA 키 없이 등록한다. 이 CA의 기기 인증서이고 이름이 같을 때만 |
+| `sign-server <CSR 파일> --server-name <주소> --out <인증서 파일>` | CA 키가 있는 곳에서 서버 인증서를 서명한다(갱신용) |
+| `approve <이름> <client\|home> <CSR 파일> <WireGuard 공개키> --expect <공개키 지문> --out <인증서 파일>` | `sign` + `register`. CA 키와 DB가 한곳에 있을 때(실험망, 이전 전의 실서버) |
 | `pair <client 이름> <home 이름>` | 이 클라이언트가 이 집 PC와 세션을 열 수 있게 한다 |
 | `revoke <이름>` | 기기 폐기. 폐기 시각(epoch 초)을 출력한다 |
 | `list` | 등록 기기(이름, 역할, 인증서 지문, 승인·폐기 시각) |
@@ -258,16 +263,28 @@ nft delete table inet homevpn
    openssl pkey -in device.key -pubout -outform DER | sha256sum
    ```
 
-2. CSR 파일과 기기의 WireGuard 공개키를 서버로 옮긴다. 지문은 기기 화면에서 읽어 따로 전달한다(CSR과 같은 경로로 받지 않는다).
-3. 서버에서 승인한다. 지문이 CSR과 다르면 서명하지 않는다.
+   CSR의 주체는 정확히 `CN=<이름>`이어야 한다. Windows의 Git Bash에서는 `/CN=…`이 경로로 바뀌므로 `MSYS_NO_PATHCONV=1 openssl req …`처럼 앞에 붙인다.
 
-   ```
-   .venv/bin/python -m control.admin --dir <디렉터리> approve <이름> client device.csr <WireGuard 공개키> --expect <지문> --out device.pem
-   ```
+2. CSR 파일과 기기의 WireGuard 공개키를 CA 키가 있는 곳으로 옮긴다. 지문은 기기 화면에서 읽어 따로 전달한다(CSR과 같은 경로로 받지 않는다).
+3. 승인한다. 지문이 CSR과 다르거나 CSR 주체가 `CN=<이름>`이 아니면 서명하지 않는다.
+   - **이전 전(지금 실서버, 실험망):** 서버에서 한 번에.
 
-4. `device.pem`과 `<디렉터리>/ca.pem`을 기기로 돌려준다.
+     ```
+     .venv/bin/python -m control.admin --dir <디렉터리> approve <이름> client device.csr <WireGuard 공개키> --expect <지문> --out device.pem
+     ```
 
-이름은 영문자, 숫자, `_`, `-` 1~32자다. 같은 이름은 다시 승인하지 않는다. 출력(격리 네임스페이스에서 실제 관측, 지문은 가렸다):
+   - **이전 뒤(CA 키가 관리 PC에 있을 때):** 관리 PC에서 서명하고, 인증서만 서버로 보내 등록한다.
+
+     ```
+     python -m control.admin --dir <CA 보관 폴더> sign <이름> device.csr --expect <지문> --out device.pem
+     .venv/bin/python -m control.admin --dir <디렉터리> register <이름> client device.pem <WireGuard 공개키>
+     ```
+
+     서울 서버에서 쓰는 명령 전체(인증서 옮기기, 계정)는 [porting-manual.md](porting-manual.md) 6.4. 이전 뒤 서버에서 `approve`는 `CA 키 없음`으로 멈춘다.
+
+4. `device.pem`과 `ca.pem`을 기기로 돌려준다.
+
+이름은 영문자, 숫자, `_`, `-` 1~32자다. 같은 이름은 다시 승인하지 않는다. `sign`은 `서명: <이름>, 인증서 SHA-256 <지문>`, `register`는 `등록: <이름> (<역할>), 인증서 SHA-256 <지문>`을 출력한다(코드로 확인). `approve` 출력(격리 네임스페이스에서 실제 관측, 지문은 가렸다):
 
 ```
 승인: laptop (client), 인증서 SHA-256 <지문>
