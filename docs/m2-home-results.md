@@ -457,7 +457,7 @@ main `40b7179`(PR #18까지)을 합친 상태에서 리뷰 반영 뒤 실행했�
 
 ### 회귀
 
-리뷰 반영과 main `40b7179` 병합 뒤 모두 합격: `cargo fmt --check`, `make client-check`(Rust 23개), `make test`, `lab-home`, `lab-home-blocked`, `lab-exit`(54/0), `lab-exit-blocked`(48/0), `lab-agent`(35/0), `lab-rust`, `lab-fixed`, `lab-direct` 3회, `lab-blocked`, `lab-control` 3회. 병합 전 같은 묶음(`lab-agent` 3회)도 모두 합격. Windows에서 `cargo clippy --all-targets -- -D warnings`와 `cargo test`(9개) 통과.
+리뷰 반영과 main `40b7179` 병합 뒤 모두 합격: `cargo fmt --check`, `make client-check`(Rust 23개), `make test`, `lab-home`, `lab-home-blocked`, `lab-exit`(54/0), `lab-exit-blocked`(48/0), `lab-agent`(35/0), `lab-rust`, `lab-fixed`, `lab-direct` 3회, `lab-blocked`, `lab-control` 3회. 병합 전 같은 묶음(`lab-agent` 3회)도 모두 합격. Windows에서 `cargo clippy --all-targets -- -D warnings`와 `cargo test`(9개) 통과. 그 뒤 main `5a7f5b8`(제어 서버 승인을 서명과 등록으로 나눔, `lab/control.sh` 변경)을 다시 합치고 제어 서버를 쓰는 묶음을 다시 돌려 모두 합격: `make test`, `lab-home`(36/0), `lab-home-blocked`(30/0), `lab-agent`(35/0), `lab-rust`, `lab-control` 3회.
 
 ### 완료 기준 대응
 
