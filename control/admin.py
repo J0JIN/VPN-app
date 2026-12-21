@@ -55,6 +55,8 @@ def certificate_sha256(path):
 def sign(directory, csr_path, common_name, extensions, out_path):
     """CSR의 주체가 CA가 정한 이름일 때만, CA가 정한 확장으로 서명한다(CSR이 요청한 확장은 x509 -req가 버린다).
     주체를 덮어쓰는 x509 -subj는 openssl 1.1.1에 없어 대조로 대신한다."""
+    if not os.path.exists(f"{directory}/ca.key"):
+        raise SystemExit(f"CA 키 없음: {directory}/ca.key. CA 키가 서버 밖에 있으면 서버에서는 register를 쓴다")
     if subject("req", csr_path) != f"CN={common_name}":
         raise SystemExit(f"CSR의 주체가 CN={common_name}이 아님: 서명하지 않음")
     # Windows에서는 열린 임시 파일을 다른 프로세스가 열 수 없어 디렉터리를 쓴다.
@@ -101,10 +103,12 @@ def check_new_device(store, name, role):
 def register(store, directory, name, role, certificate_path, wg_pubkey):
     """CA 키 없이 등록한다. 이 CA가 서명한 기기 인증서이고 이름이 같을 때만 지문을 넣는다."""
     check_new_device(store, name, role)
+    open(certificate_path).close()  # 읽을 수 없는 파일을 "다른 CA"로 잘못 알리지 않게 먼저 연다
     try:
         openssl("verify", "-CAfile", f"{directory}/ca.pem", "-purpose", "sslclient", certificate_path)
-    except subprocess.CalledProcessError:
-        raise SystemExit("이 CA가 서명한 기기 인증서가 아님: 등록하지 않음") from None
+    except subprocess.CalledProcessError as error:
+        reason = last_line(error.stdout + error.stderr)
+        raise SystemExit(f"이 CA가 서명한 기기 인증서가 아님({reason}): 등록하지 않음") from None
     if subject("x509", certificate_path) != f"CN={name}":
         raise SystemExit(f"인증서의 주체가 CN={name}이 아님: 등록하지 않음")
     fingerprint = certificate_sha256(certificate_path)
@@ -162,6 +166,22 @@ def main():
     args = parser.parse_args()
 
     os.umask(0o077)
+    try:
+        run(args)
+    except ValueError as error:  # store가 거부한 관리 명령(역할 불일치, 없는 기기, 이미 폐기 등), 잘못된 PEM
+        raise SystemExit(f"거부: {error}") from None
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"openssl 실패: {last_line(error.stderr)}") from None
+    except OSError as error:  # 없거나 읽을 수 없는 파일
+        raise SystemExit(f"파일 오류: {error}") from None
+
+
+def last_line(output):
+    lines = (output or b"").decode(errors="replace").strip().splitlines()
+    return lines[-1] if lines else "알 수 없음"
+
+
+def run(args):
     if args.command == "init":
         init(args.dir, args.server_name)
         return
@@ -174,13 +194,6 @@ def main():
               f"{sign(args.dir, args.csr, 'control', server_extensions(args.server_name), args.out)}")
         return
     store = Store(f"{args.dir}/control.db")
-    try:
-        run(args, store)
-    except ValueError as error:  # store가 거부한 관리 명령(역할 불일치, 없는 기기, 이미 폐기 등)
-        raise SystemExit(f"거부: {error}") from None
-
-
-def run(args, store):
     if args.command == "approve":
         check_new_device(store, args.name, args.role)
         sign_device(args.dir, args.name, args.csr, args.expect, args.out)

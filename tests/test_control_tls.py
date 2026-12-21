@@ -5,6 +5,8 @@ import os
 import shutil
 import socket
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -255,6 +257,53 @@ class ControlTlsTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 register(self.store, f"{self.dir}/server", name, "client", certificate, "F" * 43 + "=")
             self.assertNotIn(name, [device["name"] for device in self.store.devices()])
+
+    def test_sign_drops_extensions_requested_by_csr(self):
+        key, csr = f"{self.dir}/greedy.key", f"{self.dir}/greedy.csr"
+        openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc", "-keyout", key,
+                "-out", csr, "-subj", "/CN=greedy", "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "extendedKeyUsage=serverAuth,clientAuth", "-addext", "subjectAltName=IP:192.0.2.1")
+        sign_device(f"{self.dir}/server", "greedy", csr, key_sha256(key), f"{self.dir}/greedy.pem")
+        text = openssl("x509", "-in", f"{self.dir}/greedy.pem", "-noout", "-text").decode()
+        self.assertIn("CA:FALSE", text)
+        self.assertNotIn("CA:TRUE", text)
+        self.assertNotIn("Server Authentication", text)
+        self.assertNotIn("192.0.2.1", text)
+
+    def admin(self, directory, *arguments):
+        return subprocess.run([sys.executable, "-m", "control.admin", "--dir", directory, *arguments],
+                              capture_output=True, text=True)
+
+    def assertCleanFailure(self, result, message):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+        self.assertIn(message, result.stderr)
+
+    def test_command_line_sign_register_and_approve(self):
+        ca_side, server_side = f"{self.dir}/cli-ca", f"{self.dir}/cli-server"
+        for directory in (ca_side, server_side):
+            os.makedirs(directory, exist_ok=True)
+            shutil.copy(f"{self.dir}/fake/ca.pem", directory)
+        shutil.copy(f"{self.dir}/fake/ca.key", ca_side)
+        key, csr = make_key_and_csr(self.dir, "laptop")
+        signed = self.admin(ca_side, "sign", "laptop", csr, "--expect", key_sha256(key), "--out", f"{self.dir}/laptop.pem")
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        self.assertEqual(sorted(os.listdir(ca_side)), ["ca.key", "ca.pem"])  # 서명 쪽에는 DB가 생기지 않는다
+        registered = self.admin(server_side, "register", "laptop", "client", f"{self.dir}/laptop.pem", "G" * 43 + "=")
+        self.assertEqual(registered.returncode, 0, registered.stderr)
+        # CA 키가 없는 서버 쪽의 approve, 없는 인증서 파일, 다른 용도의 인증서는 한 줄 메시지로 끝난다
+        self.assertCleanFailure(self.admin(server_side, "approve", "phone", "client", csr, "G" * 43 + "=",
+                                           "--expect", key_sha256(key), "--out", f"{self.dir}/phone.pem"), "CA 키 없음")
+        self.assertCleanFailure(self.admin(server_side, "register", "ghost", "client", f"{self.dir}/ghost.pem",
+                                           "G" * 43 + "="), "파일 오류")
+        self.assertCleanFailure(self.admin(server_side, "register", "control", "client", f"{self.dir}/fake/server.pem",
+                                           "G" * 43 + "="), "기기 인증서가 아님")
+        # CA 키가 한곳에 있으면 approve가 서명과 등록을 한 번에 한다
+        tablet_key, tablet_csr = make_key_and_csr(self.dir, "tablet")
+        approved = self.admin(f"{self.dir}/fake", "approve", "tablet", "home", tablet_csr, "H" * 43 + "=",
+                              "--expect", key_sha256(tablet_key), "--out", f"{self.dir}/tablet.pem")
+        self.assertEqual(approved.returncode, 0, approved.stderr)
 
     def test_csr_fingerprint_matches_device_key(self):
         key, csr = make_key_and_csr(self.dir, "check")
