@@ -35,26 +35,7 @@ mkdir -p "$STATE_DIR"
 # 원래 값은 처음 올릴 때만 남긴다. 다시 올릴 때 덮으면 우리가 켠 값을 원래 값으로 착각한다.
 [ -f "$STATE_DIR/ip_forward" ] || sysctl -n net.ipv4.ip_forward > "$STATE_DIR/ip_forward"
 
-# 인터페이스를 새로 만들어 PEERS에 있는 피어만 남긴다. 설정에서 뺀 피어(폐기한 기기)가 남으면 안 된다.
-# 대가로 다시 올릴 때 연결이 잠깐 끊긴다.
-if ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then ip link del "$WG_INTERFACE"; fi
-ip link add "$WG_INTERFACE" type wireguard
-"$PYTHON" - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
-import sys
-from pyroute2 import WireGuard
-interface, key_file, port, peers = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
-with WireGuard() as wireguard:
-    wireguard.set(interface, private_key=open(key_file).read().strip(), listen_port=port)
-    for peer in peers:
-        public_key, allowed = peer.split(",", 1)
-        wireguard.set(interface, peer={"public_key": public_key, "allowed_ips": allowed.split(",")})
-EOF
-ip -4 addr flush dev "$WG_INTERFACE"
-ip -4 addr add "$TUNNEL_ADDRESS" dev "$WG_INTERFACE"
-# 바깥 인터페이스 MTU가 커도(VPC 점보 프레임) 인터넷 구간은 1500이므로 터널은 1420으로 고정한다.
-ip link set "$WG_INTERFACE" mtu 1420 up
-sysctl -qw net.ipv4.ip_forward=1
-
+# 필터와 주소 변환을 터널보다 먼저, 전달은 맨 마지막에 켠다. 중간에 실패해도 필터 없는 전달이 남지 않는다.
 blocked=$(echo $BLOCKED_DESTINATIONS | tr ' ' ',')
 # 같은 이름의 표를 한 트랜잭션 안에서 지우고 다시 만든다. 게이트웨이 자신이 내보내는 트래픽(output)은 건드리지 않는다.
 nft -f - << EOF
@@ -84,3 +65,22 @@ table inet $TABLE {
   }
 }
 EOF
+
+# 인터페이스를 새로 만들어 PEERS에 있는 피어만 남긴다. 설정에서 뺀 피어(폐기한 기기)가 남으면 안 된다.
+# 대가로 다시 올릴 때 연결이 잠깐 끊긴다.
+if ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then ip link del "$WG_INTERFACE"; fi
+ip link add "$WG_INTERFACE" type wireguard
+"$PYTHON" - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
+import sys
+from pyroute2 import WireGuard
+interface, key_file, port, peers = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+with WireGuard() as wireguard:
+    wireguard.set(interface, private_key=open(key_file).read().strip(), listen_port=port)
+    for peer in peers:
+        public_key, allowed = peer.split(",", 1)
+        wireguard.set(interface, peer={"public_key": public_key, "allowed_ips": allowed.split(",")})
+EOF
+ip -4 addr add "$TUNNEL_ADDRESS" dev "$WG_INTERFACE"
+# 바깥 인터페이스 MTU가 커도(VPC 점보 프레임) 인터넷 구간은 1500이므로 터널은 1420으로 고정한다.
+ip link set "$WG_INTERFACE" mtu 1420 up
+sysctl -qw net.ipv4.ip_forward=1
