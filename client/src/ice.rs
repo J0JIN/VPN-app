@@ -301,18 +301,19 @@ impl IceLink {
         let mut refused = 0;
         for line in &remote.candidates {
             // 해석할 수 없는 후보(형식 오류)도 거른 것으로 센다. 남은 것으로 검사한다.
-            let usable = unmarshal_candidate(line).ok().filter(|candidate| {
-                match candidate.addr().ip() {
-                    std::net::IpAddr::V4(address) => {
-                        !(address.is_loopback()
-                            || address.is_unspecified()
-                            || address.is_multicast()
-                            || address.is_broadcast())
-                            && allowed(address)
-                    }
-                    std::net::IpAddr::V6(_) => false,
-                }
-            });
+            let usable =
+                unmarshal_candidate(line)
+                    .ok()
+                    .filter(|candidate| match candidate.addr().ip() {
+                        std::net::IpAddr::V4(address) => {
+                            !(address.is_loopback()
+                                || address.is_unspecified()
+                                || address.is_multicast()
+                                || address.is_broadcast())
+                                && allowed(address)
+                        }
+                        std::net::IpAddr::V6(_) => false,
+                    });
             match usable {
                 Some(candidate) => {
                     let _ = self.agent.add_remote_candidate(candidate);

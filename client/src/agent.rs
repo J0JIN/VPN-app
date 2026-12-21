@@ -168,8 +168,8 @@ fn parse_config(text: &str) -> Result<Config, String> {
     let tunnel_address: Ipv4Addr = tunnel_address
         .parse()
         .map_err(|_| "tunnel_address: IPv4 주소가 아님")?;
-    let tunnel_prefix = Prefix::parse(&raw.tunnel_address)
-        .map_err(|error| format!("tunnel_address: {error}"))?;
+    let tunnel_prefix =
+        Prefix::parse(&raw.tunnel_address).map_err(|error| format!("tunnel_address: {error}"))?;
     let peer_tunnel_address: Ipv4Addr = raw
         .peer_tunnel_address
         .parse()
@@ -200,7 +200,9 @@ fn parse_config(text: &str) -> Result<Config, String> {
         blocked_destinations: raw
             .blocked_destinations
             .iter()
-            .map(|text| Prefix::parse(text).map_err(|error| format!("blocked_destinations: {error}")))
+            .map(|text| {
+                Prefix::parse(text).map_err(|error| format!("blocked_destinations: {error}"))
+            })
             .collect::<Result<_, _>>()?,
         control_server: socket_address("control_server", &raw.control_server)?,
         control_certificate: raw.control_certificate,
@@ -319,7 +321,11 @@ fn verdict(check: &Check, started: Instant, now: Instant, grace: Duration) -> Ve
     Verdict::Allowed(check.session.clone())
 }
 
-fn record(check: &mut Check, result: Result<crate::control::PeerStatus, ControlError>, key: &[u8; 32]) {
+fn record(
+    check: &mut Check,
+    result: Result<crate::control::PeerStatus, ControlError>,
+    key: &[u8; 32],
+) {
     match result {
         Ok(status) if decode_key(&status.peer_wg_pubkey).ok() == Some(*key) => {
             check.last_ok = Some(Instant::now());
@@ -329,7 +335,10 @@ fn record(check: &mut Check, result: Result<crate::control::PeerStatus, ControlE
             check.error = None;
         }
         Ok(_) => check.rejected = Some("제어 서버가 준 상대 공개키가 등록값과 다름".into()),
-        Err(ControlError::Rejected { status: 403, reason }) => check.rejected = Some(reason),
+        Err(ControlError::Rejected {
+            status: 403,
+            reason,
+        }) => check.rejected = Some(reason),
         // 빈도 제한(429), 서버 오류, 연결 실패는 닿지 않은 것으로 보고 유예 안에서 기다린다.
         Err(error) => check.error = Some(error.to_string()),
     }
@@ -698,10 +707,10 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
 }
 
 pub fn run() -> Result<ExitCode, String> {
-    let path = std::env::var("HOMEVPN_AGENT_CONFIG")
-        .unwrap_or_else(|_| "/etc/homevpn/agent.json".into());
-    let text =
-        fs::read_to_string(&path).map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
+    let path =
+        std::env::var("HOMEVPN_AGENT_CONFIG").unwrap_or_else(|_| "/etc/homevpn/agent.json".into());
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
     let config = Arc::new(parse_config(&text)?);
     let private_key = read_private_key(&config.private_key_file)?;
     let control = Arc::new(ControlClient::new(
@@ -744,7 +753,10 @@ mod tests {
         assert_eq!(config.check_interval, Duration::from_secs(2));
         assert_eq!(config.unreachable_grace, Duration::from_secs(60));
         assert_eq!(config.blocked_destinations[1].to_string(), "192.168.0.0/16");
-        assert_eq!(config.blocked_destinations[2].to_string(), "169.254.169.254/32");
+        assert_eq!(
+            config.blocked_destinations[2].to_string(),
+            "169.254.169.254/32"
+        );
         assert_eq!(config.tunnel_prefix.to_string(), "10.99.0.0/24");
     }
 
@@ -757,8 +769,11 @@ mod tests {
         assert!(broken(r#""10.0.0.0/8", "192.168.1.77/16", "169.254.169.254""#, "").is_err());
         assert!(broken("10.0.0.0/8", "10.0.0.0/33").is_err());
         assert!(broken(r#""status_file""#, r#""typo": 1, "status_file""#).is_err());
-        assert!(broken(r#""status_file": "/run/agent/status.json""#,
-            r#""status_file": "s", "control_unreachable_grace_seconds": 0"#).is_err());
+        assert!(broken(
+            r#""status_file": "/run/agent/status.json""#,
+            r#""status_file": "s", "control_unreachable_grace_seconds": 0"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -792,29 +807,60 @@ mod tests {
         let started = Instant::now();
         let grace = Duration::from_secs(60);
         let mut check = Check::default();
-        assert_eq!(verdict(&check, started, started, grace), Verdict::Allowed(None));
+        assert_eq!(
+            verdict(&check, started, started, grace),
+            Verdict::Allowed(None)
+        );
         let later = started + Duration::from_secs(61);
-        assert!(matches!(verdict(&check, started, later, grace), Verdict::Unreachable(_)));
+        assert!(matches!(
+            verdict(&check, started, later, grace),
+            Verdict::Unreachable(_)
+        ));
         record(
             &mut check,
-            Ok(crate::control::PeerStatus { peer_wg_pubkey: KEY.into(), session: Some("s1".into()) }),
+            Ok(crate::control::PeerStatus {
+                peer_wg_pubkey: KEY.into(),
+                session: Some("s1".into()),
+            }),
             &decode_key(KEY).unwrap(),
         );
         let ok_at = check.last_ok.unwrap();
-        assert_eq!(verdict(&check, started, ok_at, grace), Verdict::Allowed(Some("s1".into())));
-        record(&mut check, Err(ControlError::Unreachable("x".into())), &[0; 32]);
-        assert_eq!(verdict(&check, started, ok_at + grace, grace), Verdict::Allowed(Some("s1".into())));
+        assert_eq!(
+            verdict(&check, started, ok_at, grace),
+            Verdict::Allowed(Some("s1".into()))
+        );
         record(
             &mut check,
-            Err(ControlError::Rejected { status: 403, reason: "revoked_device".into() }),
+            Err(ControlError::Unreachable("x".into())),
             &[0; 32],
         );
-        assert_eq!(verdict(&check, started, ok_at, grace), Verdict::Rejected("revoked_device".into()));
+        assert_eq!(
+            verdict(&check, started, ok_at + grace, grace),
+            Verdict::Allowed(Some("s1".into()))
+        );
         record(
             &mut check,
-            Ok(crate::control::PeerStatus { peer_wg_pubkey: KEY.into(), session: None }),
+            Err(ControlError::Rejected {
+                status: 403,
+                reason: "revoked_device".into(),
+            }),
+            &[0; 32],
+        );
+        assert_eq!(
+            verdict(&check, started, ok_at, grace),
+            Verdict::Rejected("revoked_device".into())
+        );
+        record(
+            &mut check,
+            Ok(crate::control::PeerStatus {
+                peer_wg_pubkey: KEY.into(),
+                session: None,
+            }),
             &[1; 32],
         );
-        assert!(matches!(verdict(&check, started, ok_at, grace), Verdict::Rejected(_)));
+        assert!(matches!(
+            verdict(&check, started, ok_at, grace),
+            Verdict::Rejected(_)
+        ));
     }
 }
