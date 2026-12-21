@@ -161,19 +161,21 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 - Lightsail 방화벽(인바운드): UDP 51820은 모든 IPv4, TCP 22는 관리 PC의 공인 IP만. ping은 막아도 된다(터널 확인 ping은 터널 안으로 간다). 제어 서버를 같은 서버에 둘 때만 TCP 8443을 연다(아직 열지 않았다).
 - `nftables.service`가 켜져 있어도 된다. 게이트웨이 유닛이 그 뒤에 올라가고 그 재시작을 따라간다(4.7).
 
-### 4.2 파일 옮기기 **[코드로만 확인]**
+### 4.2 스크립트 옮기기 **[실서버 실행 확인]**
 
-저장소의 세 파일을 서버로 옮긴다. 저장소 전체를 서버에 받을 필요는 없다.
-
-```
-scp scripts/gateway.sh scripts/gateway.conf.example scripts/homevpn-gateway.service <서버>:
-```
-
-서버에서 스크립트를 유닛이 쓰는 경로에 둔다.
+저장소 전체를 서버에 받을 필요는 없다. 스크립트, 유닛(4.7), 설정(4.5)만 옮긴다. 개발 PC의 저장소 루트에서:
 
 ```
-sudo install -D -m 755 gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh
+scp scripts/gateway.sh <서버>:/tmp/gateway.sh
 ```
+
+서버에서 유닛이 쓰는 경로에 root 소유로 둔다.
+
+```
+sudo install -D -m 755 -o root -g root /tmp/gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh && rm /tmp/gateway.sh
+```
+
+스크립트를 고쳐 다시 올릴 때는 디렉터리가 이미 있으므로 `-D` 없이 `sudo install -m 755 -o root -g root /tmp/gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh`. 그 뒤 `sudo systemctl restart homevpn-gateway`로 반영한다.
 
 ### 4.3 키 생성 **[실서버 실행 확인]**
 
@@ -182,12 +184,11 @@ sudo install -D -m 755 gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh
 ```
 sudo -i
 umask 077
-mkdir -p /etc/homevpn-gateway
+install -d -m 700 /etc/homevpn-gateway
 openssl genpkey -algorithm X25519 -out /tmp/gw.pem
 openssl pkey -in /tmp/gw.pem -outform DER | tail -c 32 | base64 > /etc/homevpn-gateway/private.key
 openssl pkey -in /tmp/gw.pem -pubout -outform DER | tail -c 32 | base64 > /etc/homevpn-gateway/public.key
 rm /tmp/gw.pem
-chmod 700 /etc/homevpn-gateway
 chmod 600 /etc/homevpn-gateway/private.key
 exit
 ```
@@ -207,12 +208,15 @@ Ubuntu 24.04에서 0.7.11이 설치됐고 `gateway.sh`가 그대로 동작했다
 
 ### 4.5 설정 파일 **[실서버 실행 확인]**
 
-`scripts/gateway.conf.example`을 복사해 채운다. `gateway.sh`가 이 파일을 셸 코드로 읽으므로(`.`) root만 쓸 수 있게 둔다.
+`scripts/gateway.conf.example`의 자리표시자를 개발 PC에서 바꾸고, 그 출력을 ssh 표준입력으로 넘겨 서버에 바로 쓴다. 키가 든 값이 서버의 `/tmp`나 개발 PC의 파일로 남지 않는다. `gateway.sh`가 이 파일을 셸 코드로 읽으므로(`.`) root 소유 0600으로 둔다. `/etc/homevpn-gateway`는 4.3에서 만들었다.
 
 ```
-sudo install -m 600 gateway.conf.example /etc/homevpn-gateway/gateway.conf
-sudoedit /etc/homevpn-gateway/gateway.conf
+sed -e 's#<클라이언트 공개키>#<실제 클라이언트 공개키>#' \
+    -e 's#<게이트웨이 공인 IPv4>#<실제 공인 IPv4>#' scripts/gateway.conf.example |
+  ssh <서버> 'sudo install -m 600 /dev/stdin /etc/homevpn-gateway/gateway.conf'
 ```
+
+표준입력이 설정 내용이므로 서버의 sudo가 비밀번호를 묻지 않아야 한다. 고칠 때는 서버에서 `sudoedit /etc/homevpn-gateway/gateway.conf` 뒤 `sudo systemctl restart homevpn-gateway`.
 
 ```
 WG_INTERFACE=wg0
@@ -221,7 +225,7 @@ TUNNEL_ADDRESS=10.66.0.1/24
 LISTEN_PORT=51820
 PRIVATE_KEY_FILE=/etc/homevpn-gateway/private.key
 PEERS="<클라이언트 공개키>,10.66.0.2/32"
-BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 <공인 IPv4>/32"
+BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 <게이트웨이 공인 IPv4>/32"
 PYTHON=/usr/bin/python3
 STATE_DIR=/var/lib/homevpn-gateway
 ```
@@ -274,10 +278,18 @@ sysctl net.ipv4.ip_forward                # 1
 
 ### 4.7 재부팅 뒤 유지(systemd) **[실서버 실행 확인: 재부팅 1회]**
 
+개발 PC에서 유닛 파일을 옮긴다.
+
 ```
-sudo install -m 644 homevpn-gateway.service /etc/systemd/system/
+scp scripts/homevpn-gateway.service <서버>:/tmp/
+```
+
+서버에서 설치하고 켠다.
+
+```
+sudo install -m 644 /tmp/homevpn-gateway.service /etc/systemd/system/ && rm /tmp/homevpn-gateway.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now homevpn-gateway
+sudo systemctl enable --now homevpn-gateway.service
 ```
 
 `scripts/homevpn-gateway.service`는 oneshot 유닛이다(`RemainAfterExit=yes`).
