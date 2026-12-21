@@ -7,7 +7,7 @@
 #   HV_EGRESS_CHECK=10.66.0.1:8080을 더하면 클라이언트의 송신 IP 확인을 게이트웨이의 확인 엔드포인트로 한다
 #   (없으면 공용 확인 서비스). 어느 쪽이든 아래 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다.
 #   HV_REVOKED=1을 더하면 게이트웨이에서 이 기기의 피어를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
-#   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)는 HV_BLOCKED_LABEL에 결과에 적을 설명을 준다.
+#   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)도 HV_REVOKED=1을 주고, HV_BLOCKED_LABEL에 결과에 적을 설명을 준다.
 #
 # 필요: unshare, slirp4netns, curl, dig, openssl, ping, ss, pgrep, bc, python3, client/target/release/homevpn.
 # 네임스페이스 안의 /run은 비우므로 클라이언트 키는 /run 밖에 둔다. 결과는 .lab/results/real-exit-*.txt.
