@@ -66,3 +66,9 @@ lab-measure-rust: .venv client/target/release/homevpn
 	  while pgrep -x 'cargo|rustc' > /dev/null; do echo "빌드 진행 중: 30초 대기"; sleep 30; done; \
 	  echo "== lab-measure-rust $$i/3 =="; HV_PEER=rust bash lab/lab.sh measure || exit 1; \
 	done
+
+# M2 집 직접 연결 ②: home에 Home Agent(homevpn agent)를 띄우고 전달·NAT, 집 LAN·관리 포트 차단, 재연결,
+# 제어 서버 불통 유예, 폐기 뒤 끊기까지의 시간을 본다. 3회.
+.PHONY: lab-agent
+lab-agent: .venv client/target/release/homevpn
+	@for i in 1 2 3; do echo "== lab-agent $$i/3 =="; bash lab/lab.sh agent || exit 1; done

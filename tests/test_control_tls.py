@@ -96,6 +96,17 @@ class ControlTlsTest(unittest.TestCase):
         stats = cli.stats()
         self.assertGreaterEqual(stats["sessions_issued"], 1)
 
+    def test_peer_status_and_fresh_session(self):
+        cli, home = self.client("cli"), self.client("home")
+        session = cli.open_session("home")["session"]
+        status = home.request("GET", "/peers/cli")
+        self.assertEqual((status["session"], status["peer_wg_pubkey"]), (session, "A" * 43 + "="))
+        fresh = cli.request("POST", "/sessions", {"peer": "home", "fresh": True})["session"]
+        self.assertNotEqual(fresh, session)
+        self.assertEqual(home.request("GET", "/peers/cli")["session"], fresh)
+        self.assertRejected("pair_not_approved", home.request, "GET", "/peers/other")
+        self.assertRejected("bad_request", cli.request, "POST", "/sessions", {"peer": "home", "fresh": "yes"})
+
     def test_unregistered_ca_signed_certificate(self):
         client = self.client("x", f"{self.dir}/unregistered.pem", f"{self.dir}/unregistered.key")
         self.assertRejected("unregistered_device", client.open_session, "home")

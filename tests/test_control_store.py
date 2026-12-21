@@ -37,6 +37,29 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((from_client["peer_wg_pubkey"], from_home["peer_wg_pubkey"]), (KEY_B, KEY_A))
         self.assertEqual(from_client["expires_at"], 1060.0)
 
+    def test_fresh_session_replaces_active_one(self):
+        first = self.store.open_session("cli", "home")["session"]
+        self.store.put_offer("cli", first, json.dumps(OFFER), OFFER)
+        second = self.store.open_session("cli", "home", fresh=True)["session"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.store.open_session("home", "cli")["session"], second)
+        self.assertIsNone(self.store.get_offer("home", second))  # 지난 시도의 후보는 따라오지 않는다
+        self.assertRejected("session_expired", self.store.get_offer, "home", first)
+        self.assertEqual(self.store.stats()["sessions_expired"], 1)
+
+    def test_peer_status_does_not_create_sessions(self):
+        status = self.store.peer_status("home", "cli")
+        self.assertEqual((status["session"], status["peer_wg_pubkey"]), (None, KEY_A))
+        self.assertEqual(self.store.stats()["sessions_issued"], 0)
+        session = self.store.open_session("cli", "home")["session"]
+        self.assertEqual(self.store.peer_status("home", "cli")["session"], session)
+        self.now[0] = 1060.0
+        self.assertIsNone(self.store.peer_status("home", "cli")["session"])
+        self.assertRejected("pair_not_approved", self.store.peer_status, "home", "other")
+        self.store.revoke_device("cli")
+        self.assertRejected("pair_not_approved", self.store.peer_status, "home", "cli")
+        self.assertRejected("revoked_device", self.store.peer_status, "cli", "home")
+
     def test_offer_exchange(self):
         session = self.store.open_session("cli", "home")["session"]
         self.assertIsNone(self.store.get_offer("home", session))

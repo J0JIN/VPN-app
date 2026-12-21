@@ -1,11 +1,13 @@
 """제어 서버: TLS 1.3 상호 인증 위의 HTTP JSON API. 관리 명령은 없다(control.admin).
 
-  POST /sessions               {"peer": 이름}           세션 발급 또는 활성 세션 반환
+  POST /sessions               {"peer": 이름[, "fresh": true]}  세션 발급 또는 활성 세션 반환. fresh면 늘 새로 발급
+  GET  /peers/<이름>           쌍 승인 확인과 활성 세션 ID. 세션을 만들지 않는다
   PUT  /sessions/<id>/offer    {"ufrag", "pwd", "candidates"}
   GET  /sessions/<id>/offer    상대 후보, 없으면 null
   GET  /stats                  발급·만료·거부 수
 
 로그에는 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 후보 개수만 남긴다.
+Home Agent가 2초마다 부르는 peer_status는 거부될 때만 남긴다(성공을 다 남기면 하루 4만 줄이 넘는다).
 """
 import argparse
 import hashlib
@@ -25,6 +27,7 @@ IO_TIMEOUT = 5.0  # 수신 한 번마다의 유휴 제한
 CONNECTION_DEADLINE = 10.0  # 핸드셰이크부터 응답까지 연결 하나의 전체 마감
 MAX_CONNECTIONS = 64
 OFFER_PATH = re.compile(r"^/sessions/([A-Za-z0-9_-]{1,64})/offer$")
+PEER_PATH = re.compile(r"^/peers/([A-Za-z0-9_.-]{1,64})$")
 
 
 def log(**fields):
@@ -72,13 +75,18 @@ class Handler(BaseHTTPRequestHandler):
             device = store.authenticate(hashlib.sha256(cert).hexdigest())
             limiter.check(device)
             match = OFFER_PATH.match(self.path)
+            peer_match = PEER_PATH.match(self.path)
             if method == "POST" and self.path == "/sessions":
                 operation = "open_session"
                 body = self.parse_json(raw)
-                if not isinstance(body, dict) or not isinstance(body.get("peer"), str):
+                if (not isinstance(body, dict) or not isinstance(body.get("peer"), str)
+                        or not isinstance(body.get("fresh", False), bool)):
                     raise Rejected("bad_request", 400)
-                result = store.open_session(device, body["peer"])
+                result = store.open_session(device, body["peer"], fresh=body.get("fresh", False))
                 session_id = result["session"]
+            elif peer_match and method == "GET":
+                operation = "peer_status"
+                result = store.peer_status(device, peer_match.group(1))
             elif match and method == "PUT":
                 operation, session_id = "put_offer", match.group(1)
                 offer = self.parse_json(raw)
@@ -103,7 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # 예상하지 못한 오류(DB 오류 등)도 응답하고, 종류만 남긴다
             status, result = 500, {"error": "internal_error"}
             fields["error"] = type(error).__name__
-        log(device=device, op=operation, session=(session_id or "-")[:8], status=status, **fields)
+        if not (operation == "peer_status" and status == 200):
+            log(device=device, op=operation, session=(session_id or "-")[:8], status=status, **fields)
         self.send_json(status, result)
 
     def do_GET(self):
