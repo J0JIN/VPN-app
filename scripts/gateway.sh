@@ -25,7 +25,14 @@ TABLE=homevpn_gateway
 # 이름이 같아도 WireGuard가 아닌 인터페이스(설정 실수로 바깥 인터페이스 이름을 준 경우 등)는 지우지 않는다.
 wireguard_exists() { ip -d -o link show dev "$WG_INTERFACE" 2> /dev/null | grep -q " wireguard "; }
 
+refuse_foreign_interface() {
+  if ! wireguard_exists && ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then
+    echo "$WG_INTERFACE가 WireGuard가 아닌 인터페이스로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
+  fi
+}
+
 down() {
+  refuse_foreign_interface
   if wireguard_exists; then ip link del "$WG_INTERFACE"; fi
   printf 'add table inet %s\ndelete table inet %s\n' $TABLE $TABLE | nft -f -
   if [ -f "$STATE_DIR/ip_forward" ]; then
@@ -36,9 +43,7 @@ down() {
 
 if [ "$ACTION" = down ]; then down; exit 0; fi
 [ "$ACTION" = up ] || { echo "사용법: gateway.sh up|down <설정 파일>" >&2; exit 2; }
-if ! wireguard_exists && ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then
-  echo "$WG_INTERFACE가 WireGuard가 아닌 인터페이스로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
-fi
+refuse_foreign_interface
 
 mkdir -p "$STATE_DIR"
 # 원래 값은 처음 올릴 때만 남긴다. 다시 올릴 때 덮으면 우리가 켠 값을 원래 값으로 착각한다.
