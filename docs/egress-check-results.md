@@ -64,6 +64,7 @@
 | 서버 재부팅 | 1분 안에 `homevpn-gateway`, `homevpn-egress` active, 8080 수신, nft 규칙 복구. 리뷰 반영 전 코드로 1회. 반영은 유닛 순서(After·BindsTo·WantedBy)를 바꾸지 않아 다시 하지 않았다 |
 | `make lab-exit` / `lab-exit-blocked` | 통과 53·실패 0 / 통과 37·실패 0(리뷰 반영 전후 각 1회) |
 | `make lab-fixed` / `lab-direct`(3회) / `lab-blocked` | 합격 / 합격 / 합격(리뷰 반영 전). 호스트 기본 경로와 DNS 변경 없음. 반영은 이 시험들이 쓰는 경로를 바꾸지 않는다 |
+| main `1a89c1f` 병합 뒤 | `make test` 44개, `make client-check`(Rust 15개), `real_exit.sh`(새 엔드포인트) 통과 32·실패 0, `lab-exit` 53·0, `lab-exit-blocked` 37·0, `lab-fixed`·`lab-direct`(3회)·`lab-blocked`·`lab-control` 합격. 시작 때 부하 0.03 |
 
 시작 때 Target PC 1분 부하 평균은 1.7~4.1이었다(다른 세션 작업). 이번 판정은 시간·처리량 기준이 없어 부하 영향은 보지 않았다.
 
