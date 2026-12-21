@@ -138,6 +138,8 @@ async def main(args):
     me = {"name": args.name, "pubkey": args.pubkey}
     connection = aioice.Connection(ice_controlling=args.controlling, stun_server=(args.server, STUN_PORT), use_ipv6=False)
     adapter = Adapter(connection)
+    # lab-measure용: 실행 중에 어댑터 집계를 상태 파일에 쓴다. 전달 동작은 바꾸지 않는다.
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, lambda: (status.update(adapter=adapter.stats), write()))
     pump = None
 
     async def signal_rpc(**req):
