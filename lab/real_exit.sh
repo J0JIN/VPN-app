@@ -4,9 +4,12 @@
 #
 #   HV_GATEWAY=<게이트웨이 공인 IPv4> HV_GATEWAY_KEY=<게이트웨이 공개키> HV_CLIENT_KEY=<클라이언트 개인키 파일> \
 #     bash lab/real_exit.sh
+#   HV_REVOKED=1을 더하면 게이트웨이에서 이 기기의 피어를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
 #
-# 필요: slirp4netns, curl, dig, openssl, client/target/release/homevpn. 결과는 .lab/results/real-exit-*.txt.
-# 게이트웨이 쪽 확인(차단 카운터, 게이트웨이 자신에서는 닿는지)은 서버에서 따로 한다(docs/gateway-deploy.md).
+# 필요: unshare, slirp4netns, curl, dig, openssl, ping, ss, pgrep, bc, python3, client/target/release/homevpn.
+# 네임스페이스 안의 /run은 비우므로 클라이언트 키는 /run 밖에 둔다. 결과는 .lab/results/real-exit-*.txt.
+# "게이트웨이 제한" 항목은 연결이 안 되는 것만 본다. 게이트웨이 nft가 막았는지는 서버의 차단 카운터로 따로 확인한다
+# (docs/m1-results.md 실서버 절).
 set -u
 cd "$(dirname "$0")/.."
 : "${HV_GATEWAY:?}" "${HV_GATEWAY_KEY:?}" "${HV_CLIENT_KEY:?}"
@@ -52,7 +55,7 @@ echo "nameserver 10.0.2.3" > $R/resolv.conf  # slirp4netns의 DNS(호스트 reso
 mount --bind $R/resolv.conf /etc/resolv.conf
 
 BIN=$PWD/client/target/release/homevpn
-GW=$HV_GATEWAY
+GATEWAY=$HV_GATEWAY
 TIMEOUT=10
 RESULTS=.lab/results/real-exit-$(date +%Y%m%dT%H%M%S).txt
 CHECK_IP=$(dig +short checkip.amazonaws.com A | grep -E '^[0-9.]+$' | head -1)
@@ -61,15 +64,15 @@ openssl pkey -in $R/wrong.pem -pubout -outform DER | tail -c 32 | base64 > $R/wr
 exit_json() { # exit_json <이름> <endpoint> <게이트웨이 공개키>
   cat << EOF
     "$1": {"endpoint": "$2", "public_key": "$3", "tunnel_address": "10.66.0.2/32",
-      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$CHECK_IP:80", "expected_egress_ip": "$GW"}
+      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$CHECK_IP:80", "expected_egress_ip": "$GATEWAY"}
 EOF
 }
 cat > $R/config.json << EOF
 {"private_key_file": "$HV_CLIENT_KEY", "state_dir": "$R/state", "connect_timeout_seconds": $TIMEOUT,
   "exits": {
-$(exit_json seoul $GW:51820 "$HV_GATEWAY_KEY"),
-$(exit_json unreachable $GW:51821 "$HV_GATEWAY_KEY"),
-$(exit_json wrongkey $GW:51820 "$(cat $R/wrong.pub)")
+$(exit_json seoul $GATEWAY:51820 "$HV_GATEWAY_KEY"),
+$(exit_json unreachable $GATEWAY:51821 "$HV_GATEWAY_KEY"),
+$(exit_json wrongkey $GATEWAY:51820 "$(cat $R/wrong.pub)")
   }}
 EOF
 
@@ -122,11 +125,11 @@ capture_start() {
 }
 capture_stop() { kill -TERM $capture_pid && wait $capture_pid && [ -f $R/$1.ready ] && touch $R/$1.ok; }
 # capture <이름> <게이트웨이 UDP 포트>: 그 포트로 가는 WireGuard UDP와 ARP 말고 나간 패킷
-outside_gateway() { grep -Ev "^(arp|ipv4 udp [0-9.]+ [0-9]+ $GW $2)\$" $R/$1.capture; }
+outside_gateway() { grep -Ev "^(arp|ipv4 udp [0-9.]+ [0-9]+ $GATEWAY $2)\$" $R/$1.capture; }
 no_leak() { [ -f $R/$1.ok ] && [ -z "$(outside_gateway $1 $2)" ]; }
 report_capture() {
   note "$1 캡처: 정상 종료 $([ -f $R/$1.ok ] && echo 예 || echo 아니오), 나간 패킷 $(wc -l < $R/$1.capture)개," \
-    "그중 게이트웨이 UDP $(grep -Ec "^ipv4 udp [0-9.]+ [0-9]+ $GW $2\$" $R/$1.capture)개, 그 밖의 패킷 $(outside_gateway $1 $2 | wc -l)개"
+    "그중 게이트웨이 UDP $(grep -Ec "^ipv4 udp [0-9.]+ [0-9]+ $GATEWAY $2\$" $R/$1.capture)개, 그 밖의 패킷 $(outside_gateway $1 $2 | wc -l)개"
   outside_gateway $1 $2 | sort | uniq -c | head -5 | while read -r line; do note "  $line"; done
   if [ -n "$(outside_gateway $1 $2)" ]; then tail -4 $R/egress-ports | while read -r line; do note "  확인 요청 기록: $line"; done; fi
 }
@@ -141,14 +144,40 @@ connect_ms() { for i in 1 2 3 4 5; do curl -s -o /dev/null -m 3 -w '%{time_conne
 down_mbps() { curl -s -o /dev/null -m 60 -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=10000000' | awk '{printf "%.1f", $1*8/1e6}'; }
 up_mbps() { head -c 5000000 /dev/zero | curl -s -o /dev/null -m 60 -w '%{speed_upload}' --data-binary @- 'https://speed.cloudflare.com/__up' | awk '{printf "%.1f", $1*8/1e6}'; }
 
+blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트>
+  capture_start $1
+  local start exit_code elapsed
+  start=$(date +%s.%N)
+  hv connect $1 > /dev/null
+  exit_code=$?
+  elapsed=$(echo "$(date +%s.%N) - $start" | bc)
+  attempt_traffic
+  capture_stop $1
+  note "$2: connect 소요 ${elapsed}초(제한 ${TIMEOUT}초), 오류: $(hv status --json | grep -o '"error": *"[^"]*"')"
+  blocked() { [ $exit_code = 1 ] && [ "$(echo "$elapsed < $TIMEOUT + 1" | bc)" = 1 ] && status_is BLOCKED "$1"; }
+  check "$2: 종료 코드 1, BLOCKED, 출구 $1 유지, 제한 시간 + 1초 안" blocked $1
+  check "$2: BLOCKED 상태에서 hv0 없음" fails ip link show hv0
+  check "$2: 캡처에 게이트웨이 UDP 말고 나간 패킷 없음" no_leak $1 $3
+  report_capture $1 $3
+  hv disconnect
+  check "$2: disconnect 뒤 연결 전과 같음" same_as_before after-$1
+}
 note "실행: $(date -Is), Target PC 부하: $(cut -d' ' -f1-3 /proc/loadavg), 확인 서비스 checkip.amazonaws.com($CHECK_IP)"
 snapshot before
 host_ip=$(egress)
-check "연결 전: 확인 서비스가 본 출발지가 있음(게이트웨이 주소가 아님)" sh -c "[ -n '$host_ip' ] && [ '$host_ip' != $GW ]"
+# 응답 본문은 밖에서 온 값이라 셸 문자열에 넣지 않는다.
+seen_home_address() { [ -n "$host_ip" ] && [ "$host_ip" != "$GATEWAY" ]; }
+check "연결 전: 확인 서비스가 본 출발지가 있음(게이트웨이 주소가 아님)" seen_home_address
 check "연결 전: 공용 DNS(1.1.1.1)가 본 출발지도 같은 주소" test "$(dns_seen_source @1.1.1.1)" = "$host_ip"
-check "연결 전: 게이트웨이 공인 IP의 SSH에 터널 밖으로 닿음(아래 차단 시험의 전제)" tcp_open telnet://$GW:22
+check "연결 전: 게이트웨이 공인 IP의 SSH에 터널 밖으로 닿음(아래 차단 시험의 전제)" tcp_open telnet://$GATEWAY:22
 check "연결 전: slirp DNS(10.0.2.3, ISP DNS 역할) 응답" test -n "$(dig +short +time=3 +tries=1 @10.0.2.3 example.com A)"
-note "측정(터널 없음): TCP 연결 시간 중앙값 1.1.1.1:443 $(connect_ms https://1.1.1.1/)ms, 게이트웨이 22/tcp $(connect_ms telnet://$GW:22)ms," \
+# 게이트웨이의 PEERS에서 이 기기를 뺐을 때(폐기) 연결이 거부되는지만 본다.
+if [ "${HV_REVOKED:-}" = 1 ]; then
+  blocked_case seoul "폐기한 피어(게이트웨이 PEERS에서 뺌)" 51820
+  note "합계: 통과 $pass, 실패 $failed. 결과: $RESULTS"
+  [ $failed = 0 ]; exit
+fi
+note "측정(터널 없음): TCP 연결 시간 중앙값 1.1.1.1:443 $(connect_ms https://1.1.1.1/)ms, 게이트웨이 22/tcp $(connect_ms telnet://$GATEWAY:22)ms," \
   "내려받기 10MB $(down_mbps)Mbps, 올리기 5MB $(up_mbps)Mbps"
 
 capture_start connected
@@ -158,16 +187,16 @@ connect_rc=$?
 note "connect seoul 소요: $(echo "$(date +%s.%N) - $start" | bc)초"
 connected() { [ $connect_rc = 0 ] && status_is CONNECTED seoul; }
 check "connect seoul: 종료 코드 0, CONNECTED" connected
-check "송신 IP: 확인 서비스가 본 출발지가 게이트웨이 공인 IP" test "$(egress)" = $GW
-check "DNS: 시스템 resolver(터널 안 1.1.1.1)가 본 질의 출발지가 게이트웨이 공인 IP" test "$(dns_seen_source)" = $GW
+check "송신 IP: 확인 서비스가 본 출발지가 게이트웨이 공인 IP" test "$(egress)" = $GATEWAY
+check "DNS: 시스템 resolver(터널 안 1.1.1.1)가 본 질의 출발지가 게이트웨이 공인 IP" test "$(dns_seen_source)" = $GATEWAY
 check "DNS: slirp DNS(ISP DNS 역할) 직접 질의는 막힘" fails dig +short +time=2 +tries=1 @10.0.2.3 example.com A
 check "IPv6: 터널 밖 IPv6 접속 막힘" fails curl -6 -s -m 3 -g 'http://[2606:4700:4700::1111]/'
 check "LAN: 터널 밖 같은 대역(10.0.2.2) ping 막힘" fails ping -c 1 -W 1 10.0.2.2
-check "게이트웨이 제한: 터널로 메타데이터 169.254.169.254 막힘" fails tcp_open http://169.254.169.254/
-check "게이트웨이 제한: 터널로 VPC DNS(172.26.0.2) 막힘" fails dig +short +time=2 +tries=1 @172.26.0.2 example.com A
-check "게이트웨이 제한: 터널로 게이트웨이 터널 주소의 SSH(10.66.0.1:22) 막힘" fails tcp_open telnet://10.66.0.1:22
-check "게이트웨이 제한: 터널로 게이트웨이 공인 IP의 SSH(헤어핀) 막힘" fails tcp_open --interface hv0 telnet://$GW:22
-check "게이트웨이 제한: 터널 밖으로도 게이트웨이 공인 IP의 SSH 막힘(규칙 31999 + 차단표)" fails tcp_open telnet://$GW:22
+check "게이트웨이 제한: 터널로 메타데이터 169.254.169.254 연결 안 됨" fails tcp_open http://169.254.169.254/
+check "게이트웨이 제한: 터널로 VPC DNS(172.26.0.2) 응답 없음" fails dig +short +time=2 +tries=1 @172.26.0.2 example.com A
+check "게이트웨이 제한: 터널로 게이트웨이 터널 주소의 SSH(10.66.0.1:22) 연결 안 됨" fails tcp_open telnet://10.66.0.1:22
+check "게이트웨이 제한: 터널로 게이트웨이 공인 IP의 SSH(헤어핀) 연결 안 됨" fails tcp_open --interface hv0 telnet://$GATEWAY:22
+check "게이트웨이 제한: 터널 밖으로도 게이트웨이 공인 IP의 SSH 막힘(규칙 31999 + 차단표)" fails tcp_open telnet://$GATEWAY:22
 check "MTU: 터널 1420에서 DF 1420바이트 ping(게이트웨이 터널 주소) 통과" ping -c 3 -W 2 -M do -s 1392 10.66.0.1
 check "MTU: 터널 1420에서 DF 1420바이트 ping(인터넷 1.1.1.1) 통과" ping -c 3 -W 2 -M do -s 1392 1.1.1.1
 check "MTU: 1421바이트 DF는 보내기 전에 거부" fails ping -c 1 -W 2 -M do -s 1393 10.66.0.1
@@ -176,30 +205,12 @@ note "측정(터널): ping 10.66.0.1 $(ping -q -c 10 -i 0.2 10.66.0.1 | tail -1)
 capture_stop connected
 check "바깥 인터페이스(tap0) 캡처: 게이트웨이 WireGuard UDP와 ARP 말고 나간 패킷 없음" no_leak connected 51820
 report_capture connected 51820
-no_secret() { hv status --json > $R/status.json; ! grep -qF "$(cat $HV_CLIENT_KEY)" $R/cli.log $R/connect.out $R/status.json $R/state/*; }
+no_secret() { hv status --json > $R/status.json; test -f $R/state/state.json && ! grep -qF "$(cat $HV_CLIENT_KEY)" $R/cli.log $R/connect.out $R/status.json $R/state/*; }
 check "비밀값: 로그, 상태 출력, 상태 디렉터리에 클라이언트 개인키 없음" no_secret
 hv disconnect
 check "disconnect: 종료 코드 0, 연결 전과 같음(경로, 규칙, 링크, 주소, nft, DNS)" same_as_before after-disconnect
 check "disconnect 뒤: 출발지가 연결 전 주소" test "$(egress)" = "$host_ip"
 
-blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트>
-  capture_start $1
-  local start rc elapsed
-  start=$(date +%s.%N)
-  hv connect $1 > /dev/null
-  rc=$?
-  elapsed=$(echo "$(date +%s.%N) - $start" | bc)
-  attempt_traffic
-  capture_stop $1
-  note "$2: connect 소요 ${elapsed}초(제한 ${TIMEOUT}초), 오류: $(hv status --json | grep -o '"error": *"[^"]*"')"
-  blocked() { [ $rc = 1 ] && [ "$(echo "$elapsed < $TIMEOUT + 1" | bc)" = 1 ] && status_is BLOCKED "$1"; }
-  check "$2: 종료 코드 1, BLOCKED, 출구 $1 유지, 제한 시간 + 1초 안" blocked $1
-  check "$2: BLOCKED 상태에서 hv0 없음" fails ip link show hv0
-  check "$2: 캡처에 게이트웨이 UDP 말고 나간 패킷 없음" no_leak $1 $3
-  report_capture $1 $3
-  hv disconnect
-  check "$2: disconnect 뒤 연결 전과 같음" same_as_before after-$1
-}
 blocked_case unreachable "게이트웨이 응답 없음(열리지 않은 포트 51821)" 51821
 blocked_case wrongkey "틀린 게이트웨이 공개키" 51820
 
