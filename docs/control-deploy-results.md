@@ -168,8 +168,6 @@ sudo userdel homevpn-control
 
 이어서 Lightsail 방화벽에서 TCP 8443 규칙을 지운다(콘솔). 저장소는 병합 커밋을 `git revert -m 1 <병합 커밋>`으로 되돌린다.
 
-## 매뉴얼에 넣을 내용
+## 매뉴얼
 
-- 포팅 매뉴얼 6장(제어 서버): 위 "배포 형태", "설치와 코드 갱신", "기기 등록". 열 포트는 Lightsail TCP 8443, 모든 IPv4.
-- 포팅 매뉴얼 9장(운영): 기기 인증서 갱신 절차(항목 3), DB 수동 백업(항목 7), 로그 확인 `journalctl -u homevpn-control`, 연결 제한 카운터 `sudo nft list table inet homevpn_control`.
-- 사용법: 서울 출구에 연결된 동안은 제어 서버에 닿지 않는다(알려진 사항).
+배포, 갱신, 기기 등록, 실서버 검증, 되돌리기는 [porting-manual.md](porting-manual.md) 6장으로, 인증서 갱신·DB 백업·로그·카운터는 9장의 "제어 서버 운영"으로, 서울 출구 연결 중 제어 서버에 닿지 않는 제약은 [usage.md](usage.md)의 "알려진 제약"으로 옮겼다.
