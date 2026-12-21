@@ -178,6 +178,16 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for _ in range(5):
     sock.sendto(b"x" * 48, (local[1], local[2]))
 ' $R/cli.json
+  if [ -n "$RUST_PEER" ]; then
+    # 같은 기기(cli)의 다른 프로세스가 어댑터 소켓으로 보낸 5개. 로컬 WireGuard가 보낸 것이 아니므로 버려야 한다.
+    ip netns exec cli "$PY" -c '
+import json, socket, sys
+port = json.load(open(sys.argv[1]))["adapter_port"]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(5):
+    sock.sendto(b"x" * 148, ("127.0.0.1", port))
+' $R/cli.json
+  fi
   sleep 0.2
 fi
 if [ "$MODE" = blocked ]; then count=3; else count=100; fi

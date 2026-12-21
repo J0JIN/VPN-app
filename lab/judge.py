@@ -88,6 +88,9 @@ def main(mode, run, timeout, out):
         }
         if mode == "fixed":  # lab.sh가 제3자 주소에서 cli로 보낸 5개
             checks["제3자 데이터그램 5개를 버림"] = (cli.get("adapter") or {}).get("dropped_foreign_packets") == 5
+            if os.environ.get("HV_PEER") == "rust":  # lab.sh가 cli의 다른 프로세스에서 어댑터 소켓으로 보낸 5개
+                checks["어댑터 소켓에 온 로컬 데이터그램 5개를 버림"] = \
+                    (cli.get("adapter") or {}).get("dropped_local_packets") == 5
         if mode == "control":
             control = control_checks(run, puts)
             checks.update(control.pop("checks"))
