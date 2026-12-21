@@ -306,7 +306,8 @@ fn public_addresses(candidates: &[String]) -> Vec<Ipv4Addr> {
 
 /// 진단 포트가 알려 줄 집의 공인 주소. srflx가 하나면 그것, 없으면(STUN 무응답, 집 PC가 공인 IP를 직접 가짐)
 /// 공인 대역의 host 주소가 하나일 때 그것. 여러 개라 고를 수 없으면 None(클라이언트는 BLOCKED).
-fn home_address(candidates: &[String]) -> Option<Ipv4Addr> {
+/// host는 막힌 대역(늘 막는 대역과 설정의 집 LAN), 터널 대역, 예약 대역을 빼서 LAN 주소를 공인 주소로 알리지 않는다.
+fn home_address(config: &Config, candidates: &[String]) -> Option<Ipv4Addr> {
     let only = |addresses: Vec<Ipv4Addr>| (addresses.len() == 1).then(|| addresses[0]);
     let reflexive = public_addresses(candidates);
     if !reflexive.is_empty() {
@@ -321,13 +322,13 @@ fn home_address(candidates: &[String]) -> Option<Ipv4Addr> {
                 .flatten()
         })
         .filter(|address: &Ipv4Addr| {
-            !(address.is_private()
-                || address.is_loopback()
-                || address.is_link_local()
-                || address.is_unspecified()
-                || address.is_multicast()
-                || address.is_broadcast()
-                || Prefix::parse("100.64.0.0/10").is_ok_and(|shared| shared.contains(*address)))
+            candidate_allowed(config, *address)
+                && !address.is_loopback()
+                && !["0.0.0.0/8", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4"]
+                    .iter()
+                    .any(|reserved| {
+                        Prefix::parse(reserved).is_ok_and(|prefix| prefix.contains(*address))
+                    })
         })
         .collect();
     hosts.sort();
@@ -585,7 +586,7 @@ impl Attempt<'_> {
             return (error, false);
         }
         report.set("blocked_public_addresses", json!(public_addresses));
-        let address = home_address(&local_offer.candidates);
+        let address = home_address(config, &local_offer.candidates);
         *HOME_ADDRESS.lock().expect("집 주소 잠금") = address;
         report.set("home_address", json!(address));
         if let Err(error) = self.retry(deadline, || {
@@ -819,7 +820,13 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
                 let attempts = report.value["attempts"].as_u64().unwrap_or(0) + 1;
                 report.set("attempts", json!(attempts));
                 report.set("session", json!(short(&session)));
-                for key in ["pair", "connected_at_unix", "refused_candidates", "adapter"] {
+                for key in [
+                    "pair",
+                    "connected_at_unix",
+                    "refused_candidates",
+                    "adapter",
+                    "home_address",
+                ] {
                     report.set(key, Value::Null);
                 }
                 report.state("CONNECTING", None);
@@ -1037,28 +1044,49 @@ mod tests {
         let reflexive = |address: &str| {
             format!("2 1 udp 1694498815 {address} 50000 typ srflx raddr 10.2.0.2 rport 40000")
         };
+        let config = parse_config(&sample()).unwrap();
         let public = Ipv4Addr::new(203, 0, 113, 20);
         assert_eq!(
-            home_address(&[
-                host("10.2.0.2"),
-                reflexive("203.0.113.20"),
-                reflexive("203.0.113.20")
-            ]),
+            home_address(
+                &config,
+                &[
+                    host("10.2.0.2"),
+                    reflexive("203.0.113.20"),
+                    reflexive("203.0.113.20")
+                ]
+            ),
             Some(public)
         );
         assert_eq!(
-            home_address(&[reflexive("203.0.113.20"), reflexive("198.51.100.7")]),
+            home_address(
+                &config,
+                &[reflexive("203.0.113.20"), reflexive("198.51.100.7")]
+            ),
             None
         );
         // STUN 무응답: 공인 IP를 직접 가진 집 PC
         assert_eq!(
-            home_address(&[host("203.0.113.20"), host("10.2.0.2"), host("100.64.0.5")]),
+            home_address(
+                &config,
+                &[host("203.0.113.20"), host("10.2.0.2"), host("100.64.0.5")]
+            ),
             Some(public)
         );
-        assert_eq!(home_address(&[host("10.2.0.2"), host("192.168.0.9")]), None);
         assert_eq!(
-            home_address(&[host("203.0.113.20"), host("198.51.100.7")]),
+            home_address(&config, &[host("10.2.0.2"), host("192.168.0.9")]),
             None
+        );
+        assert_eq!(
+            home_address(&config, &[host("203.0.113.20"), host("198.51.100.7")]),
+            None
+        );
+        // 터널 대역, 예약 대역(벤치마크 198.18/15)은 공인 주소로 보지 않는다
+        assert_eq!(
+            home_address(
+                &config,
+                &[host("10.99.0.2"), host("198.18.0.1"), host("203.0.113.20")]
+            ),
+            Some(public)
         );
     }
 
