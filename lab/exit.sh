@@ -260,9 +260,10 @@ sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
 
   # 다른 상태 디렉터리를 가리키는 설정으로 disconnect하면 DNS 원본을 찾지 못하므로 아무것도 지우지 않아야 한다.
   sed "s#\"state_dir\": \"$STATE_DIR\"#\"state_dir\": \"$R/other-state\"#" $R/config.json > $R/config-other.json
+  in_cli env HOMEVPN_CONFIG=$R/config-other.json "$BIN" connect seoul 2>> $R/cli.log; connect_rc=$?
   in_cli env HOMEVPN_CONFIG=$R/config-other.json "$BIN" disconnect 2>> $R/cli.log; rc=$?
   snapshot rejected-disconnect
-  check "다른 상태 디렉터리 설정의 disconnect는 거부(종료 코드 2)하고 차단표·DNS·경로를 그대로 둠" test $rc = 2 -a -z "$(diff $R/snap-connected $R/snap-rejected-disconnect)"
+  check "다른 상태 디렉터리 설정의 connect·disconnect는 거부(종료 코드 2)하고 차단표·터널·DNS·경로를 그대로 둠" test $connect_rc = 2 -a $rc = 2 -a -z "$(diff $R/snap-connected $R/snap-rejected-disconnect)"
 
   hv disconnect; rc=$?
   check "disconnect: 종료 코드 0, 경로·규칙·nft·DNS가 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-disconnect)"
@@ -338,11 +339,13 @@ EOF
   ip netns exec gw bash scripts/gateway.sh down $R/gateway.conf
   check "게이트웨이 down: wg0와 nft 표가 없고 ip_forward가 원래 값(0)" sh -c \
     "! ip -n gw link show wg0 && ! ip netns exec gw nft list table inet homevpn_gateway && [ \$(ip netns exec gw sysctl -n net.ipv4.ip_forward) = 0 ]"
-  sed 's/^WG_INTERFACE=.*/WG_INTERFACE=wan/' $R/gateway.conf > $R/gateway-misconfigured.conf
-  ip netns exec gw bash scripts/gateway.sh up $R/gateway-misconfigured.conf 2>> $R/cli.log; rc=$?
-  ip netns exec gw bash scripts/gateway.sh down $R/gateway-misconfigured.conf
-  check "게이트웨이: WG_INTERFACE에 바깥 인터페이스 이름을 주면 up은 거부하고 down은 그 인터페이스를 지우지 않음" \
-    test $rc != 0 -a -n "$(ip -n gw link show wan 2> /dev/null)"
+  sed "s/^WG_INTERFACE=.*/WG_INTERFACE=wan/" $R/gateway.conf > $R/gateway-misconfigured.conf
+  ip netns exec gw bash scripts/gateway.sh up $R/gateway.conf
+  ip netns exec gw bash scripts/gateway.sh up $R/gateway-misconfigured.conf 2>> $R/cli.log; up_rc=$?
+  ip netns exec gw bash scripts/gateway.sh down $R/gateway-misconfigured.conf 2>> $R/cli.log; down_rc=$?
+  check "게이트웨이: WG_INTERFACE에 바깥 인터페이스 이름을 주면 up·down 모두 거부하고 wan, wg0, nft 표, ip_forward를 그대로 둠" \
+    sh -c "test $up_rc != 0 -a $down_rc != 0 && ip -n gw link show wan > /dev/null && ip -n gw link show wg0 > /dev/null && ip netns exec gw nft list table inet homevpn_gateway > /dev/null && [ \$(ip netns exec gw sysctl -n net.ipv4.ip_forward) = 1 ]"
+  ip netns exec gw bash scripts/gateway.sh down $R/gateway.conf
 else
   block_gateway add && ip netns exec isp nft add chain ip lab_block_gateway forward '{ type filter hook forward priority 0; ip daddr 203.0.113.10 udp dport 51820 drop; }'
   blocked_case() { # blocked_case <이름> <출구> <기대 오류 문구>
