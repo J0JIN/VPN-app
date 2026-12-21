@@ -116,7 +116,9 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
     }
     log("터널 내부 응답 확인");
     loop {
-        match net::egress_ip(exit) {
+        let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
+        let attempt_timeout = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
+        match net::egress_ip(exit, attempt_timeout) {
             Ok(seen) if seen == exit.expected_egress_ip => break,
             Ok(seen) => {
                 return Err(format!(
@@ -219,13 +221,21 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
 }
 
 fn restore_dns(config: &Config) -> Result<(), String> {
+    let symlink = fs::symlink_metadata(net::RESOLV_CONF)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
     let original_path = resolv_original_path(config);
     let original = match fs::read_to_string(&original_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{} 읽기 실패: {error}", original_path.display())),
     };
-    match plan::dns_restore(&net::read_resolv_conf()?, &original) {
+    // 연결 중에 DNS 관리자가 링크로 바꿨으면 그쪽이 관리한다. 여기서 멈추면 disconnect가 끝나지 않아 네트워크가 잠긴다.
+    let decision = if symlink {
+        plan::DnsRestore::ChangedByOther
+    } else {
+        plan::dns_restore(&net::read_resolv_conf()?, &original)
+    };
+    match decision {
         plan::DnsRestore::WriteOriginal => net::write_resolv_conf(&original)?,
         plan::DnsRestore::AlreadyOriginal => {}
         plan::DnsRestore::ChangedByOther => log(&format!(
@@ -239,7 +249,25 @@ fn restore_dns(config: &Config) -> Result<(), String> {
 
 /// 상태 파일이 없어도 앱이 만드는 항목(차단표, 터널, 정책 규칙)은 지운다. 반복 호출해도 안전하다.
 fn disconnect(config: &Config) -> Result<ExitCode, String> {
-    let saved = load_saved(config)?;
+    // 상태 파일이 깨져도 정리는 계속한다. 남은 것은 게이트웨이 경로 규칙 하나뿐이고 평문을 내보내지 않는다.
+    let saved = load_saved(config).unwrap_or_else(|error| {
+        log(&format!(
+            "상태 파일을 읽지 못해 없는 것으로 보고 정리함: {error}"
+        ));
+        None
+    });
+    // 앱이 쓴 resolv.conf인데 원본이 이 설정의 상태 디렉터리에 없으면 다른 설정으로 연결한 것이다.
+    // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
+    if saved.is_none()
+        && !resolv_original_path(config).exists()
+        && net::read_resolv_conf().is_ok_and(|text| text.starts_with(plan::RESOLV_MARKER))
+    {
+        return Err(format!(
+            "{}는 homevpn이 쓴 내용인데 원본이 상태 디렉터리 {}에 없음. connect 때와 같은 설정(HOMEVPN_CONFIG)으로 disconnect할 것",
+            net::RESOLV_CONF,
+            config.state_dir.display()
+        ));
+    }
     net::remove_routing(saved.as_ref().map(|saved| saved.gateway));
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
     net::remove_tunnel()?;
@@ -259,13 +287,14 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// 연결 상태라면 터널이 살아 있는지 다시 확인해 마지막 확인 시각을 갱신한다.
+/// 연결 상태라면 터널이 살아 있는지 다시 확인해 마지막 확인 시각을 갱신한다. 조회는 터널을 바꾸지 않는다.
 /// 상주 서비스가 없으므로 조회할 때 확인하지 않으면 끊긴 터널을 연결로 보고하게 된다.
 fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     let mut saved = load_saved(config)?;
     let exit = saved
         .as_ref()
         .and_then(|saved| config.exits.get(&saved.exit));
+    let mut tunnel_dead = false;
     if let Some(saved) = saved
         .as_mut()
         .filter(|saved| saved.state == State::Connected)
@@ -278,10 +307,13 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             None => false,
         };
         saved.last_checked_unix = Some(now_unix());
-        if !alive {
-            block(saved, Event::CheckFailed, "터널 응답 없음".into())?;
-        }
         store(config, saved)?;
+        tunnel_dead = !alive;
+    }
+    if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
+        // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.
+        saved.state = plan::transition(saved.state, Event::CheckFailed)?;
+        saved.error = Some("터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into());
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();
     let report = plan::status(saved.as_ref(), exit, killswitch_active);

@@ -247,6 +247,23 @@ sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
   hv connect backup; rc=$?
   check "연결 중 다른 출구(backup) 요청은 거부(종료 코드 2), 출구 seoul CONNECTED 유지" test $rc = 2 -a "$(status_is CONNECTED seoul && echo yes)" = yes
 
+  check "연결 중 상태 디렉터리(state.json, resolv.conf 원본)에 개인키 없음" \
+    sh -c "test -f $STATE_DIR/state.json -a -f $STATE_DIR/resolv.conf.original && ! grep -rqF '$(cat $R/client.key)' $STATE_DIR"
+
+  # 조회는 터널을 내리지 않는다. 응답이 없으면 BLOCKED로 보고만 하고, 회복되면 다시 CONNECTED다.
+  block_gateway add && ip netns exec isp nft add chain ip lab_block_gateway forward '{ type filter hook forward priority 0; ip daddr 203.0.113.10 udp dport 51820 drop; }'
+  status_is BLOCKED seoul; reported=$?
+  in_cli ip link show hv0 > /dev/null 2>&1; tunnel=$?
+  check "status: 터널 응답이 없으면 BLOCKED로 보고하고 터널은 유지" test $reported = 0 -a $tunnel = 0
+  block_gateway delete
+  check "status: 게이트웨이가 회복되면 다시 CONNECTED" status_is CONNECTED seoul
+
+  # 다른 상태 디렉터리를 가리키는 설정으로 disconnect하면 DNS 원본을 찾지 못하므로 아무것도 지우지 않아야 한다.
+  sed "s#\"state_dir\": \"$STATE_DIR\"#\"state_dir\": \"$R/other-state\"#" $R/config.json > $R/config-other.json
+  in_cli env HOMEVPN_CONFIG=$R/config-other.json "$BIN" disconnect 2>> $R/cli.log; rc=$?
+  snapshot rejected-disconnect
+  check "다른 상태 디렉터리 설정의 disconnect는 거부(종료 코드 2)하고 차단표·DNS·경로를 그대로 둠" test $rc = 2 -a -z "$(diff $R/snap-connected $R/snap-rejected-disconnect)"
+
   hv disconnect; rc=$?
   check "disconnect: 종료 코드 0, 경로·규칙·nft·DNS가 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-disconnect)"
   check "앱과 무관한 기존 설정(nft 표, blackhole 경로, ip rule) 보존" sh -c "grep -q 'table inet lab_existing' $R/snap-after-disconnect && grep -q 'blackhole 192.0.2.251' $R/snap-after-disconnect && grep -q 'from 198.51.100.99 lookup 100' $R/snap-after-disconnect"
@@ -280,6 +297,8 @@ EOF
     ip netns exec cli env PATH=$R/shim:$PATH HOLD_IP_STEP="$2" HOMEVPN_CONFIG=$R/config.json "$BIN" connect seoul 2>> $R/cli.log &
     local connect_pid=$!
     for i in $(seq 250); do "${@:3}" > /dev/null 2>&1 && break; sleep 0.02; done
+    "${@:3}" > /dev/null 2>&1 && status_is CONNECTING seoul; reached=$?
+    check "$1: 멈출 지점에 도달했고 상태가 CONNECTING(connect 도중에 죽임)" test $reached = 0
     kill -KILL $connect_pid
     wait $connect_pid 2> /dev/null
     if [ -f $R/shim/held ]; then kill -KILL "$(cat $R/shim/held)"; fi
@@ -364,7 +383,6 @@ else
 fi
 
 check "로그, 상태 파일, 상태 출력에 개인키 없음" fails grep -rqF "$(cat $R/client.key)" $R/cli.log $R/status-last.json $RESULTS
-[ -d $STATE_DIR ] && check "상태 디렉터리에 개인키 없음" fails grep -rqF "$(cat $R/client.key)" $STATE_DIR
 note "합계: 통과 $pass, 실패 $failed"
 cp $RESULTS ".lab/results/$MODE-$(date +%Y%m%dT%H%M%S).txt"
 if [ $failed -ne 0 ]; then tail -n 20 $R/cli.log; exit 1; fi

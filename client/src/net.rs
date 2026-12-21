@@ -64,23 +64,17 @@ pub fn remove_killswitch() -> Result<(), String> {
     run("nft", &["-f", "-"], Some(&text)).map(drop)
 }
 
-fn interface_kind() -> Option<String> {
+/// 인터페이스가 없으면 None, 있으면 WireGuard인지.
+fn is_wireguard() -> Option<bool> {
     let text = run("ip", &["-d", "-o", "link", "show", "dev", INTERFACE], None).ok()?;
-    Some(
-        if text.contains(" wireguard ") {
-            "wireguard"
-        } else {
-            "other"
-        }
-        .into(),
-    )
+    Some(text.contains(" wireguard "))
 }
 
 pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
-    match interface_kind().as_deref() {
+    match is_wireguard() {
         None => run("ip", &["link", "add", INTERFACE, "type", "wireguard"], None).map(drop)?,
-        Some("wireguard") => {}
-        Some(_) => {
+        Some(true) => {}
+        Some(false) => {
             return Err(format!(
                 "{INTERFACE}가 WireGuard가 아닌 인터페이스로 이미 있음"
             ))
@@ -113,12 +107,12 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
     run("ip", &["link", "set", INTERFACE, "up"], None).map(drop)
 }
 
-/// 다른 프로그램의 같은 이름 인터페이스는 지우지 않는다. 인터페이스를 지우면 터널 경로표의 경로도 사라진다.
+/// 같은 이름이라도 WireGuard가 아닌 인터페이스는 지우지 않는다. 인터페이스를 지우면 터널 경로표의 경로도 사라진다.
 pub fn remove_tunnel() -> Result<(), String> {
-    match interface_kind().as_deref() {
-        Some("wireguard") => run("ip", &["link", "del", INTERFACE], None).map(drop),
-        _ => Ok(()),
+    if is_wireguard() == Some(true) {
+        run("ip", &["link", "del", INTERFACE], None)?;
     }
+    Ok(())
 }
 
 fn tunnel_rules(gateway: Option<Ipv4Addr>) -> Vec<String> {
@@ -211,8 +205,8 @@ pub fn ping(address: Ipv4Addr) -> bool {
 }
 
 /// 확인 서버가 본문으로 돌려주는 출발지 IP. 터널이 기본 경로이므로 터널 안으로 나간다.
-pub fn egress_ip(exit: &Exit) -> Result<Ipv4Addr, String> {
-    let timeout = Duration::from_secs(2);
+/// 연결과 읽기에 각각 timeout까지 쓴다. connect의 제한 시간을 넘기지 않게 호출하는 쪽이 남은 시간을 준다.
+pub fn egress_ip(exit: &Exit, timeout: Duration) -> Result<Ipv4Addr, String> {
     let mut stream = TcpStream::connect_timeout(&exit.egress_check.into(), timeout)
         .map_err(|error| format!("확인 서버 연결 실패: {error}"))?;
     stream
