@@ -34,6 +34,14 @@ def control_checks(run, test_server_puts):
         revoked_at = None
     rejected_at, last_ok_at = poll.get("rejected_at"), poll.get("last_ok_at")
     latency = rejected_at - revoked_at if rejected_at and revoked_at else None
+    try:
+        control_log = open(f"{run}/control.log").read()
+        public_keys = [open(f"{run}/{name}.pub").read().strip() for name in ("cli", "home")]
+    except OSError:
+        control_log, public_keys = "", []
+    # 로그 정책: 주소, 키, ICE 자격 증명이 없어야 한다(세션 ID 전체는 session= 8자만 남기는 코드로 확인)
+    log_clean = bool(control_log) and not re.search(r"\d+\.\d+\.\d+\.\d+|PRIVATE|ufrag|pwd", control_log) \
+        and not any(key in control_log for key in public_keys)
     return {
         "revoke_to_reject_seconds": latency and round(latency, 4), "poll": poll, "reopen": reopen, "stats": stats,
         "checks": {
@@ -44,6 +52,7 @@ def control_checks(run, test_server_puts):
             "폐기 뒤 새 세션 발급 거부": reopen.get("session_issued") is False
             and reopen.get("reason") == "pair_not_approved",
             "폐기로 끝난 세션 집계": stats.get("sessions_ended_by_revoke") == 1,
+            "제어 서버 로그에 주소·키 없음": log_clean,
         },
     }
 
