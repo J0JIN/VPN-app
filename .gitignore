@@ -2,3 +2,7 @@
 *.key
 *.pem
 .env
+.venv/
+.lab/
+__pycache__/
+.worktrees/
