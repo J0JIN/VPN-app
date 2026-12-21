@@ -179,14 +179,9 @@ PR②에서 볼 것(리뷰 참고 사항): 제어 서버가 세션 TTL 안에서
 - `homevpn status`의 텍스트 출력이 상태를 `Connected`처럼 쓰던 것을 JSON과 같은 `CONNECTED`로 맞췄다.
 - `control.admin`의 `pair`(역할 불일치)와 `revoke`(없는 기기, 이미 폐기)가 traceback 대신 한 줄 메시지와 0이 아닌 종료 코드로 끝난다. `make test`에 시험을 더했다.
 
-### 사용법과 설치에 들어갈 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`는 다른 작업이 고친다. 이 PR에서 그 문서에 들어갈 내용은 다음과 같다.
-
-- `homevpn peer`는 실험망 전용이다. 실제 설치에서 쓰는 명령은 PR②(`homevpn agent`)와 PR③(`homevpn connect home --path direct`)에서 생긴다.
-- 빌드에 필요한 것: Rust(검증 1.100.1), C 컴파일러(ring 빌드). `cargo build --release --locked`.
-- 실험망 명령: `make lab-rust`(판정), `make lab-measure-rust`(비용, 회차당 약 3분).
-- 제어 서버의 기기 인증서·키(`openssl req -newkey ec ... -noenc`가 만드는 PKCS#8 PEM)와 CA 인증서를 Rust 쪽이 그대로 읽는다.
+`homevpn peer`가 실험망 전용이라는 점, 빌드 요구 사항(Rust, C 컴파일러), `make lab-rust`·`make lab-measure-rust`, 기기 인증서·키 형식은 [porting-manual.md](porting-manual.md) 2·3장과 6.4로, `homevpn peer`의 제약은 [usage.md](usage.md)의 "알려진 제약"으로 옮겼다.
 
 ### 되돌리는 방법
 
@@ -646,19 +641,16 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
   - 이 실험망의 NAT(Linux masquerade)는 목적지마다 들어오는 것을 거른다. 그래서 Agent의 STUN을 막으면 ICE가 먼저 실패하고, 진단 포트까지 가지 않는다.
   - 고르는 규칙은 단위 시험으로만 확인했다.
 
-### 매뉴얼에 넣을 내용(porting-manual.md의 Home Agent 절)
+### 매뉴얼
 
-- 748행 용어표의 "확인 서버" 행: Agent에 대한 설명을 지운다. 클라우드 출구의 `egress_check`만 남긴다.
-- 771행 설정 예시: `"egress_check": ...` 줄을 지운다(남아 있으면 Agent가 모르는 항목으로 거부한다).
-- 793행 설정표: `egress_check` 행을 지운다.
-- 811행 진단 포트: 이렇게 바꾼다. "피어 터널 주소에서 온 요청에만, 이번 연결 시도에서 STUN으로 얻은 집의 공인 주소(srflx, 없으면 공인 host 주소)를 본문 한 줄로 돌려준다. 고를 수 없으면 502이고, 클라이언트는 BLOCKED가 된다." 뒤 문장(전달 고장은 `reach_check`)은 그대로 둔다.
+설정 예시·항목 표에서 `egress_check` 삭제, 진단 포트의 새 동작과 한계, 확인 서버 행 정정은 [porting-manual.md](porting-manual.md) 7.2~7.4와 8장, [usage.md](usage.md)의 "설정 파일"·"문제 해결"·"알려진 제약"에 반영했다.
 
 ### 리뷰
 
 분리된 맥락의 리뷰 1회: Critical 0, High 0, Middle 2, Low 2(제안 등급). 모두 코드로 확인했다.
 
 - 반영: host 대안이 설정의 집 LAN 대역과 예약 대역을 거르지 않아, STUN 무응답 때 LAN 주소를 집 송신 IP로 기록할 수 있었다(Middle). 상태 파일의 `home_address`가 다음 시도의 이른 실패 때 남았다(Low). 이 절의 두 문장이 단정적이었다(Low).
-- 남김(Middle): `porting-manual.md`의 Agent 설정 예시(771행)에 `egress_check`가 남아 있다. 그대로 복사하면 Agent가 모르는 항목으로 거부한다. 매뉴얼 본문은 매뉴얼 작업이 고치므로 위 "매뉴얼에 넣을 내용"에 적었다.
+- 남김(Middle): `porting-manual.md`의 Agent 설정 예시(771행)에 `egress_check`가 남아 있다. 그대로 복사하면 Agent가 모르는 항목으로 거부한다. 매뉴얼 본문은 매뉴얼 작업이 고치므로 위 "매뉴얼"에 적은 대로 반영했다.
 
 ### 되돌리는 방법
 
