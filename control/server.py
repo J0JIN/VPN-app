@@ -1,0 +1,162 @@
+"""제어 서버: TLS 1.3 상호 인증 위의 HTTP JSON API. 관리 명령은 없다(control.admin).
+
+  POST /sessions               {"peer": 이름}           세션 발급 또는 활성 세션 반환
+  PUT  /sessions/<id>/offer    {"ufrag", "pwd", "candidates"}
+  GET  /sessions/<id>/offer    상대 후보, 없으면 null
+  GET  /stats                  발급·만료·거부 수
+
+로그에는 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 후보 개수만 남긴다.
+"""
+import argparse
+import hashlib
+import json
+import re
+import ssl
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from control.store import Rejected, RateLimiter, Store
+
+MAX_BODY = 16 * 1024
+IO_TIMEOUT = 5.0  # 핸드셰이크나 요청을 보내지 않고 연결만 잡는 클라이언트를 끊는다
+OFFER_PATH = re.compile(r"^/sessions/([A-Za-z0-9_-]{1,64})/offer$")
+
+
+def log(**fields):
+    print(time.strftime("%Y-%m-%dT%H:%M:%S"), " ".join(f"{key}={value}" for key, value in fields.items()),
+          file=sys.stderr, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"  # 요청마다 연결을 닫는다. 인증서 검사도 연결마다 다시 한다.
+
+    def log_message(self, format, *args):  # 기본 로그는 요청 줄 전체(세션 ID)를 남기므로 쓰지 않는다
+        pass
+
+    def send_json(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_body(self):
+        """본문을 인증보다 먼저 읽는다. 읽지 않은 채 거부 응답 뒤 닫으면 TCP RST로 응답이 사라진다."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise Rejected("bad_request", 400) from None
+        if not 0 <= length <= MAX_BODY:
+            raise Rejected("bad_request", 413)
+        return self.rfile.read(length).decode("utf-8", "replace")
+
+    @staticmethod
+    def parse_json(raw):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise Rejected("bad_request", 400) from None
+
+    def handle_request(self, method):
+        store, limiter = self.server.store, self.server.limiter
+        device, operation, session_id, fields = "-", f"{method} ?", None, {}
+        try:
+            raw = self.read_body()
+            cert = self.connection.getpeercert(binary_form=True)
+            device = store.authenticate(hashlib.sha256(cert).hexdigest())
+            limiter.check(device)
+            match = OFFER_PATH.match(self.path)
+            if method == "POST" and self.path == "/sessions":
+                operation = "open_session"
+                body = self.parse_json(raw)
+                if not isinstance(body, dict) or not isinstance(body.get("peer"), str):
+                    raise Rejected("bad_request", 400)
+                result = store.open_session(device, body["peer"])
+                session_id = result["session"]
+            elif match and method == "PUT":
+                operation, session_id = "put_offer", match.group(1)
+                offer = self.parse_json(raw)
+                store.put_offer(device, session_id, raw, offer)
+                fields["candidates"] = len(offer["candidates"])
+                result = {"ok": True}
+            elif match and method == "GET":
+                operation, session_id = "get_offer", match.group(1)
+                offer = store.get_offer(device, session_id)
+                result = {"offer": offer and json.loads(offer)}
+                fields["found"] = offer is not None
+            elif method == "GET" and self.path == "/stats":
+                operation = "stats"
+                result = store.stats()
+            else:
+                raise Rejected("not_found", 404)
+            status = 200
+        except Rejected as rejected:
+            store.reject(rejected.reason)
+            status, result = rejected.status, {"error": rejected.reason}
+            fields["reason"] = rejected.reason
+        log(device=device, op=operation, session=(session_id or "-")[:8], status=status, **fields)
+        self.send_json(status, result)
+
+    def do_GET(self):
+        self.handle_request("GET")
+
+    def do_POST(self):
+        self.handle_request("POST")
+
+    def do_PUT(self):
+        self.handle_request("PUT")
+
+
+class ControlServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, store, context, limiter=None):
+        super().__init__(address, Handler)
+        self.store, self.context = store, context
+        self.limiter = limiter or RateLimiter()
+
+    def finish_request(self, request, client_address):
+        # TLS 핸드셰이크를 accept 스레드가 아니라 요청 스레드에서 한다. 느린 클라이언트가 accept를 막지 못한다.
+        request.settimeout(IO_TIMEOUT)
+        try:
+            tls = self.context.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as error:
+            # TLS 없는 접속, CA가 서명하지 않은 인증서, 인증서 없음이 여기서 끝난다
+            self.store.reject("tls_handshake_failed")
+            log(device="-", op="tls", status="rejected", error=type(error).__name__)
+            return
+        try:
+            super().finish_request(tls, client_address)
+        except OSError:  # 요청 중 시간 초과나 연결 끊김
+            pass
+        finally:
+            tls.close()
+
+
+def tls_context(cert, key, ca):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_cert_chain(cert, key)
+    context.load_verify_locations(ca)
+    return context
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dir", required=True, help="control.admin init이 만든 디렉터리")
+    parser.add_argument("--listen", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--session-ttl", type=float, default=600.0)
+    args = parser.parse_args()
+    store = Store(f"{args.dir}/control.db", session_ttl=args.session_ttl)
+    context = tls_context(f"{args.dir}/server.pem", f"{args.dir}/server.key", f"{args.dir}/ca.pem")
+    server = ControlServer((args.listen, args.port), store, context)
+    log(op="listen", port=args.port)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
