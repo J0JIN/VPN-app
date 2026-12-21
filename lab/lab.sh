@@ -8,7 +8,7 @@
 # 실험망, 프로세스, 임시 키(/run tmpfs)는 이 스크립트가 끝나면 네임스페이스와 함께 사라진다.
 set -u
 cd "$(dirname "$0")/.."
-MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|clean}
+MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|control|clean}
 SELF=$PWD/lab/lab.sh
 PY=$PWD/.venv/bin/python
 TIMEOUT=${HV_TIMEOUT:-15}
@@ -129,6 +129,7 @@ for n in cli home; do  # 실행할 때마다 새 키를 만든다
   ip -n $n link add wg0 type wireguard
 done
 printf '{"cli": "%s", "home": "%s"}' "$(cat $R/cli.pub)" "$(cat $R/home.pub)" > $R/peers.json
+if [ "$MODE" = control ]; then . lab/control.sh; fi  # M2: 후보 교환을 제어 서버로
 
 if [ "$MODE" = measure ]; then  # 테스트 서버와 피어를 시나리오마다 다시 띄워야 해서 measure.py가 직접 띄운다
   set +e
@@ -148,7 +149,8 @@ done
 peer() { # peer <이름> <상대> <내 터널 IP> <상대 터널 IP> [추가 인자]
   ip netns exec $1 "$PY" -m lab.peer --name $1 --peer $2 --server $SERVER \
     --key $R/$1.key --pubkey "$(cat $R/$1.pub)" --peer-pubkey "$(cat $R/$2.pub)" \
-    --wg-addr $3/24 --peer-ip $4 --timeout $TIMEOUT --status $R/$1.json ${5:-} 2> $R/$1.log &
+    --wg-addr $3/24 --peer-ip $4 --timeout $TIMEOUT --status $R/$1.json ${5:-} \
+    $(if [ "$MODE" = control ]; then control_args $1; fi) 2> $R/$1.log &
 }
 start=$(date +%s.%N)
 peer cli home 10.99.0.1 10.99.0.2 --controlling; cli_pid=$!
@@ -178,6 +180,7 @@ if [ "$MODE" = blocked ]; then count=3; else count=100; fi
 ip netns exec cli ping -q -c $count -i 0.02 -W 1 10.99.0.2 > $R/ping-cli.txt 2>&1
 ip netns exec home ping -q -c $count -i 0.02 -W 1 10.99.0.1 > $R/ping-home.txt 2>&1
 ip netns exec pub "$PY" -m lab.server --stats $SERVER > $R/server.json
+if [ "$MODE" = control ]; then control_after; fi
 kill -TERM $cli_pid $home_pid
 # 피어가 5초 안에 끝나지 않으면 강제로 끝낸다. 그 경우 최종 상태가 기록되지 않아 불합격이 된다.
 (sleep 5; kill -KILL $cli_pid $home_pid 2> /dev/null) &

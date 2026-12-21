@@ -46,3 +46,8 @@ lab-exit-blocked: .venv client/target/release/homevpn
 
 lab-clean:
 	@bash lab/lab.sh clean
+
+# M2: lab-direct와 같은 망에서 후보 교환을 제어 서버(TLS 기기 인증)로 하고, 폐기 뒤 거부까지의 시간을 잰다. 3회.
+.PHONY: lab-control
+lab-control: .venv
+	@for i in 1 2 3; do echo "== lab-control $$i/3 =="; bash lab/lab.sh control || exit 1; done

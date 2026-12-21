@@ -16,6 +16,7 @@ import aioice
 from aioice import stun
 from pyroute2 import WireGuard
 
+from control.client import ControlClient
 from lab.core import Session, attempt_connect
 from lab.server import STUN_PORT, rpc
 
@@ -148,18 +149,39 @@ async def main(args):
             raise PermissionError(res["error"])
         return res
 
+    if args.control_cert:  # M2 제어 서버: TLS 기기 인증, 승인된 쌍의 세션 안에서만 후보를 주고받는다
+        control = ControlClient(args.server, args.control_port, args.control_cert, args.control_key, args.control_ca)
+        opened = {}
+
+        async def put_offer(offer):
+            opened.update(await asyncio.to_thread(control.open_session, args.peer))
+            # 신뢰할 공개키는 미리 등록한 값(--peer-pubkey)이다. 서버가 다른 값을 주면 연결하지 않는다.
+            if opened["peer_wg_pubkey"] != args.peer_pubkey:
+                raise PermissionError("제어 서버가 준 상대 공개키가 등록값과 다름")
+            status["control_session"] = opened["session"][:8]
+            await asyncio.to_thread(control.put_offer, opened["session"], offer)
+
+        async def get_offer():
+            return await asyncio.to_thread(control.get_offer, opened["session"])
+    else:
+        async def put_offer(offer):
+            await signal_rpc(op="put", offer=offer)
+
+        async def get_offer():
+            return (await signal_rpc(op="get", target=args.peer))["offer"]
+
     async def attempt():
         nonlocal pump
         step("후보 수집")
         await connection.gather_candidates()
         adapter.drop_foreign_data()
         step("후보 교환")
-        await signal_rpc(op="put", offer={
+        await put_offer({
             "ufrag": connection.local_username,
             "pwd": connection.local_password,
             "candidates": [c.to_sdp() for c in connection.local_candidates],
         })
-        while not (offer := (await signal_rpc(op="get", target=args.peer))["offer"]):
+        while not (offer := await get_offer()):
             await asyncio.sleep(0.2)
         for sdp in offer["candidates"]:
             await connection.add_remote_candidate(aioice.Candidate.from_sdp(sdp))
@@ -243,4 +265,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--controlling", action="store_true")
+    parser.add_argument("--control-port", type=int, default=8443)
+    for arg in ("control-cert", "control-key", "control-ca"):  # 주면 테스트 서버 대신 제어 서버로 후보를 교환한다
+        parser.add_argument("--" + arg)
     asyncio.run(main(parser.parse_args()))
