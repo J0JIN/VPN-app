@@ -56,6 +56,24 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
+/// 값을 받는 인자. `pubkey`는 lab.sh가 Python 피어와 같은 인자를 넘겨서 받기만 한다(Rust 피어는 쓰지 않는다).
+const VALUE_ARGUMENTS: [&str; 14] = [
+    "name",
+    "peer",
+    "server",
+    "key",
+    "pubkey",
+    "peer-pubkey",
+    "wg-addr",
+    "peer-ip",
+    "status",
+    "timeout",
+    "control-port",
+    "control-cert",
+    "control-key",
+    "control-ca",
+];
+
 /// `--이름 값` 쌍과 값 없는 `--controlling`을 읽는다.
 fn parse_arguments(arguments: &[&str]) -> Result<(HashMap<String, String>, bool), String> {
     let mut values = HashMap::new();
@@ -68,6 +86,9 @@ fn parse_arguments(arguments: &[&str]) -> Result<(HashMap<String, String>, bool)
         if name == "controlling" {
             controlling = true;
             continue;
+        }
+        if !VALUE_ARGUMENTS.contains(&name) {
+            return Err(format!("알 수 없는 인자: {argument}"));
         }
         let value = rest.next().ok_or_else(|| format!("--{name}의 값이 없음"))?;
         values.insert(name.to_string(), value.to_string());
@@ -244,7 +265,10 @@ fn establish(
     if session.peer_wg_pubkey != get("peer-pubkey")? {
         return Err("제어 서버가 준 상대 공개키가 등록값과 다름".into());
     }
-    status.set("control_session", json!(session.session[..8]));
+    status.set(
+        "control_session",
+        json!(session.session.chars().take(8).collect::<String>()),
+    );
     control
         .put_offer(&session.session, &link.local_offer())
         .map_err(|error| error.to_string())?;
@@ -290,10 +314,13 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
             .cloned()
             .ok_or_else(|| format!("--{key}가 필요함"))
     };
-    let timeout: f64 = arguments
+    let timeout = arguments
         .get("timeout")
-        .map_or(Ok(15.0), |text| text.parse())
-        .map_err(|_| "--timeout이 숫자가 아님".to_string())?;
+        .map_or(Ok(15.0), |text| text.parse::<f64>())
+        .ok()
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or("--timeout은 양의 초 단위 숫자")?;
     let private_key = decode_key(
         &fs::read_to_string(get("key")?).map_err(|error| format!("키 파일 읽기 실패: {error}"))?,
     )?;
@@ -314,7 +341,7 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
         started,
     };
     status.to("CONNECTING", None);
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    let deadline = Instant::now() + timeout;
 
     let mut result = establish(&arguments, controlling, &mut status, deadline);
     // 어댑터 소켓을 WireGuard 설정보다 먼저 연다. 커널이 고른 포트라 다른 프로세스가 미리 잡을 수 없다.
@@ -334,6 +361,8 @@ pub fn run(arguments: &[&str]) -> Result<std::process::ExitCode, String> {
         None => None,
     };
     if let (Ok(_), Some((_, address))) = (&result, &adapter) {
+        // 실험망이 어댑터 소켓의 출처 검사를 시험할 수 있게 포트를 남긴다.
+        status.set("adapter_port", json!(address.port()));
         status.step("WireGuard 설정");
         if let Err(error) = configure_wireguard(
             &private_key,
@@ -452,5 +481,6 @@ mod tests {
         assert_eq!(values["timeout"], "15");
         assert!(parse_arguments(&["--name"]).is_err());
         assert!(parse_arguments(&["name"]).is_err());
+        assert!(parse_arguments(&["--timout", "15"]).is_err());
     }
 }

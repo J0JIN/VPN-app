@@ -31,6 +31,8 @@ const DATAGRAM_MAX: usize = 65535;
 const EARLY_DATA_LIMIT: usize = 64;
 /// 루프를 이보다 오래 막지 않는다. 멈춤 신호와 통계 요청을 이 간격 안에 본다.
 const POLL_CAP: Duration = Duration::from_millis(200);
+/// 소켓 하나에서 한 번에 읽는 최대 개수. 한 방향 유입이 반대 방향 전달과 ICE 타이머(동의 확인)를 굶기지 않게 한다.
+const READ_BURST: usize = 64;
 const STUN_ATTEMPTS: u32 = 3;
 const STUN_WAIT: Duration = Duration::from_millis(500);
 
@@ -41,6 +43,25 @@ pub struct AdapterStats {
     pub from_peer_packets: u64,
     pub from_peer_bytes: u64,
     pub dropped_foreign_packets: u64,
+    /// 어댑터 소켓에 로컬 WireGuard가 아닌 곳에서 온 데이터그램
+    pub dropped_local_packets: u64,
+}
+
+/// WireGuard 메시지는 첫 바이트가 유형(1~4)이고 다음 세 바이트가 0이다. STUN의 첫 두 바이트(메시지 유형)와 겹치지 않는다.
+/// 매직 쿠키 자리(4~7번째 바이트)는 WireGuard 세션 인덱스라, 매직 쿠키만 보면 한 세션 전체를 STUN으로 잘못 볼 수 있다.
+fn is_wireguard(data: &[u8]) -> bool {
+    data.len() >= 4 && (1..=4).contains(&data[0]) && data[1..4] == [0, 0, 0]
+}
+
+enum Received {
+    /// 읽을 것이 없음
+    Nothing,
+    /// rtc-ice에 넘긴 STUN
+    Stun,
+    /// 출처가 허용되지 않아 버림
+    Dropped,
+    /// 상대의 데이터(길이)
+    Data(usize),
 }
 
 /// `ip -o -4 addr show up`에서 ICE host 후보로 쓸 주소를 고른다.
@@ -71,7 +92,8 @@ pub enum Ended {
 
 pub struct IceLink {
     agent: Agent,
-    sockets: Vec<UdpSocket>,
+    /// ICE 소켓과 그 주소. 주소는 패킷마다 묻지 않도록 처음에 한 번 읽는다.
+    sockets: Vec<(UdpSocket, SocketAddr)>,
     /// (보내는 소켓의 주소, 상대 주소). 선택된 쌍이 바뀌면 rtc-ice가 알려 준다.
     selected: Option<(SocketAddr, SocketAddr)>,
     selected_types: Option<(CandidateType, CandidateType)>,
@@ -129,9 +151,10 @@ fn reflexive_address(
         .map_err(|error| format!("STUN 요청 생성 실패: {error}"))?;
     let mut buffer = vec![0u8; 1500];
     for _ in 0..STUN_ATTEMPTS {
-        socket
-            .send_to(&request.raw, stun_server)
-            .map_err(|error| format!("STUN 요청 송신 실패: {error}"))?;
+        // 경로가 없는 주소의 소켓은 srflx 없이 host 후보만 쓴다.
+        if socket.send_to(&request.raw, stun_server).is_err() {
+            return Ok(None);
+        }
         let deadline = Instant::now() + STUN_WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             if !readable(&[socket.as_raw_fd()], left)?[0] {
@@ -227,7 +250,7 @@ impl IceLink {
                     .add_local_candidate(reflexive)
                     .map_err(ice_error("srflx 후보 추가 실패"))?;
             }
-            sockets.push(socket);
+            sockets.push((socket, local));
         }
         let mut link = Self {
             agent,
@@ -239,9 +262,14 @@ impl IceLink {
             stats: AdapterStats::default(),
         };
         // 후보를 알리기 전에 온 데이터는 상대가 보낸 것일 수 없다. 남은 것을 버린다.
+        let mut buffer = vec![0u8; DATAGRAM_MAX];
         for index in 0..link.sockets.len() {
-            while link.receive_one(index, &mut vec![0u8; 1500]).is_some() {
-                link.stats.dropped_foreign_packets += 1;
+            loop {
+                match link.receive_one(index, &mut buffer) {
+                    Received::Nothing => break,
+                    Received::Data(_) => link.stats.dropped_foreign_packets += 1,
+                    Received::Stun | Received::Dropped => {}
+                }
             }
         }
         Ok(link)
@@ -276,7 +304,8 @@ impl IceLink {
                 remote.pwd.clone(),
             )
             .map_err(ice_error("연결성 검사 시작 실패"))?;
-        self.flush()
+        self.flush();
+        Ok(())
     }
 
     /// (내 후보 종류, 주소, 포트), (상대 후보 종류, 주소, 포트). 상태 보고용.
@@ -290,18 +319,17 @@ impl IceLink {
     }
 
     fn fds(&self) -> Vec<i32> {
-        self.sockets.iter().map(AsRawFd::as_raw_fd).collect()
+        self.sockets
+            .iter()
+            .map(|(socket, _)| socket.as_raw_fd())
+            .collect()
     }
 
     /// rtc-ice가 내놓은 송신과 이벤트를 처리한다.
-    fn flush(&mut self) -> Result<(), String> {
+    fn flush(&mut self) {
         while let Some(transmit) = self.agent.poll_write() {
             let local = transmit.transport.local_addr;
-            if let Some(socket) = self
-                .sockets
-                .iter()
-                .find(|socket| socket.local_addr().ok() == Some(local))
-            {
+            if let Some((socket, _)) = self.sockets.iter().find(|(_, address)| *address == local) {
                 // 송신 버퍼가 차서 못 보낸 STUN은 rtc-ice가 다시 보낸다.
                 let _ = socket.send_to(&transmit.message, transmit.transport.peer_addr);
             }
@@ -316,7 +344,6 @@ impl IceLink {
                 _ => {}
             }
         }
-        Ok(())
     }
 
     fn handle_timeout(&mut self) -> Result<(), String> {
@@ -326,7 +353,8 @@ impl IceLink {
                 .handle_timeout(now)
                 .map_err(ice_error("ICE 타이머 처리 실패"))?;
         }
-        self.flush()
+        self.flush();
+        Ok(())
     }
 
     fn wait_time(&mut self) -> Duration {
@@ -337,17 +365,16 @@ impl IceLink {
             .min(POLL_CAP)
     }
 
-    /// 소켓 하나에서 데이터그램 하나를 읽는다. STUN이면 rtc-ice에 넣고, 상대의 데이터면 돌려준다.
-    /// 읽을 것이 없으면 None, 버렸거나 STUN이었으면 Some(None).
-    fn receive_one(&mut self, index: usize, buffer: &mut [u8]) -> Option<Option<usize>> {
-        let socket = &self.sockets[index];
+    /// 소켓 하나에서 데이터그램 하나를 읽는다. STUN이면 rtc-ice에 넣고, 상대의 데이터면 길이를 돌려준다.
+    fn receive_one(&mut self, index: usize, buffer: &mut [u8]) -> Received {
+        let (socket, local) = &self.sockets[index];
+        let local = *local;
         let (length, from) = match socket.recv_from(buffer) {
             Ok(received) => received,
-            Err(_) => return None,
+            Err(_) => return Received::Nothing,
         };
-        let local = socket.local_addr().ok()?;
         let data = &buffer[..length];
-        if is_stun_message(data) {
+        if !is_wireguard(data) && is_stun_message(data) {
             // 무결성 검사에 실패한 STUN과 모르는 상대의 요청은 rtc-ice가 거른다.
             let _ = self.agent.handle_read(TransportMessage {
                 now: Instant::now(),
@@ -359,7 +386,7 @@ impl IceLink {
                 },
                 message: BytesMut::from(data),
             });
-            return Some(None);
+            return Received::Stun;
         }
         // 선택 뒤에는 선택된 상대만, 선택 전에는 STUN 인증을 마친 상대만 받는다.
         let allowed = match self.selected {
@@ -367,10 +394,10 @@ impl IceLink {
             None => self.agent.is_authenticated_remote(from),
         };
         if allowed {
-            Some(Some(length))
+            Received::Data(length)
         } else {
             self.stats.dropped_foreign_packets += 1;
-            Some(None)
+            Received::Dropped
         }
     }
 
@@ -398,13 +425,13 @@ impl IceLink {
             let wait = self.wait_time().min(left);
             let ready = readable(&self.fds(), wait)?;
             for (index, _) in ready.into_iter().enumerate().filter(|(_, ready)| *ready) {
-                loop {
+                for _ in 0..READ_BURST {
                     match self.receive_one(index, &mut buffer) {
-                        None => break,
-                        Some(Some(length)) if self.early_data.len() < EARLY_DATA_LIMIT => {
+                        Received::Nothing => break,
+                        Received::Data(length) if self.early_data.len() < EARLY_DATA_LIMIT => {
                             self.early_data.push_back(buffer[..length].to_vec())
                         }
-                        Some(_) => {}
+                        _ => {}
                     }
                 }
             }
@@ -441,21 +468,27 @@ impl IceLink {
             let ready = readable(&fds, self.wait_time())?;
             let (ice_ready, loopback_ready) = ready.split_at(self.sockets.len());
             for (index, _) in ice_ready.iter().enumerate().filter(|(_, ready)| **ready) {
-                loop {
+                for _ in 0..READ_BURST {
                     match self.receive_one(index, &mut buffer) {
-                        None => break,
-                        Some(Some(length)) => self.deliver(loopback, wireguard, &buffer[..length]),
-                        Some(None) => {}
+                        Received::Nothing => break,
+                        Received::Data(length) => {
+                            self.deliver(loopback, wireguard, &buffer[..length])
+                        }
+                        Received::Stun | Received::Dropped => {}
                     }
                 }
             }
             if loopback_ready[0] {
-                while let Ok((length, from)) = loopback.recv_from(&mut buffer) {
+                for _ in 0..READ_BURST {
+                    let Ok((length, from)) = loopback.recv_from(&mut buffer) else {
+                        break;
+                    };
                     // 로컬 WireGuard가 보낸 것만 상대에게 보낸다.
-                    if from != wireguard {
-                        continue;
+                    if from == wireguard {
+                        self.send_to_peer(&buffer[..length]);
+                    } else {
+                        self.stats.dropped_local_packets += 1;
                     }
-                    self.send_to_peer(&buffer[..length]);
                 }
             }
             self.handle_timeout()?;
@@ -473,11 +506,7 @@ impl IceLink {
         let Some((local, remote)) = self.selected else {
             return;
         };
-        let Some(socket) = self
-            .sockets
-            .iter()
-            .find(|socket| socket.local_addr().ok() == Some(local))
-        else {
+        let Some((socket, _)) = self.sockets.iter().find(|(_, address)| *address == local) else {
             return;
         };
         if socket.send_to(data, remote).is_ok() {
@@ -507,5 +536,21 @@ mod tests {
         );
         assert_eq!(host_addresses(output, &[]).len(), 4);
         assert!(host_addresses("garbage\n", &[]).is_empty());
+    }
+
+    #[test]
+    fn wireguard_messages_are_never_stun() {
+        // 세션 인덱스가 매직 쿠키와 같은 WireGuard 데이터 메시지
+        let mut transport = vec![4, 0, 0, 0, 0x21, 0x12, 0xA4, 0x42];
+        transport.extend([0u8; 24]);
+        assert!(is_stun_message(&transport));
+        assert!(is_wireguard(&transport));
+        let mut binding_request = vec![0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42];
+        binding_request.extend([0u8; 12]);
+        assert!(!is_wireguard(&binding_request));
+        let mut binding_success = binding_request.clone();
+        binding_success[0] = 1;
+        binding_success[1] = 1;
+        assert!(!is_wireguard(&binding_success));
     }
 }
