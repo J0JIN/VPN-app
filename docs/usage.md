@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `d45071c`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `440fd54`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -14,7 +14,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
 | 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 코드만 있고 서버에 설치하지 않았다(사용자 승인 대기). 실제 집 PC에도 아직 설치하지 않았다 |
-| Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊는 것을 검증했다(`make lab-agent` 3회). 실제 집 PC에는 아직 설치하지 않았다. 설치와 설정은 [porting-manual.md](porting-manual.md) 7장 |
+| Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). systemd 유닛과 설치 스크립트가 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
 | Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 지금은 빌드만 되고 모든 명령이 "아직 지원하지 않음"(종료 코드 2)이다. 진행: [m5-results.md](m5-results.md) |
@@ -334,6 +334,22 @@ nft delete table inet homevpn
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
 - **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). `<게이트웨이>` 자리에는 `<state_dir>/state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
+
+## 집 PC의 Home Agent
+
+집 PC에서 root로 돈다. 실험망에서만 실행했다. systemd 유닛과 설치 스크립트는 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 설치와 설정은 [porting-manual.md](porting-manual.md) 7장, 세부 명령과 설치 직후 확인 목록은 [home-agent-install.md](home-agent-install.md).
+
+```
+homevpn agent            # Agent 실행. 유닛이 띄운다(homevpn-agent.service)
+homevpn agent check      # 설정·키·인증서·인터페이스 이름만 확인. 시스템을 바꾸지 않는다
+homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이스, ip_forward를 되돌린다
+```
+
+- 셋 다 `HOMEVPN_AGENT_CONFIG`(기본 `/etc/homevpn/agent.json`)를 읽는다.
+- `check`: 통과하면 `설정 확인: 이상 없음`(표준 오류)과 인터페이스 이름(표준 출력)을 낸다. 같은 이름의 인터페이스가 이미 있거나 채우지 않은 예시 설정이면 거부한다. 유닛의 샌드박스 안에서만 드러나는 문제(`/home`의 키 등)와 `listen_port` 겹침은 거르지 못한다.
+- `cleanup`: Agent가 **돌고 있지 않을 때만** 쓴다. 반복해도 된다. 유닛에서는 멈출 때마다 `ExecStopPost`가 부른다.
+- 상태 보기: `systemctl is-active homevpn-agent`, `sudo cat /var/lib/homevpn-agent/status.json`(`state`가 `WAITING`이면 연결을 기다리는 중, `last_check_unix`가 최근이면 제어 서버에 닿음), `journalctl -u homevpn-agent`, 막힌 시도는 `sudo nft list table inet homevpn_agent`의 counter.
+- 유닛이 `failed`면(60초에 5번 넘게 다시 시작) 원인을 고친 뒤 `sudo systemctl reset-failed homevpn-agent && sudo systemctl start homevpn-agent`.
 
 ## 제어 서버 관리 명령
 
