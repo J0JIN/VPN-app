@@ -55,7 +55,7 @@ cli(eth0 198.51.100.2, 2001:db8:1::2) - isp(라우터, ISP DNS) -+- gw(wan 203.0
 
 ```
 homevpn connect <출구 이름>   # 설정에 적힌 출구. 실패하면 BLOCKED로 남고 다른 출구로 넘기지 않는다
-homevpn status --json         # 선택한 출구, 경로, 상태, 마지막 확인 시각, 오류. 미측정 값(RTT 등)은 null
+homevpn status --json         # 선택한 출구, 경로, 상태, 차단표 유무, 마지막 확인 시각, 오류. 미측정 값(RTT 등)은 null
 homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, DNS만 되돌린다. 반복해도 된다
 ```
 
@@ -68,6 +68,8 @@ homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, 
    "egress_check": "<확인 서버 IPv4>:80", "expected_egress_ip": "<게이트웨이 공인 IPv4>"}}}
 ```
 
+`state_dir`는 필수다. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`)를 쓴다. 확인 서버는 게이트웨이와 다른 IP여야 한다. 게이트웨이 주소로 가는 트래픽은 터널 밖으로 나가 차단표에 막히므로 항상 BLOCKED가 된다. 실서버 게이트웨이 설정의 `BLOCKED_DESTINATIONS`에는 게이트웨이 자신의 공인 IPv4(/32)도 넣는다.
+
 `connect`는 ① 출력 차단표(nft `inet homevpn`) ② 커널 WireGuard 인터페이스 `hv0` ③ 정책 라우팅(fwmark·경로표 18518, 규칙 31999~32001) ④ `/etc/resolv.conf` 순서로 적용하고, 핸드셰이크(피어 인증)·터널 내부 ping·확인 서버가 본 송신 IP를 모두 확인해야 CONNECTED가 된다. 상주 서비스는 없다.
 
 ### 명령
@@ -75,8 +77,8 @@ homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, 
 | 명령 | 하는 일 |
 |---|---|
 | `make client-check` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`(설정 해석, 상태 전이, 규칙 생성, 상태 출력). 권한 필요 없음 |
-| `make lab-exit` | 연결, 송신 IP, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 다른 출구 거부, 해제 전후 비교, connect 강제 종료(세 단계) 뒤 정리, 손 복구, 게이트웨이 스크립트 반복 실행과 down |
-| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 게이트웨이 키, 송신 IP 불일치가 제한 시간 안에 BLOCKED로 끝나고 평문이 나가지 않는지 |
+| `make lab-exit` | 연결, 송신 IP(전달 트래픽 포함), status 재확인, 차단표 외부 삭제 보고, 다른 상태 디렉터리 설정 거부, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 다른 출구 거부, 해제 전후 비교, connect 강제 종료(세 단계) 뒤 정리, 손 복구, 게이트웨이 스크립트 반복 실행과 down |
+| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 게이트웨이 키, 폐기한 피어, 송신 IP 불일치가 제한 시간 안에 BLOCKED로 끝나고 평문이 나가지 않는지 |
 
 추가 요구 사항: Rust(`cargo`, 검증 환경 1.100.1), `curl`, `dig`. 결과는 `.lab/results/exit-*.txt`에 남는다.
 
@@ -92,7 +94,7 @@ homevpn disconnect            # 앱이 만든 차단표, 터널, 정책 규칙, 
 
 ### 잠겼을 때의 복구 절차(앱 없이)
 
-앱이 비정상으로 끝나 네트워크가 막혔고 `homevpn disconnect`도 쓸 수 없을 때 root로 실행한다. `<state_dir>`는 설정의 값(기본 `/var/lib/homevpn`), `<게이트웨이>`는 설정의 endpoint IPv4다. 없는 항목에서 나는 오류는 무시해도 된다.
+앱이 비정상으로 끝나 네트워크가 막혔고 `homevpn disconnect`도 쓸 수 없을 때 root로 실행한다. `<state_dir>`는 설정의 값(예: `/var/lib/homevpn`), `<게이트웨이>`는 설정의 endpoint IPv4다. 없는 항목에서 나는 오류는 무시해도 된다.
 
 ```
 ip -4 rule del pref 31999 to <게이트웨이> table main
