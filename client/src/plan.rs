@@ -143,6 +143,20 @@ pub fn killswitch_ruleset(exit: &Exit) -> String {
     )
     .unwrap();
     writeln!(text, "\t}}").unwrap();
+    // 컨테이너·VM처럼 이 기기가 전달하는 트래픽은 output 훅을 지나지 않는다. 터널로 나가는 IPv4와 그 응답만 허용한다.
+    writeln!(text, "\tchain forward {{").unwrap();
+    writeln!(
+        text,
+        "\t\ttype filter hook forward priority 0; policy drop;"
+    )
+    .unwrap();
+    writeln!(text, "\t\toifname \"{INTERFACE}\" meta nfproto ipv4 accept").unwrap();
+    writeln!(
+        text,
+        "\t\tiifname \"{INTERFACE}\" ct state established,related accept"
+    )
+    .unwrap();
+    writeln!(text, "\t}}").unwrap();
     writeln!(text, "}}").unwrap();
     text
 }
@@ -218,7 +232,9 @@ mod tests {
         assert!(rules.contains("policy drop;"));
         assert!(rules.contains("oifname \"hv0\" meta nfproto ipv4 accept"));
         assert!(rules.contains("meta mark 18518 ip daddr 203.0.113.10 udp dport 51820 accept"));
-        assert_eq!(rules.matches("accept").count(), 3);
+        assert!(rules.contains("hook forward priority 0; policy drop;"));
+        assert!(rules.contains("iifname \"hv0\" ct state established,related accept"));
+        assert_eq!(rules.matches("accept").count(), 5);
     }
 
     #[test]

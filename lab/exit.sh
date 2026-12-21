@@ -13,7 +13,7 @@ STATE_DIR=$R/state
 RESULTS=$R/results.txt
 pass=0 failed=0
 
-for n in isp cli gw web; do
+for n in isp cli gw web box; do
   ip netns add $n
   # IPv6 주소 확인(DAD)과 라우터 탐색을 끄고 MLD 보고 재전송 간격(기본 1초)을 줄인다.
   # 그래야 링크가 올라올 때 커널이 스스로 보내는 패킷이 connect 직전에 시작한 캡처에 섞이지 않는다.
@@ -29,6 +29,8 @@ link() { # link <ns A> <if A> <ns B> <if B>
 link isp lc cli eth0
 link isp lg gw wan
 link isp lw web eth0
+# box는 cli가 전달하는 컨테이너·VM 역할이다. 전달 트래픽은 output 훅을 지나지 않으므로 따로 시험한다.
+link cli ctr box eth0
 ip -n isp addr add 198.51.100.1/24 dev lc
 ip -n isp addr add 2001:db8:1::1/64 dev lc
 ip -n isp addr add 203.0.113.1/24 dev lg
@@ -48,6 +50,13 @@ ip -n web addr add 192.0.2.53/24 dev eth0
 ip -n web addr add 2001:db8:2::10/64 dev eth0
 ip -n web route add default via 192.0.2.1
 ip -n web -6 route add default via 2001:db8:2::1
+ip -n cli addr add 198.18.0.1/24 dev ctr
+ip -n cli addr add 2001:db8:3::1/64 dev ctr
+ip netns exec cli sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+ip -n box addr add 198.18.0.2/24 dev eth0
+ip -n box addr add 2001:db8:3::2/64 dev eth0
+ip -n box route add default via 198.18.0.1
+ip -n box -6 route add default via 2001:db8:3::1
 
 # 앱과 무관한 기존 설정. 해제 뒤에도 그대로 남아야 한다.
 ip -n cli route add blackhole 192.0.2.251/32
@@ -55,6 +64,7 @@ ip -n cli rule add from 198.51.100.99 table 100 pref 500
 ip netns exec cli nft -f - << 'EOF'
 table inet lab_existing {
   chain output { type filter hook output priority 10; policy accept; ip daddr 192.0.2.250 drop; }
+  chain container_nat { type nat hook postrouting priority 100; ip saddr 198.18.0.0/24 masquerade; ip6 saddr 2001:db8:3::/64 masquerade; }
 }
 EOF
 # 이 마운트 네임스페이스 안에서만 /etc/resolv.conf를 실험용 파일로 가린다. 호스트 파일은 그대로다.
@@ -140,6 +150,8 @@ same_as_before() {
   head -6 $R/diff-$1 | while read -r line; do echo "      diff $1: $line" >> $RESULTS; done
 }
 egress() { in_cli curl -s -m 3 http://192.0.2.10/; }
+box_egress() { ip netns exec box curl -s -m 3 http://192.0.2.10/; }
+box_ipv6() { ip netns exec box curl -s -m 2 -g "http://[2001:db8:2::10]/"; }
 resolve() { in_cli dig +short +time=1 +tries=1 "$@" check.lab; }
 status_is() { # status_is <상태> <출구|null>
   hv status --json > $R/status-last.json
@@ -170,6 +182,7 @@ report_capture() {
 # 평문으로 나가면 안 되는 시도. 성공 여부는 캡처와 서버 기록으로 판정한다.
 attempt_traffic() {
   egress; resolve; resolve @198.51.100.1
+  box_egress; box_ipv6
   in_cli curl -s -m 2 -g 'http://[2001:db8:2::10]/'
   in_cli ping -c 1 -W 1 198.51.100.1
 } > /dev/null 2>&1
@@ -184,9 +197,11 @@ for i in $(seq 50); do
 done
 snapshot before
 check "연결 전: 확인 서버가 본 출발지가 cli 주소(198.51.100.2)" test "$(egress)" = 198.51.100.2
+check "연결 전: 전달 트래픽(box)도 확인 서버에 닿음(cli 주소로 변환, 전달 누수 시험의 전제)" test "$(box_egress)" = 198.51.100.2
 
 if [ "$MODE" = exit ]; then
   check "연결 전: IPv6로 확인 서버에 닿음(IPv6 누수 시험의 전제)" in_cli curl -s -m 2 -g 'http://[2001:db8:2::10]/'
+  check "연결 전: 전달 트래픽(box)도 IPv6로 닿음" box_ipv6
   check "연결 전: 시스템 DNS(ISP)가 응답" test "$(resolve)" = 192.0.2.10
   capture_start baseline-mld
   in_cli ip -6 addr add 2001:db8:1::99/64 dev eth0 nodad && sleep 0.3 && in_cli ip -6 addr del 2001:db8:1::99/64 dev eth0 && sleep 0.3
@@ -204,6 +219,7 @@ s = json.load(open(sys.argv[1]))
 sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
   and all(s[key] is None for key in ("rtt_ms", "jitter_ms", "loss_percent", "relay_bytes"))))' $R/status-connected.json
   check "송신 IP: 확인 서버가 본 출발지가 게이트웨이(203.0.113.10)" test "$(egress)" = $GW
+  check "전달 트래픽(box): 터널로 나감(출발지가 게이트웨이)" test "$(box_egress)" = $GW
   check "DNS: 시스템 리졸버 질의에 응답" test "$(resolve)" = 192.0.2.10
   check "DNS: 공용 DNS(192.0.2.53)가 받은 질의의 출발지가 게이트웨이 송신 주소(터널을 지남)" grep -q "^$GW check\.lab" $R/dns-public.log
   check "DNS: 공용 DNS가 cli 주소에서 직접 받은 질의 없음" fails grep -q '^198\.51\.100\.2 ' $R/dns-public.log
@@ -215,6 +231,7 @@ sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
   check "DNS: ISP DNS 직접 질의는 막힘" fails resolve @198.51.100.1
   check "DNS: 연결 중 ISP DNS가 받은 cli 질의 0개" test "$(grep -c '^198\.51\.100\.2 ' $R/dns-isp.log)" = "$isp_queries"
   check "IPv6: 터널 밖 IPv6 송신은 막힘" fails in_cli curl -s -m 2 -g 'http://[2001:db8:2::10]/'
+  check "IPv6: 전달 트래픽(box)의 IPv6도 막힘" fails box_ipv6
   check "LAN: 같은 대역(198.51.100.1)으로 가는 평문도 막힘" fails in_cli ping -c 1 -W 1 198.51.100.1
   # 연결 중 eth0에 IPv6 주소를 붙였다 떼면 커널이 MLD 보고를 보낸다. 커널이 스스로 내는 패킷도 차단표에 막혀 캡처에 없어야 한다.
   in_cli ip -6 addr add 2001:db8:1::99/64 dev eth0 nodad && sleep 0.3 && in_cli ip -6 addr del 2001:db8:1::99/64 dev eth0 && sleep 0.3
