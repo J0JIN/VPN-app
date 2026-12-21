@@ -31,6 +31,8 @@ pub enum Condition {
     RemoteAddress(Ipv4Addr),
     /// IPv6 원격 주소 대역(주소, 접두사 길이)
     RemoteNetworkV6(Ipv6Addr, u8),
+    /// 나가는 인터페이스(LUID)
+    LocalInterface(u64),
     /// 이 실행 파일이 연 소켓. WireGuardNT의 소켓은 어댑터를 올린 프로세스의 것이다.
     OwnApplication,
 }
@@ -64,8 +66,8 @@ const DHCPV6_SERVERS: Condition =
 
 /// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP, 게이트웨이로 가는 WireGuard UDP만 허용한다.
 /// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
-/// 터널 인터페이스와 터널 DNS 허용은 터널을 올리는 단계에서 더한다.
-pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
+/// 터널 어댑터가 생기면(`tunnel`에 LUID) 그 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다.
+pub fn killswitch_rules(gateway: SocketAddrV4, tunnel: Option<u64>) -> Vec<Rule> {
     use Condition::*;
     use Layer::*;
     let mut rules: Vec<Rule> = [ConnectV4, ConnectV6, AcceptV4, AcceptV6]
@@ -138,6 +140,13 @@ pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
             LINK_LOCAL,
         ],
     ));
+    if let Some(luid) = tunnel {
+        rules.push(permit(
+            "homevpn permit tunnel",
+            ConnectV4,
+            vec![LocalInterface(luid)],
+        ));
+    }
     rules.push(permit(
         "homevpn permit WireGuard to gateway",
         ConnectV4,
@@ -156,7 +165,32 @@ mod tests {
     use super::*;
 
     fn rules() -> Vec<Rule> {
-        killswitch_rules("203.0.113.10:51820".parse().unwrap())
+        killswitch_rules("203.0.113.10:51820".parse().unwrap(), None)
+    }
+
+    #[test]
+    fn tunnel_permit_only_when_adapter_exists() {
+        let tunnel = |rules: &[Rule]| {
+            rules
+                .iter()
+                .filter(|rule| {
+                    rule.conditions
+                        .iter()
+                        .any(|condition| matches!(condition, Condition::LocalInterface(_)))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(tunnel(&rules()).is_empty());
+        let with_tunnel = killswitch_rules("203.0.113.10:51820".parse().unwrap(), Some(77));
+        let permits = tunnel(&with_tunnel);
+        assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].layer, Layer::ConnectV4);
+        assert_eq!(permits[0].conditions, vec![Condition::LocalInterface(77)]);
+        assert!(permits[0].permit);
+        // 차단 규칙의 키 번호는 그대로다.
+        assert!(with_tunnel[..BLOCK_RULES].iter().all(|rule| !rule.permit));
+        assert!(with_tunnel.len() <= MAX_FILTERS);
     }
 
     #[test]

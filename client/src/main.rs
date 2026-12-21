@@ -8,6 +8,7 @@
 //! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
 mod config;
+mod egress;
 // 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
 #[cfg(target_os = "linux")]
 mod control;
@@ -66,6 +67,7 @@ fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
 }
 
 /// 손으로 복구할 때 그대로 복사할 수 있도록 resolv.conf 원본은 상태 파일과 따로 둔다.
+#[cfg(target_os = "linux")]
 fn resolv_original_path(config: &Config) -> PathBuf {
     config.state_dir.join("resolv.conf.original")
 }
@@ -109,7 +111,7 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
         let attempt_timeout = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
-        match net::egress_ip(exit, attempt_timeout) {
+        match egress::egress_ip(exit, attempt_timeout) {
             Ok(seen) if seen == exit.expected_egress_ip => break,
             Ok(seen) => {
                 return Err(format!(
@@ -133,6 +135,14 @@ fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
     net::setup_tunnel(exit, &private_key)?;
     net::setup_routing(*exit.endpoint.ip())?;
     log("터널과 정책 라우팅 적용");
+    // Windows는 DNS를 터널 어댑터에만 넣으므로(setup_tunnel) 바꿀 시스템 파일이 없다.
+    #[cfg(target_os = "linux")]
+    setup_resolv_conf(config, exit)?;
+    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+}
+
+#[cfg(target_os = "linux")]
+fn setup_resolv_conf(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
     let ours = plan::resolv_conf(exit);
     // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
@@ -142,7 +152,7 @@ fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
     }
     net::write_resolv_conf(&ours)?;
     log("DNS 설정");
-    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+    Ok(())
 }
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
@@ -161,6 +171,9 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         .exits
         .get(name)
         .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
+    // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 그 프로세스가 있으면 건드리지 않는다.
+    #[cfg(windows)]
+    net::refuse_if_held()?;
     let mut saved = match load_saved(config)? {
         Some(saved) if saved.exit != name => {
             return Err(format!(
@@ -170,6 +183,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         }
         Some(saved) => saved,
         None => {
+            #[cfg(target_os = "linux")]
             refuse_other_connection(config, false)?;
             Saved {
                 exit: name.into(),
@@ -199,6 +213,14 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     match &saved.error {
         None => {
             log(&format!("{name}: CONNECTED"));
+            #[cfg(windows)]
+            {
+                log(
+                    "이 프로세스가 터널을 유지한다. 끊으려면 다른 관리자 창에서 homevpn disconnect",
+                );
+                net::hold_until_disconnect();
+                log(&format!("{name}: 터널을 내림(disconnect 요청)"));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some(error) if net::killswitch_present() => {
@@ -215,6 +237,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
 }
 
 /// 앱이 쓴 resolv.conf인데 이 설정의 상태 디렉터리에 상태도 원본도 없으면 다른 설정(state_dir)으로 연결 중이다.
+#[cfg(target_os = "linux")]
 fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), String> {
     if !has_state
         && !resolv_original_path(config).exists()
@@ -229,6 +252,7 @@ fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn restore_dns(config: &Config) -> Result<(), String> {
     let managed_elsewhere = match fs::symlink_metadata(net::RESOLV_CONF) {
         Ok(metadata) => metadata.file_type().is_symlink(),
@@ -268,6 +292,7 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         None
     });
     // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
+    #[cfg(target_os = "linux")]
     refuse_other_connection(config, saved.is_some())?;
     match &saved {
         Some(saved) => net::remove_routing(Some(saved.gateway)),
@@ -280,7 +305,10 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
+    #[cfg(windows)]
+    net::stop_holder()?;
     net::remove_tunnel()?;
+    #[cfg(target_os = "linux")]
     restore_dns(config)?;
     net::remove_killswitch()?;
     match fs::remove_file(state_path(config)) {

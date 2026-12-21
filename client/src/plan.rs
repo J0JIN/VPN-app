@@ -2,6 +2,7 @@
 
 use crate::config::Exit;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
@@ -179,9 +180,11 @@ pub fn killswitch_ruleset(exit: &Exit) -> String {
 }
 
 /// 앱이 쓴 resolv.conf의 첫 줄. 상태 파일이 없어도 앱이 쓴 내용인지 알아볼 수 있다.
+#[cfg(target_os = "linux")]
 pub const RESOLV_MARKER: &str =
     "# homevpn이 만든 파일. homevpn disconnect가 원래 내용으로 되돌린다.\n";
 
+#[cfg(target_os = "linux")]
 pub fn resolv_conf(exit: &Exit) -> String {
     let mut text = String::from(RESOLV_MARKER);
     for server in &exit.dns {
@@ -190,6 +193,7 @@ pub fn resolv_conf(exit: &Exit) -> String {
     text
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum DnsRestore {
     WriteOriginal,
@@ -198,6 +202,7 @@ pub enum DnsRestore {
     ChangedByOther,
 }
 
+#[cfg(target_os = "linux")]
 pub fn dns_restore(current: &str, original: &str) -> DnsRestore {
     if current == original {
         DnsRestore::AlreadyOriginal
@@ -255,12 +260,14 @@ mod tests {
         assert_eq!(rules.matches("accept").count(), 5);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolv_conf_lists_exit_dns() {
         let text = resolv_conf(&exit());
         assert!(text.ends_with("nameserver 10.66.0.1\nnameserver 10.66.0.3\n"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn dns_restore_keeps_foreign_changes() {
         let ours = resolv_conf(&exit());

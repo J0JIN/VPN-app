@@ -118,13 +118,19 @@ fn layer_key(layer: Layer) -> GUID {
     }
 }
 
-/// IPv6 대역 조건은 값을 포인터로 넘기므로 `networks`가 필터를 더할 때까지 살아 있어야 한다.
+/// 포인터로 넘기는 조건 값(IPv6 대역, LUID). 필터를 더할 때까지 살아 있어야 하고,
 /// Vec이 커지며 옮겨져도 주소가 바뀌지 않게 Box에 담는다.
+#[derive(Default)]
 #[allow(clippy::vec_box)]
+struct ConditionValues {
+    networks: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
+    luids: Vec<Box<u64>>,
+}
+
 fn condition(
     condition: Condition,
     app_id: &AppId,
-    networks: &mut Vec<Box<FWP_V6_ADDR_AND_MASK>>,
+    values: &mut ConditionValues,
 ) -> FWPM_FILTER_CONDITION0 {
     let (field_key, match_type, value) = match condition {
         Condition::Loopback => (
@@ -169,11 +175,12 @@ fn condition(
             },
         ),
         Condition::RemoteNetworkV6(address, prefix) => {
-            networks.push(Box::new(FWP_V6_ADDR_AND_MASK {
+            values.networks.push(Box::new(FWP_V6_ADDR_AND_MASK {
                 addr: address.octets(),
                 prefixLength: prefix,
             }));
-            let network: &mut FWP_V6_ADDR_AND_MASK = networks.last_mut().expect("방금 넣었음");
+            let network: &mut FWP_V6_ADDR_AND_MASK =
+                values.networks.last_mut().expect("방금 넣었음");
             (
                 FWPM_CONDITION_IP_REMOTE_ADDRESS,
                 FWP_MATCH_EQUAL,
@@ -182,6 +189,18 @@ fn condition(
                     Anonymous: FWP_CONDITION_VALUE0_0 {
                         v6AddrMask: network,
                     },
+                },
+            )
+        }
+        Condition::LocalInterface(luid) => {
+            values.luids.push(Box::new(luid));
+            let luid: &mut u64 = values.luids.last_mut().expect("방금 넣었음");
+            (
+                FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT64,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint64: luid },
                 },
             )
         }
@@ -204,11 +223,11 @@ fn condition(
 fn add_filter(engine: &Engine, index: usize, rule: &Rule, app_id: &AppId) -> Result<(), String> {
     let mut provider = PROVIDER;
     let mut name = wide(rule.name);
-    let mut networks = Vec::new();
+    let mut values = ConditionValues::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = rule
         .conditions
         .iter()
-        .map(|&item| condition(item, app_id, &mut networks))
+        .map(|&item| condition(item, app_id, &mut values))
         .collect();
     let filter = FWPM_FILTER0 {
         filterKey: filter_key(index),
