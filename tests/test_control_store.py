@@ -79,6 +79,13 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.revoke_device("home")
 
+    def test_revoke_does_not_count_expired_sessions(self):
+        self.store.open_session("cli", "home")
+        self.now[0] = 1100.0
+        self.store.revoke_device("home")
+        stats = self.store.stats()
+        self.assertEqual((stats["sessions_expired"], stats["sessions_ended_by_revoke"]), (1, 0))
+
     def test_invalid_device_registration(self):
         with self.assertRaises(ValueError):
             self.store.approve_device("x", "client", "dd", "not-a-key")

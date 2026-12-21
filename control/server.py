@@ -11,15 +11,19 @@ import argparse
 import hashlib
 import json
 import re
+import socket
 import ssl
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from control.store import Rejected, RateLimiter, Store
 
 MAX_BODY = 16 * 1024
-IO_TIMEOUT = 5.0  # 핸드셰이크나 요청을 보내지 않고 연결만 잡는 클라이언트를 끊는다
+IO_TIMEOUT = 5.0  # 수신 한 번마다의 유휴 제한
+CONNECTION_DEADLINE = 10.0  # 핸드셰이크부터 응답까지 연결 하나의 전체 마감
+MAX_CONNECTIONS = 64
 OFFER_PATH = re.compile(r"^/sessions/([A-Za-z0-9_-]{1,64})/offer$")
 
 
@@ -56,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_json(raw):
         try:
             return json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: 깊게 중첩된 JSON
             raise Rejected("bad_request", 400) from None
 
     def handle_request(self, method):
@@ -96,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
             store.reject(rejected.reason)
             status, result = rejected.status, {"error": rejected.reason}
             fields["reason"] = rejected.reason
+        except Exception as error:  # 예상하지 못한 오류(DB 오류 등)도 응답하고, 종류만 남긴다
+            status, result = 500, {"error": "internal_error"}
+            fields["error"] = type(error).__name__
         log(device=device, op=operation, session=(session_id or "-")[:8], status=status, **fields)
         self.send_json(status, result)
 
@@ -112,27 +119,64 @@ class Handler(BaseHTTPRequestHandler):
 class ControlServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, context, limiter=None):
+    def __init__(self, address, store, context, limiter=None, max_connections=MAX_CONNECTIONS):
         super().__init__(address, Handler)
         self.store, self.context = store, context
         self.limiter = limiter or RateLimiter()
+        # 인증 전 연결은 빈도 제한이 듣지 않으므로 동시 연결 수로 스레드 수를 묶는다
+        self.connection_slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            self.store.reject("too_many_connections")
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
 
     def finish_request(self, request, client_address):
-        # TLS 핸드셰이크를 accept 스레드가 아니라 요청 스레드에서 한다. 느린 클라이언트가 accept를 막지 못한다.
+        # settimeout은 수신 한 번마다의 유휴 제한이라, 조금씩 보내는 연결은 연결 전체 마감으로 끊는다
         request.settimeout(IO_TIMEOUT)
+        # wrap_socket은 원래 소켓을 분리하므로, 핸드셰이크 전에 감싸 두고 마감은 TLS 소켓을 닫는다
+        tls = self.context.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+
+        def shut_down():
+            try:
+                tls.shutdown(socket.SHUT_RDWR)
+            except OSError:  # 이미 닫힘
+                pass
+        deadline = threading.Timer(CONNECTION_DEADLINE, shut_down)
+        deadline.start()
         try:
-            tls = self.context.wrap_socket(request, server_side=True)
+            # TLS 핸드셰이크를 accept 스레드가 아니라 요청 스레드에서 한다. 느린 클라이언트가 accept를 막지 못한다.
+            tls.do_handshake()
         except (ssl.SSLError, OSError) as error:
             # TLS 없는 접속, CA가 서명하지 않은 인증서, 인증서 없음이 여기서 끝난다
+            deadline.cancel()
+            tls.close()
             self.store.reject("tls_handshake_failed")
             log(device="-", op="tls", status="rejected", error=type(error).__name__)
             return
         try:
             super().finish_request(tls, client_address)
-        except OSError:  # 요청 중 시간 초과나 연결 끊김
+        except OSError:  # 요청 중 시간 초과, 마감, 연결 끊김
             pass
         finally:
+            deadline.cancel()
             tls.close()
+
+    def handle_error(self, request, client_address):
+        # 기본 동작은 접속 주소와 traceback을 남긴다. 로그 정책에 맞게 예외 종류만 남긴다.
+        log(device="-", op="error", error=sys.exc_info()[0].__name__)
 
 
 def tls_context(cert, key, ca):

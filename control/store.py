@@ -3,6 +3,7 @@
 표준 라이브러리(sqlite3)만 쓴다. 기기 인증(TLS)은 server.py가 하고, 여기에는 인증서 지문이 들어온다.
 """
 import base64
+import collections
 import ipaddress
 import secrets
 import sqlite3
@@ -36,10 +37,6 @@ CREATE TABLE IF NOT EXISTS offers (
     device TEXT NOT NULL,
     body TEXT NOT NULL,
     PRIMARY KEY (session_id, device)
-);
-CREATE TABLE IF NOT EXISTS rejections (
-    reason TEXT PRIMARY KEY,
-    count INTEGER NOT NULL
 );
 """
 
@@ -116,6 +113,9 @@ class Store:
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
         self.clock, self.session_ttl = clock, session_ttl
+        # 거부 수는 메모리에 센다. 인증 전 실패(TLS)마다 DB에 쓰면 그 쓰기가 정상 요청의 잠금을 막는다.
+        self.rejections = collections.Counter()
+        self.rejections_lock = threading.Lock()
 
     def _transaction(self, function):
         with self.lock:
@@ -156,8 +156,8 @@ class Store:
             if not self.db.execute("UPDATE devices SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL",
                                    (now, name)).rowcount:
                 raise ValueError(f"없거나 이미 폐기된 기기: {name}")
-            self.db.execute("UPDATE sessions SET ended_at = ? WHERE (client = ? OR home = ?) AND ended_at IS NULL",
-                            (now, name, name))
+            self.db.execute("UPDATE sessions SET ended_at = ? WHERE (client = ? OR home = ?) AND ended_at IS NULL "
+                            "AND expires_at > ?", (now, name, name, now))
             self.db.execute("DELETE FROM offers WHERE session_id IN "
                             "(SELECT id FROM sessions WHERE client = ? OR home = ?)", (name, name))
             return now
@@ -171,9 +171,8 @@ class Store:
     # ---- 기기 요청 ----
 
     def reject(self, reason):
-        with self.lock:
-            self.db.execute("INSERT INTO rejections (reason, count) VALUES (?, 1) "
-                            "ON CONFLICT (reason) DO UPDATE SET count = count + 1", (reason,))
+        with self.rejections_lock:
+            self.rejections[reason] += 1
 
     def authenticate(self, cert_sha256):
         """TLS가 검증한 클라이언트 인증서의 지문으로 기기를 찾는다."""
@@ -247,6 +246,7 @@ class Store:
                 "SELECT COUNT(*), COUNT(ended_at), "
                 "SUM(CASE WHEN ended_at IS NULL AND expires_at <= ? THEN 1 ELSE 0 END) FROM sessions",
                 (now,)).fetchone()
-            rejections = dict(self.db.execute("SELECT reason, count FROM rejections"))
+        with self.rejections_lock:
+            rejections = dict(self.rejections)
         return {"sessions_issued": issued, "sessions_ended_by_revoke": ended, "sessions_expired": expired or 0,
                 "rejections": rejections}

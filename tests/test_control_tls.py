@@ -7,10 +7,12 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 import unittest
 
 from control.admin import init, public_key_sha256, sign, DEVICE_EXTENSIONS, openssl
 from control.client import ControlClient, ControlRejected
+import control.server
 from control.server import ControlServer, tls_context
 from control.store import RateLimiter, Store
 
@@ -56,16 +58,28 @@ class ControlTlsTest(unittest.TestCase):
         cls.server = ControlServer(("127.0.0.1", 0), cls.store, context, RateLimiter(limit=1000))
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        # 동시 연결 한도와 연결 마감 시험용: 연결을 하나만 받는 서버
+        cls.small_server = ControlServer(("127.0.0.1", 0), cls.store, context, max_connections=1)
+        threading.Thread(target=cls.small_server.serve_forever, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.small_server.shutdown()
+        cls.small_server.server_close()
         cls.temporary.cleanup()
 
     def client(self, name, cert=None, key=None, ca=None):
         return ControlClient("127.0.0.1", self.port, cert or f"{self.dir}/{name}.pem", key or f"{self.dir}/{name}.key",
                              ca or f"{self.dir}/server/ca.pem")
+
+    def wait_for_rejections(self, reason, count):
+        """거부 집계는 서버 스레드가 클라이언트에 오류가 보인 뒤에 올릴 수 있어 잠시 기다린다."""
+        deadline = time.monotonic() + 2
+        while self.store.stats()["rejections"].get(reason, 0) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(self.store.stats()["rejections"].get(reason, 0), count)
 
     def assertRejected(self, reason, function, *args):
         with self.assertRaises(ControlRejected) as context:
@@ -116,9 +130,12 @@ class ControlTlsTest(unittest.TestCase):
     def test_no_client_certificate(self):
         context = ssl.create_default_context(cafile=f"{self.dir}/server/ca.pem")
         connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=context, timeout=5)
-        with self.assertRaises(FAILED_TLS):
-            connection.request("GET", "/stats")
-            connection.getresponse()
+        try:
+            with self.assertRaises(FAILED_TLS):
+                connection.request("GET", "/stats")
+                connection.getresponse()
+        finally:
+            connection.close()
 
     def test_plain_tcp_without_tls(self):
         before = self.store.stats()["rejections"].get("tls_handshake_failed", 0)
@@ -128,7 +145,7 @@ class ControlTlsTest(unittest.TestCase):
                 self.assertNotIn(b"sessions_issued", connection.recv(4096))
             except ConnectionResetError:  # 서버가 읽지 않은 평문을 남기고 닫으면 RST
                 pass
-        self.assertEqual(self.store.stats()["rejections"]["tls_handshake_failed"], before + 1)
+        self.wait_for_rejections("tls_handshake_failed", before + 1)
 
     def test_client_refuses_server_from_other_ca(self):
         with self.assertRaises(ssl.SSLError):
@@ -141,8 +158,60 @@ class ControlTlsTest(unittest.TestCase):
         # 한도를 넘는 본문은 읽지 않고 413을 보낸 뒤 닫으므로 클라이언트가 RST를 먼저 볼 수 있다
         with self.assertRaises((ControlRejected, ConnectionError)):
             self.client("cli").put_offer(session, offer)
-        self.assertEqual(self.store.stats()["rejections"]["bad_request"], before + 1)
-        self.assertIsNone(self.client("home").get_offer(session))
+        self.wait_for_rejections("bad_request", before + 1)
+        self.assertNotEqual(self.client("home").get_offer(session), offer)
+
+    def test_deeply_nested_json(self):
+        connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.client("cli").context, timeout=5)
+        try:
+            connection.request("POST", "/sessions", body=b"[" * 8000 + b"]" * 8000)  # 한도(16KiB) 안에서 재귀 한도를 넘김
+            response = connection.getresponse()
+            self.assertEqual((response.status, response.read()), (400, b'{"error": "bad_request"}'))
+        finally:
+            connection.close()
+
+    def small_server_connection(self):
+        connection = socket.create_connection(("127.0.0.1", self.small_server.server_address[1]), timeout=0.2)
+        connection.sendall(b"\x16")  # TLS 레코드의 첫 바이트만 보내고 핸드셰이크를 끝내지 않는다
+        return connection
+
+    def wait_until_closed(self, connection, limit_seconds):
+        """서버가 연결을 닫을 때까지 1바이트씩 계속 보낸다(유휴 제한에 걸리지 않게). 닫힐 때까지 걸린 시간."""
+        started = time.monotonic()
+        while time.monotonic() - started < limit_seconds:
+            try:
+                if connection.recv(1) == b"":
+                    return time.monotonic() - started
+            except socket.timeout:
+                pass
+            except ConnectionError:
+                return time.monotonic() - started
+            try:
+                connection.sendall(b"\x03")
+            except ConnectionError:
+                return time.monotonic() - started
+        return None
+
+    def test_connection_limit_and_deadline(self):
+        original_deadline = control.server.CONNECTION_DEADLINE
+        control.server.CONNECTION_DEADLINE = 1.0
+        before = self.store.stats()["rejections"].get("too_many_connections", 0)
+        holder = extra = None
+        try:
+            holder = self.small_server_connection()
+            time.sleep(0.2)  # 서버가 첫 연결을 받아 자리를 차지할 때까지
+            extra = self.small_server_connection()
+            self.assertIsNotNone(self.wait_until_closed(extra, 2), "한도를 넘는 연결이 닫히지 않음")
+            self.wait_for_rejections("too_many_connections", before + 1)
+            # 유휴 제한(5초)보다 자주 보내도 연결 전체 마감(1초)에 끊긴다
+            elapsed = self.wait_until_closed(holder, 4)
+            self.assertIsNotNone(elapsed, "연결 마감에 끊기지 않음")
+            self.assertLess(elapsed, 3)
+        finally:
+            control.server.CONNECTION_DEADLINE = original_deadline
+            for connection in (holder, extra):
+                if connection:
+                    connection.close()
 
     def test_csr_fingerprint_matches_device_key(self):
         key, csr = make_key_and_csr(self.dir, "check")

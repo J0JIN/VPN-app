@@ -6,13 +6,16 @@
            기기 쪽 지문: openssl pkey -in device.key -pubout -outform DER | sha256sum
   pair     CLIENT HOME
   revoke   NAME                 새 세션 발급을 멈추고 활성 세션을 끝낸다. 폐기 시각(epoch 초)을 출력한다
-  list | stats
+  list | stats                  stats는 DB의 세션 수만 보인다. 거부 수는 서버 메모리에 있어 서버의 /stats로 본다
+
+openssl 3.0 이상이 필요하다(-noenc, x509 -req -subj).
 """
 import argparse
 import hashlib
 import ipaddress
 import json
 import os
+import re
 import secrets
 import ssl
 import subprocess
@@ -98,6 +101,10 @@ def main():
     if args.command == "approve":
         if args.role not in ("client", "home"):
             raise SystemExit("ROLE은 client 또는 home")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.name):  # 인증서 주체(-subj)에 그대로 들어간다
+            raise SystemExit("NAME은 영문자, 숫자, _, - 1~32자")
+        if any(device["name"] == args.name for device in store.devices()):
+            raise SystemExit(f"이미 등록된 이름: {args.name}")
         if public_key_sha256(args.csr) != args.expect.lower().replace(":", ""):
             raise SystemExit("CSR의 공개키가 확인한 지문과 다름: 승인하지 않음")
         fingerprint = sign(args.dir, args.csr, args.name, DEVICE_EXTENSIONS, args.out)

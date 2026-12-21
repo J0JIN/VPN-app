@@ -24,11 +24,15 @@ class ControlClient:
             headers = {} if data is None else {"Content-Type": "application/json"}
             connection.request(method, path, body=data, headers=headers)
             response = connection.getresponse()
-            result = json.loads(response.read())
+            data = response.read()
         finally:
             connection.close()
-        if response.status != 200:
-            raise ControlRejected(response.status, result.get("error"))
+        try:
+            result = json.loads(data)
+        except ValueError:
+            result = None
+        if response.status != 200 or not isinstance(result, dict):
+            raise ControlRejected(response.status, result.get("error") if isinstance(result, dict) else None)
         return result
 
     def open_session(self, peer):
