@@ -1,0 +1,41 @@
+# 송신 IP 확인 엔드포인트. 게이트웨이의 터널 주소에만 바인드하므로 터널이 올라온 뒤 시작하고 같이 내려간다.
+# 주소와 포트는 게이트웨이 설정(TUNNEL_ADDRESS, EGRESS_CHECK_PORT)에서 읽는다. 열린 포트는 gateway.sh의 nft가 정한다.
+[Unit]
+Description=HomeVPN egress IP check (tunnel only)
+After=homevpn-gateway.service
+BindsTo=homevpn-gateway.service
+
+[Service]
+EnvironmentFile=/etc/homevpn-gateway/gateway.conf
+ExecStart=/usr/bin/python3 /usr/local/lib/homevpn-gateway/egress_check.py ${TUNNEL_ADDRESS} ${EGRESS_CHECK_PORT}
+Restart=on-failure
+RestartSec=2
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=64M
+
+[Install]
+WantedBy=homevpn-gateway.service
