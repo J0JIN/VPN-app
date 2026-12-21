@@ -4,7 +4,10 @@
 #
 #   HV_GATEWAY=<게이트웨이 공인 IPv4> HV_GATEWAY_KEY=<게이트웨이 공개키> HV_CLIENT_KEY=<클라이언트 개인키 파일> \
 #     bash lab/real_exit.sh
+#   HV_EGRESS_CHECK=10.66.0.1:8080을 더하면 클라이언트의 송신 IP 확인을 게이트웨이의 확인 엔드포인트로 한다
+#   (없으면 공용 확인 서비스). 어느 쪽이든 아래 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다.
 #   HV_REVOKED=1을 더하면 게이트웨이에서 이 기기의 피어를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
+#   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)는 HV_BLOCKED_LABEL에 결과에 적을 설명을 준다.
 #
 # 필요: unshare, slirp4netns, curl, dig, openssl, ping, ss, pgrep, bc, python3, client/target/release/homevpn.
 # 네임스페이스 안의 /run은 비우므로 클라이언트 키는 /run 밖에 둔다. 결과는 .lab/results/real-exit-*.txt.
@@ -59,12 +62,13 @@ GATEWAY=$HV_GATEWAY
 TIMEOUT=10
 RESULTS=.lab/results/real-exit-$(date +%Y%m%dT%H%M%S).txt
 CHECK_IP=$(dig +short checkip.amazonaws.com A | grep -E '^[0-9.]+$' | head -1)
+EGRESS_CHECK=${HV_EGRESS_CHECK:-$CHECK_IP:80}
 openssl genpkey -algorithm X25519 -out $R/wrong.pem
 openssl pkey -in $R/wrong.pem -pubout -outform DER | tail -c 32 | base64 > $R/wrong.pub
 exit_json() { # exit_json <이름> <endpoint> <게이트웨이 공개키>
   cat << EOF
     "$1": {"endpoint": "$2", "public_key": "$3", "tunnel_address": "10.66.0.2/32",
-      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$CHECK_IP:80", "expected_egress_ip": "$GATEWAY"}
+      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$EGRESS_CHECK", "expected_egress_ip": "$GATEWAY"}
 EOF
 }
 cat > $R/config.json << EOF
@@ -162,7 +166,8 @@ blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트>
   hv disconnect
   check "$2: disconnect 뒤 연결 전과 같음" same_as_before after-$1
 }
-note "실행: $(date -Is), Target PC 부하: $(cut -d' ' -f1-3 /proc/loadavg), 확인 서비스 checkip.amazonaws.com($CHECK_IP)"
+note "실행: $(date -Is), Target PC 부하: $(cut -d' ' -f1-3 /proc/loadavg), 확인 서비스 checkip.amazonaws.com($CHECK_IP)," \
+  "클라이언트의 송신 IP 확인 $EGRESS_CHECK"
 snapshot before
 host_ip=$(egress)
 # 응답 본문은 밖에서 온 값이라 셸 문자열에 넣지 않는다.
@@ -170,10 +175,13 @@ seen_home_address() { [ -n "$host_ip" ] && [ "$host_ip" != "$GATEWAY" ]; }
 check "연결 전: 확인 서비스가 본 출발지가 있음(게이트웨이 주소가 아님)" seen_home_address
 check "연결 전: 공용 DNS(1.1.1.1)가 본 출발지도 같은 주소" test "$(dns_seen_source @1.1.1.1)" = "$host_ip"
 check "연결 전: 게이트웨이 공인 IP의 SSH에 터널 밖으로 닿음(아래 차단 시험의 전제)" tcp_open telnet://$GATEWAY:22
+if [ -n "${HV_EGRESS_CHECK:-}" ]; then
+  check "연결 전: 확인 엔드포인트 포트에 게이트웨이 공인 IP로 터널 밖에서 닿지 않음" fails tcp_open "telnet://$GATEWAY:${HV_EGRESS_CHECK##*:}"
+fi
 check "연결 전: slirp DNS(10.0.2.3, ISP DNS 역할) 응답" test -n "$(dig +short +time=3 +tries=1 @10.0.2.3 example.com A)"
 # 게이트웨이의 PEERS에서 이 기기를 뺐을 때(폐기) 연결이 거부되는지만 본다.
 if [ "${HV_REVOKED:-}" = 1 ]; then
-  blocked_case seoul "폐기한 피어(게이트웨이 PEERS에서 뺌)" 51820
+  blocked_case seoul "${HV_BLOCKED_LABEL:-폐기한 피어(게이트웨이 PEERS에서 뺌)}" 51820
   note "합계: 통과 $pass, 실패 $failed. 결과: $RESULTS"
   [ $failed = 0 ]; exit
 fi
@@ -188,6 +196,9 @@ note "connect seoul 소요: $(echo "$(date +%s.%N) - $start" | bc)초"
 connected() { [ $connect_rc = 0 ] && status_is CONNECTED seoul; }
 check "connect seoul: 종료 코드 0, CONNECTED" connected
 check "송신 IP: 확인 서비스가 본 출발지가 게이트웨이 공인 IP" test "$(egress)" = $GATEWAY
+if [ -n "${HV_EGRESS_CHECK:-}" ]; then
+  check "확인 엔드포인트: 터널 안에서 게이트웨이 공인 IP를 답함" test "$(curl -s -m 3 "http://$HV_EGRESS_CHECK/")" = "$GATEWAY"
+fi
 check "DNS: 시스템 resolver(터널 안 1.1.1.1)가 본 질의 출발지가 게이트웨이 공인 IP" test "$(dns_seen_source)" = $GATEWAY
 check "DNS: slirp DNS(ISP DNS 역할) 직접 질의는 막힘" fails dig +short +time=2 +tries=1 @10.0.2.3 example.com A
 check "IPv6: 터널 밖 IPv6 접속 막힘" fails curl -6 -s -m 3 -g 'http://[2606:4700:4700::1111]/'
