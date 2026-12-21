@@ -98,6 +98,16 @@ last_reply() { sed -n 's/^\[\([0-9.]*\)\].*bytes from.*/\1/p' $R/$1.ping | tail 
 
 # ---- 연결 전 ----
 ip netns exec home sysctl -qw net.ipv4.ip_forward=0
+# 집 PC 호스트의 기본 경로, 정책 규칙, DNS. Agent는 이것들을 바꾸지 않아야 한다.
+home_host() { ip netns exec home sh -c 'ip -4 route show default; ip -4 rule; cat /etc/resolv.conf'; }
+home_host > $R/home-host-before
+home_host_unchanged() { home_host | diff $R/home-host-before -; }
+# 집 LAN에서 집 PC의 관리 포트(SSH 자리)와 집 PC에서 인터넷. Agent가 켜져 있어도 그대로여야 한다.
+host_traffic_ok() { ip netns exec lanhost curl -s -m 2 http://10.2.0.2:22/ && ip netns exec home curl -s -m 2 http://$CHECK/; }
+start_agent() { # ip netns exec로 바로 띄운다(start_ping 설명과 같은 이유)
+  ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent 2>> $R/agent.log &
+  agent_pid=$!
+}
 # lab.sh가 만든 home의 wg0를 다른 VPN의 인터페이스로 본다. 그 이름을 주면 Agent는 쓰지도 지우지도 않아야 한다.
 ip -n home addr add 10.77.0.1/24 dev wg0
 sed 's/"interface": "hvagent0"/"interface": "wg0"/' $R/agent.json > $R/agent-existing.json
@@ -106,8 +116,13 @@ existing_rc=$?
 check "Agent: 이미 있는 인터페이스(wg0)는 거부하고 그 인터페이스와 주소를 그대로 둠, nft 표와 ip_forward도 되돌림" sh -c \
   "test $existing_rc != 0 -a $existing_rc != 124 && ip -n home addr show dev wg0 | grep -q 10.77.0.1 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
 note "이미 있는 인터페이스: $(tail -1 $R/agent-existing.log)"
-ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent 2> $R/agent.log &
-agent_pid=$!
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent check > /dev/null 2>> $R/agent.log
+check "agent check: 실험망 설정은 통과(시스템은 바꾸지 않음: 표 없음, ip_forward 0)" sh -c \
+  "test $? = 0 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$PWD/scripts/agent.json.example "$BIN" agent check 2> $R/agent-example.log
+check "agent check: 채우지 않은 설정 예시(scripts/agent.json.example)는 거부" test $? != 0
+note "설정 예시 거부 이유: $(tail -1 $R/agent-example.log)"
+start_agent
 check "Agent: 제어 서버 확인 뒤 WAITING" wait_for 10 sh -c "grep -q '\"state\": \"WAITING\"' $R/agent/status.json && grep -q '\"last_check_unix\": [0-9]' $R/agent/status.json"
 for i in $(seq 50); do get http://$CHECK/ > /dev/null && break; sleep 0.1; done
 check "연결 전: 확인 서버가 본 cli 출발지가 nata 주소(203.0.113.10)" test "$(egress)" = 203.0.113.10
@@ -157,6 +172,8 @@ for _ in range(5):
 '
 sleep 0.3
 wg_port_after=$(agent_counter 'udp dport 51820')
+check "연결 중: 집 LAN에서 집 PC의 관리 포트(10.2.0.2:22)와 집 PC에서 인터넷은 그대로 닿음" host_traffic_ok
+check "연결 중: 집 PC 호스트의 기본 경로, 정책 규칙, DNS가 Agent 시작 전과 같음" test -z "$(home_host_unchanged)"
 check "WireGuard 포트: 집 LAN에서 51820으로 바로 보낸 5개를 nft가 버림" test $((wg_port_after - wg_port_before)) = 5
 note "WireGuard 포트 차단 카운터: $wg_port_before → $wg_port_after"
 check "그 뒤에도 터널 응답" in_cli ping -c 3 -i 0.2 -W 1 10.99.0.2
@@ -192,6 +209,32 @@ check "불통: 유예 동안은 터널이 응답하고, 끊긴 뒤에는 응답 
 check "불통이 풀리면 Agent가 WAITING으로 돌아옴" wait_for 5 agent_state_is WAITING
 stop_client
 
+# ---- 3b. Agent가 정리 없이 죽었을 때(SIGKILL, 전원): 다시 뜨면 남은 표와 인터페이스를 이어 쓰고, cleanup은 되돌린다 ----
+connect_client client-crash
+kill -KILL $agent_pid; wait $agent_pid 2> /dev/null
+leftovers() { ip netns exec home nft list table inet homevpn_agent && ip -n home link show hvagent0 && test "$(ip netns exec home sysctl -n net.ipv4.ip_forward)" = 1; }
+check "SIGKILL 직후: nft 표, hvagent0, ip_forward=1이 남음(정리 없이 죽음)" leftovers
+check "SIGKILL 직후: 어댑터가 없어 터널은 응답 없음" fails in_cli ping -c 2 -i 0.2 -W 1 10.99.0.2
+check "SIGKILL 직후에도 집 LAN에서 관리 포트와 집 PC의 인터넷은 그대로" host_traffic_ok
+stop_client
+start_agent
+check "다시 시작: 남은 인터페이스를 이어 써서 WAITING" wait_for 10 agent_state_is WAITING
+connect_client client-restarted
+check "다시 시작 뒤: 클라이언트가 다시 연결되고 송신 IP가 집 NAT 주소" sh -c \
+  "grep -q '\"state\": \"CONNECTED\"' $R/client-restarted.json && test \"\$(ip netns exec cli curl -s -m 2 http://$CHECK/)\" = 203.0.113.20"
+check "다시 시작 뒤: ip_forward의 원래 값(0)을 기억함" test "$(cat $R/agent/ip_forward.original)" = 0
+kill -KILL $agent_pid; wait $agent_pid 2> /dev/null
+stop_client
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent cleanup 2>> $R/agent.log; cleanup_rc=$?
+check "agent cleanup(유닛의 ExecStopPost): 종료 코드 0, 표와 hvagent0를 지우고 ip_forward를 원래 값(0)으로, 다른 wg0는 그대로" sh -c \
+  "test $cleanup_rc = 0 && ! ip netns exec home nft list table inet homevpn_agent && ! ip -n home link show hvagent0 && ip -n home link show wg0 && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0 && test ! -f $R/agent/ip_forward.original -a ! -f $R/agent/interface.created"
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent cleanup 2>> $R/agent.log
+check "agent cleanup 반복: 종료 코드 0" test $? = 0
+check "cleanup 뒤 집 PC 호스트의 기본 경로, 정책 규칙, DNS가 Agent 시작 전과 같음" test -z "$(home_host_unchanged)"
+start_agent
+check "cleanup 뒤 다시 시작: WAITING" wait_for 10 agent_state_is WAITING
+check "cleanup 뒤 다시 시작: ip_forward 1" test "$(ip netns exec home sysctl -n net.ipv4.ip_forward)" = 1
+
 # ---- 4. 폐기: 확인 간격(2초) 안에 끊는다 ----
 connect_client client3
 check "client3: 다시 양쪽 CONNECTED" both_connected client3
@@ -217,6 +260,7 @@ kill -TERM $agent_pid
 wait $agent_pid; agent_rc=$?
 check "Agent 종료: 종료 코드 0, 만든 hvagent0와 nft 표를 지우고 ip_forward를 원래 값(0)으로, 다른 wg0는 그대로" sh -c \
   "test $agent_rc = 0 && ! ip -n home link show hvagent0 && ip -n home link show wg0 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0 && test ! -f $R/agent/ip_forward.original -a ! -f $R/agent/interface.created"
+check "Agent 종료 뒤: 집 PC 호스트의 기본 경로, 정책 규칙, DNS가 Agent 시작 전과 같음" test -z "$(home_host_unchanged)"
 check "Agent 상태 파일과 로그에 개인키 없음" sh -c "test -s $R/agent.log -a -s $R/agent/status.json && ! grep -rqF '$(cat $R/home.key)' $R/agent.log $R/agent"
 cp $R/agent/status.json $R/agent-final.json
 note "합계: 통과 $pass, 실패 $failed"

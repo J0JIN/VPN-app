@@ -809,12 +809,38 @@ impl Drop for TeardownOnPanic<'_> {
     }
 }
 
-pub fn run() -> Result<ExitCode, String> {
+fn load_config() -> Result<Config, String> {
     let path =
         std::env::var("HOMEVPN_AGENT_CONFIG").unwrap_or_else(|_| "/etc/homevpn/agent.json".into());
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
-    let config = Arc::new(parse_config(&text)?);
+    parse_config(&text)
+}
+
+/// `homevpn agent cleanup`: Agent가 정리 없이 죽은 뒤(SIGKILL, 전원) 남은 것을 되돌린다.
+/// systemd 유닛의 ExecStopPost가 부른다. 돌고 있는 Agent가 없을 때만 쓴다. 반복해도 안전하다.
+pub fn cleanup() -> Result<ExitCode, String> {
+    teardown(&load_config()?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `homevpn agent check`: 설정, 개인키, 제어 서버 인증서를 읽어 보기만 한다. 시스템은 바꾸지 않는다.
+/// 설치 스크립트가 서비스를 켜기 전에 부른다(잘못된 설정으로 재시작을 반복하지 않게).
+pub fn check() -> Result<ExitCode, String> {
+    let config = load_config()?;
+    read_private_key(&config.private_key_file)?;
+    ControlClient::new(
+        config.control_server,
+        &config.control_certificate,
+        &config.control_key,
+        &config.control_ca,
+    )?;
+    println!("설정 확인: 이상 없음");
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn run() -> Result<ExitCode, String> {
+    let config = Arc::new(load_config()?);
     let private_key = read_private_key(&config.private_key_file)?;
     let control = Arc::new(ControlClient::new(
         config.control_server,
@@ -886,6 +912,25 @@ mod tests {
             r#""status_file": "s", "control_unreachable_grace_seconds": 0"#
         )
         .is_err());
+    }
+
+    /// 집 PC는 원격 관리(SSH)로 쓰는 기기다. 표의 규칙은 터널 인터페이스나 WireGuard 포트만 건드려야 한다.
+    #[test]
+    fn ruleset_leaves_other_host_traffic_alone() {
+        let rules = ruleset(&parse_config(&sample()).unwrap());
+        for line in rules.lines().map(str::trim) {
+            if line.starts_with("type filter") {
+                assert!(line.ends_with("policy accept;"), "{line}");
+            }
+            let is_rule =
+                line.contains("accept") || line.contains("drop") || line.contains("masquerade");
+            if is_rule && !line.starts_with("type ") {
+                assert!(
+                    line.contains(r#""wg0""#) || line.contains("udp dport 51820"),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]
