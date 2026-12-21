@@ -16,11 +16,17 @@
 #   STATE_DIR=/var/lib/homevpn-gateway   ip_forward 원래 값을 남기는 곳
 set -eu
 ACTION=${1:?사용법: gateway.sh up|down <설정 파일>}
-. "${2:?사용법: gateway.sh up|down <설정 파일>}"
+CONFIG=${2:?사용법: gateway.sh up|down <설정 파일>}
+# 슬래시가 없는 이름을 주면 bash의 `.`은 PATH에서 먼저 찾으므로 경로로 고정한다.
+case $CONFIG in */*) ;; *) CONFIG=./$CONFIG ;; esac
+. "$CONFIG"
 TABLE=homevpn_gateway
 
+# 이름이 같아도 WireGuard가 아닌 인터페이스(설정 실수로 바깥 인터페이스 이름을 준 경우 등)는 지우지 않는다.
+wireguard_exists() { ip -d -o link show dev "$WG_INTERFACE" 2> /dev/null | grep -q " wireguard "; }
+
 down() {
-  if ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then ip link del "$WG_INTERFACE"; fi
+  if wireguard_exists; then ip link del "$WG_INTERFACE"; fi
   printf 'add table inet %s\ndelete table inet %s\n' $TABLE $TABLE | nft -f -
   if [ -f "$STATE_DIR/ip_forward" ]; then
     sysctl -qw net.ipv4.ip_forward="$(cat "$STATE_DIR/ip_forward")"
@@ -30,6 +36,9 @@ down() {
 
 if [ "$ACTION" = down ]; then down; exit 0; fi
 [ "$ACTION" = up ] || { echo "사용법: gateway.sh up|down <설정 파일>" >&2; exit 2; }
+if ! wireguard_exists && ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then
+  echo "$WG_INTERFACE가 WireGuard가 아닌 인터페이스로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
+fi
 
 mkdir -p "$STATE_DIR"
 # 원래 값은 처음 올릴 때만 남긴다. 다시 올릴 때 덮으면 우리가 켠 값을 원래 값으로 착각한다.
@@ -68,7 +77,7 @@ EOF
 
 # 인터페이스를 새로 만들어 PEERS에 있는 피어만 남긴다. 설정에서 뺀 피어(폐기한 기기)가 남으면 안 된다.
 # 대가로 다시 올릴 때 연결이 잠깐 끊긴다.
-if ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then ip link del "$WG_INTERFACE"; fi
+if wireguard_exists; then ip link del "$WG_INTERFACE"; fi
 ip link add "$WG_INTERFACE" type wireguard
 "$PYTHON" - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
 import sys

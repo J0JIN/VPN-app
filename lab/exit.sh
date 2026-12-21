@@ -319,6 +319,11 @@ EOF
   ip netns exec gw bash scripts/gateway.sh down $R/gateway.conf
   check "게이트웨이 down: wg0와 nft 표가 없고 ip_forward가 원래 값(0)" sh -c \
     "! ip -n gw link show wg0 && ! ip netns exec gw nft list table inet homevpn_gateway && [ \$(ip netns exec gw sysctl -n net.ipv4.ip_forward) = 0 ]"
+  sed 's/^WG_INTERFACE=.*/WG_INTERFACE=wan/' $R/gateway.conf > $R/gateway-misconfigured.conf
+  ip netns exec gw bash scripts/gateway.sh up $R/gateway-misconfigured.conf 2>> $R/cli.log; rc=$?
+  ip netns exec gw bash scripts/gateway.sh down $R/gateway-misconfigured.conf
+  check "게이트웨이: WG_INTERFACE에 바깥 인터페이스 이름을 주면 up은 거부하고 down은 그 인터페이스를 지우지 않음" \
+    test $rc != 0 -a -n "$(ip -n gw link show wan 2> /dev/null)"
 else
   block_gateway add && ip netns exec isp nft add chain ip lab_block_gateway forward '{ type filter hook forward priority 0; ip daddr 203.0.113.10 udp dport 51820 drop; }'
   blocked_case() { # blocked_case <이름> <출구> <기대 오류 문구>
