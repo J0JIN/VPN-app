@@ -20,3 +20,11 @@ rtc-stun = "0.21.4"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 sansio = "1.0.1"
 wireguard-uapi = "3.0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_WindowsFilteringPlatform",
+  "Win32_Security",
+  "Win32_System_Rpc",
+] }

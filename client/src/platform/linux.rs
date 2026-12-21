@@ -17,9 +17,6 @@ use wireguard_uapi::{DeviceInterface, WgSocket};
 
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// 이 플랫폼에서 명령을 쓸 수 없을 때의 이유. Linux는 모두 지원한다.
-pub const UNSUPPORTED: Option<&str> = None;
-
 /// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
 /// 디렉터리는 0700, 파일은 0600으로 만든다.
 pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {

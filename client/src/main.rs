@@ -16,7 +16,7 @@ mod ice;
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("homevpn은 Linux와 Windows만 지원한다");
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
-#[cfg_attr(windows, path = "platform/windows.rs")]
+#[cfg_attr(windows, path = "platform/windows/mod.rs")]
 mod net;
 #[cfg(target_os = "linux")]
 mod peer;
@@ -349,9 +349,6 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let run = || -> Result<ExitCode, String> {
-        if let Some(reason) = net::UNSUPPORTED {
-            return Err(reason.into());
-        }
         match arguments.as_slice() {
             ["connect", name] => connect(&load_config()?, name),
             // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.

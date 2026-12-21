@@ -1,0 +1,350 @@
+//! WFP(Windows Filtering Platform)에 차단표를 걸고 지운다. 관리자 권한이 필요하다.
+//! provider, sublayer, 필터를 모두 영구 객체로 만든다. 프로세스가 죽어도, 재부팅해도 남아 차단이 유지된다.
+//! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
+
+use super::rules::{Condition, Layer, Rule, BLOCK_RULES, MAX_FILTERS};
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
+    FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+};
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
+use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
+
+const PROVIDER: GUID = GUID::from_u128(0xa78bd86e_cbaa_464d_93f5_5cf6dbafd2fc);
+const SUBLAYER: GUID = GUID::from_u128(0x2b8bd9e1_d16d_4636_a0f6_b6087a93ff8a);
+/// 필터 키는 이 값의 마지막 바이트에 규칙 번호를 넣는다.
+const FILTER_KEY_BASE: u128 = 0x020139e2_3929_4d04_8da8_dbe574433c00;
+
+fn filter_key(index: usize) -> GUID {
+    GUID::from_u128(FILTER_KEY_BASE | index as u128)
+}
+
+fn check(call: &str, code: u32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        ERROR_ACCESS_DENIED => Err(format!("WFP {call} 실패: 관리자 권한 필요")),
+        _ => Err(format!("WFP {call} 실패: 0x{code:08X}")),
+    }
+}
+
+fn check_ignoring_missing(call: &str, code: u32, missing: i32) -> Result<(), String> {
+    if code == missing as u32 {
+        Ok(())
+    } else {
+        check(call, code)
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+struct Engine(HANDLE);
+
+impl Engine {
+    /// 세션 설정 없이(NULL) 연다. dynamic 세션이 아니므로 닫아도 객체가 남는다.
+    fn open() -> Result<Self, String> {
+        let mut handle: HANDLE = null_mut();
+        let code = unsafe {
+            FwpmEngineOpen0(
+                null(),
+                RPC_C_AUTHN_DEFAULT as u32,
+                null(),
+                null(),
+                &mut handle,
+            )
+        };
+        check("FwpmEngineOpen0", code)?;
+        Ok(Engine(handle))
+    }
+
+    /// 한 트랜잭션으로 묶는다. 중간에 실패하면 아무것도 바뀌지 않는다.
+    fn transaction(&self, work: impl FnOnce(&Engine) -> Result<(), String>) -> Result<(), String> {
+        check("FwpmTransactionBegin0", unsafe {
+            FwpmTransactionBegin0(self.0, 0)
+        })?;
+        match work(self) {
+            Ok(()) => check("FwpmTransactionCommit0", unsafe {
+                FwpmTransactionCommit0(self.0)
+            }),
+            Err(error) => {
+                unsafe { FwpmTransactionAbort0(self.0) };
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { FwpmEngineClose0(self.0) };
+    }
+}
+
+/// 이 실행 파일의 WFP 응용 프로그램 ID. 필터를 더할 때 복사되므로 트랜잭션이 끝나면 풀어도 된다.
+struct AppId(*mut FWP_BYTE_BLOB);
+
+impl AppId {
+    fn current() -> Result<Self, String> {
+        let path = std::env::current_exe()
+            .map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
+        let path = wide(&path.to_string_lossy());
+        let mut blob = null_mut();
+        check("FwpmGetAppIdFromFileName0", unsafe {
+            FwpmGetAppIdFromFileName0(path.as_ptr(), &mut blob)
+        })?;
+        Ok(AppId(blob))
+    }
+}
+
+impl Drop for AppId {
+    fn drop(&mut self) {
+        unsafe { FwpmFreeMemory0(&mut self.0 as *mut _ as *mut *mut c_void) };
+    }
+}
+
+fn layer_key(layer: Layer) -> GUID {
+    match layer {
+        Layer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        Layer::AcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        Layer::AcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    }
+}
+
+fn condition(condition: Condition, app_id: &AppId) -> FWPM_FILTER_CONDITION0 {
+    let (field_key, match_type, value) = match condition {
+        Condition::Loopback => (
+            FWPM_CONDITION_FLAGS,
+            FWP_MATCH_FLAGS_ALL_SET,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                },
+            },
+        ),
+        Condition::Protocol(protocol) => (
+            FWPM_CONDITION_IP_PROTOCOL,
+            FWP_MATCH_EQUAL,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint8: protocol },
+            },
+        ),
+        Condition::LocalPort(port) | Condition::RemotePort(port) => (
+            if matches!(condition, Condition::LocalPort(_)) {
+                FWPM_CONDITION_IP_LOCAL_PORT
+            } else {
+                FWPM_CONDITION_IP_REMOTE_PORT
+            },
+            FWP_MATCH_EQUAL,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+            },
+        ),
+        // WFP는 IPv4 주소를 호스트 바이트 순서의 u32로 받는다.
+        Condition::RemoteAddress(address) => (
+            FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            FWP_MATCH_EQUAL,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint32: u32::from(address),
+                },
+            },
+        ),
+        Condition::OwnApplication => (
+            FWPM_CONDITION_ALE_APP_ID,
+            FWP_MATCH_EQUAL,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id.0 },
+            },
+        ),
+    };
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field_key,
+        matchType: match_type,
+        conditionValue: value,
+    }
+}
+
+fn add_filter(engine: &Engine, index: usize, rule: &Rule, app_id: &AppId) -> Result<(), String> {
+    let mut provider = PROVIDER;
+    let mut name = wide(rule.name);
+    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = rule
+        .conditions
+        .iter()
+        .map(|&item| condition(item, app_id))
+        .collect();
+    let filter = FWPM_FILTER0 {
+        filterKey: filter_key(index),
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: null_mut(),
+        },
+        flags: FWPM_FILTER_FLAG_PERSISTENT,
+        providerKey: &mut provider,
+        providerData: unsafe { zeroed() },
+        layerKey: layer_key(rule.layer),
+        subLayerKey: SUBLAYER,
+        weight: FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
+        },
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: if conditions.is_empty() {
+            null_mut()
+        } else {
+            conditions.as_mut_ptr()
+        },
+        action: FWPM_ACTION0 {
+            r#type: if rule.permit {
+                FWP_ACTION_PERMIT
+            } else {
+                FWP_ACTION_BLOCK
+            },
+            Anonymous: unsafe { zeroed() },
+        },
+        Anonymous: FWPM_FILTER0_0 { rawContext: 0 },
+        reserved: null_mut(),
+        filterId: 0,
+        effectiveWeight: unsafe { zeroed() },
+    };
+    check(rule.name, unsafe {
+        FwpmFilterAdd0(engine.0, &filter, null_mut(), null_mut())
+    })
+}
+
+fn add_provider_and_sublayer(engine: &Engine) -> Result<(), String> {
+    let mut provider_key = PROVIDER;
+    let mut name = wide("HomeVPN");
+    let provider = FWPM_PROVIDER0 {
+        providerKey: PROVIDER,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: null_mut(),
+        },
+        flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+        providerData: unsafe { zeroed() },
+        serviceName: null_mut(),
+    };
+    check("FwpmProviderAdd0", unsafe {
+        FwpmProviderAdd0(engine.0, &provider, null_mut())
+    })?;
+    let sublayer = FWPM_SUBLAYER0 {
+        subLayerKey: SUBLAYER,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: null_mut(),
+        },
+        flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+        providerKey: &mut provider_key,
+        providerData: unsafe { zeroed() },
+        weight: u16::MAX,
+    };
+    check("FwpmSubLayerAdd0", unsafe {
+        FwpmSubLayerAdd0(engine.0, &sublayer, null_mut())
+    })
+}
+
+/// 없는 객체는 건너뛴다. 필터를 먼저 지워야 sublayer와 provider를 지울 수 있다.
+fn remove_all(engine: &Engine) -> Result<(), String> {
+    for index in 0..MAX_FILTERS {
+        let key = filter_key(index);
+        check_ignoring_missing(
+            "FwpmFilterDeleteByKey0",
+            unsafe { FwpmFilterDeleteByKey0(engine.0, &key) },
+            FWP_E_FILTER_NOT_FOUND,
+        )?;
+    }
+    check_ignoring_missing(
+        "FwpmSubLayerDeleteByKey0",
+        unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER) },
+        FWP_E_SUBLAYER_NOT_FOUND,
+    )?;
+    check_ignoring_missing(
+        "FwpmProviderDeleteByKey0",
+        unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER) },
+        FWP_E_PROVIDER_NOT_FOUND,
+    )
+}
+
+/// 이전 차단표를 지우고 새로 거는 것을 한 트랜잭션으로 한다. 반복 적용해도 규칙이 겹치지 않고, 그 사이 차단이 빈틈 없이 유지된다.
+pub fn apply(rules: &[Rule]) -> Result<(), String> {
+    let engine = Engine::open()?;
+    let app_id = AppId::current()?;
+    engine.transaction(|engine| {
+        remove_all(engine)?;
+        add_provider_and_sublayer(engine)?;
+        for (index, rule) in rules.iter().enumerate() {
+            add_filter(engine, index, rule, &app_id)?;
+        }
+        Ok(())
+    })
+}
+
+pub fn remove() -> Result<(), String> {
+    Engine::open()?.transaction(remove_all)
+}
+
+/// 차단 필터(앞의 BLOCK_RULES개)가 모두 있는지. 엔진을 열 수 없으면(권한 없음 등) 없는 것으로 본다.
+pub fn present() -> bool {
+    let Ok(engine) = Engine::open() else {
+        return false;
+    };
+    (0..BLOCK_RULES).all(|index| {
+        let key = filter_key(index);
+        let mut filter: *mut FWPM_FILTER0 = null_mut();
+        let found = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } == 0;
+        if found {
+            unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
+        }
+        found
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(guid: GUID) -> String {
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+            guid.data1,
+            guid.data2,
+            guid.data3,
+            guid.data4[0],
+            guid.data4[1],
+            guid.data4[2..]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    #[test]
+    fn filter_keys_are_distinct_and_share_base() {
+        assert_eq!(text(filter_key(0)), "020139e2-3929-4d04-8da8-dbe574433c00");
+        assert_eq!(
+            text(filter_key(MAX_FILTERS - 1)),
+            "020139e2-3929-4d04-8da8-dbe574433c3f"
+        );
+    }
+
+    /// 앱 없이 쓰는 복구 스크립트가 같은 키를 지워야 한다.
+    #[test]
+    fn unblock_script_uses_same_keys() {
+        let script = include_str!("../../../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&text(PROVIDER)));
+        assert!(script.contains(&text(SUBLAYER)));
+        assert!(script.contains("020139e2-3929-4d04-8da8-dbe574433c"));
+        assert!(script.contains(&format!("$MaxFilters = {MAX_FILTERS}")));
+    }
+}
