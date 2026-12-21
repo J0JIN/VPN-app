@@ -1,6 +1,6 @@
 # HomeVPN 사용법
 
-기준: `main` `440fd54`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
+기준: `main` `e6c3665`(2026-12-22). 처음 설치는 [porting-manual.md](porting-manual.md)를 본다.
 
 ## 이 도구가 하는 일
 
@@ -49,7 +49,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
       "tunnel_check_ip": "10.99.0.2",
       "diagnostic_port": 8080,
       "dns": ["<공용 DNS IPv4>"],
-      "reach_check": "<바깥 대상 IPv4>:443",
+      "reach_check": "<서울 서버 공인 IPv4>:8443",
       "control_server": "<제어 서버 IPv4>:8443",
       "control_certificate": "/etc/homevpn/control/device.pem",
       "control_key": "/etc/homevpn/control/device.key",
@@ -59,6 +59,8 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
   }
 }
 ```
+
+`homes.home`의 `reach_check`와 `dns`는 권장안이다(사용자 확정 전). `reach_check`는 서울 서버의 제어 서버 포트(TCP 8443, 이미 열려 있음), `dns`는 공용 DNS다. 집 공유기 DNS는 사설 대역이라 Agent가 막는다.
 
 `exits`와 `homes`의 이름은 출구 이름이다(`connect <이름>`). 둘에 같은 이름이 있으면 거부한다. `homes`는 넣지 않아도 된다. 둘 다 비면 거부한다.
 
@@ -84,10 +86,10 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `peer` | 제어 서버에 등록된 Home Agent의 기기 이름 | 영문, 숫자, `_.-` 1~64자 |
 | `public_key` | Home Agent의 WireGuard 공개키(관리자가 확인한 값). 제어 서버가 다른 값을 주면 연결하지 않는다 | base64 32바이트 |
 | `tunnel_address` | 이 기기의 터널 주소. Agent 설정의 `peer_tunnel_address`와 같은 주소 | `IPv4/길이` |
-| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트에 쓴다 | IPv4 |
+| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트(Agent가 STUN으로 얻은 집 공인 주소를 답한다)에 쓴다 | IPv4 |
 | `diagnostic_port` | Agent의 진단 포트(Agent 설정과 같게) | 포트 |
-| `dns` | 연결 중 쓸 DNS | IPv4 1개 이상. 집 LAN과 사설 대역은 Agent가 막으므로 공용 DNS |
-| `reach_check` | **필수.** 전달 확인 대상 | `IPv4:포트`. 기본값은 없다 |
+| `dns` | 연결 중 쓸 DNS | IPv4 1개 이상. 집 LAN과 사설 대역(집 공유기 DNS 포함)은 Agent가 막으므로 공용 DNS(권장안) |
+| `reach_check` | **필수.** 전달 확인 대상 | `IPv4:포트`. 기본값은 없다. 권장안(사용자 확정 전): `<서울 서버 공인 IPv4>:8443` |
 | `control_server` | 제어 서버 | `IPv4:포트` |
 | `control_certificate`, `control_key`, `control_ca` | 이 기기의 제어 서버용 인증서·키, 사설 CA 인증서 | PEM 경로 |
 | `stun_server` | STUN 서버 | `IPv4:포트`. 실서버는 `<서울 서버 공인 IPv4>:3478`(STUN 응답기). 응답기는 코드만 있고 서버에 아직 설치하지 않았다(승인 대기). 차단표가 이 주소로 가는 STUN만 허용한다 |
@@ -95,7 +97,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 - 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다.
 - 게이트웨이의 **공인** IP를 확인 서버로 쓰면 항상 BLOCKED가 된다. 게이트웨이 공인 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다. 터널 주소(`10.66.0.1`)는 터널 안으로 가므로 괜찮다.
 
-**송신 IP 확인의 권장 구성(사용자 결정, 2026-12-22): 출구의 터널 안 엔드포인트 + 전달 확인.** 클라우드 출구는 `egress_check`를 게이트웨이 엔드포인트(`"10.66.0.1:8080"`)로 두고 `reach_check`를 넣는다. 집 출구는 Agent 진단 포트가 같은 역할을 하고 `reach_check`가 필수다. 엔드포인트는 "연결한 출구가 기대한 출구다"를, 전달 확인은 "내 트래픽이 그 출구에서 실제로 밖으로 나간다"를 확인한다.
+**송신 IP 확인의 권장 구성(사용자 결정, 2026-12-22): 출구의 터널 안 엔드포인트 + 전달 확인.** 클라우드 출구는 `egress_check`를 게이트웨이 엔드포인트(`"10.66.0.1:8080"`)로 두고 `reach_check`를 넣는다. 집 출구는 Agent 진단 포트(STUN으로 얻은 집 공인 주소를 답한다)가 같은 역할을 하고 `reach_check`가 필수다. 클라우드 출구의 `reach_check`에는 서울 서버 자신을 넣지 않는다(게이트웨이 공인 주소로 가는 것은 터널 밖으로 가고 차단표가 막는다). 엔드포인트는 "연결한 출구가 기대한 출구다"를, 전달 확인은 "내 트래픽이 그 출구에서 실제로 밖으로 나간다"를 확인한다.
 
 `egress_check`에 넣을 수 있는 것은 둘이다. 비교는 아래와 같다. 엔드포인트의 약점(전달 고장)은 `reach_check`가 메운다.
 
@@ -293,7 +295,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인 |
 | `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 Agent 공개키 |
 | `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
-| `진단 포트 확인 실패: ...` | 집 출구. `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 |
+| `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 집 PC가 STUN 서버에 닿지 않거나, 서로 다른 srflx가 둘(업링크 둘 등)이거나, srflx 없이 공인 host 주소도 하나가 아닐 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 보고, Agent 설정의 `stun_server`와 서버의 STUN 응답기·UDP 3478을 확인한다 |
 | `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
 | `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 `connect` |
 | `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
@@ -495,6 +497,7 @@ sudo systemctl restart homevpn-gateway
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
-- 서울 서버의 STUN 응답기를 설치하지 않아 집 출구는 실제 회선에서 아직 쓸 수 없다(코드는 있음, 사용자 승인 대기. 설치 절차는 [porting-manual.md](porting-manual.md) 6.10).
+- 서울 서버의 STUN 응답기를 설치하지 않아 집 출구는 실제 회선에서 아직 쓸 수 없다(코드는 있음, 사용자 승인 대기. 설치 절차는 [porting-manual.md](porting-manual.md) 6.10). 서버 쪽에 남은 준비는 이것 하나다(별도의 송신 IP 확인 서버는 필요 없다).
+- 집 출구: 진단 포트가 답하는 집 주소는 Agent가 STUN으로 본 주소다. 같은 내부 주소를 같은 공인 주소로 묶지 않는 NAT나 업링크가 둘인 집 PC에서는 터널 트래픽의 실제 송신 주소와 다를 수 있다(RFC 근거, 실측 아님).
 - 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
