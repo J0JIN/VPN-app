@@ -181,6 +181,16 @@ sys.exit(not (s["exit"] == "home" and s["path"] == "direct" and s["last_checked"
   check "status: DISCONNECTED" status_is DISCONNECTED null
   check "해제 후 확인 서버가 본 출발지가 다시 nata 주소" test "$(egress)" = 203.0.113.10
 
+  # Ctrl+C(SIGINT)는 해제가 아니다. 차단 상태로 남기고 알려야 한다.
+  start_connect home
+  wait_for $((TIMEOUT + 5)) status_is CONNECTED home
+  kill -INT $connect_pid; wait $connect_pid; rc=$?
+  interrupted() { status_is BLOCKED home && grep -q 'Ctrl+C' $R/status-last.json && ip netns exec cli nft list table inet homevpn; }
+  check "Ctrl+C: 종료 코드 1" test $rc = 1
+  check "Ctrl+C: status BLOCKED(연결 프로세스 중단(Ctrl+C)), 차단표 유지" interrupted
+  hv disconnect; rc=$?
+  check "Ctrl+C 뒤 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-interrupt)"
+
   # 연결 프로세스가 죽으면(SIGKILL) 어댑터가 없어 터널로 흐르지 않는다. 차단표가 남아 평문으로도 나가지 않아야 한다.
   start_connect home
   wait_for $((TIMEOUT + 5)) status_is CONNECTED home
@@ -246,6 +256,19 @@ else
   ip netns exec home sysctl -qw net.ipv4.ip_forward=0
   blocked_case forward-broken home "전달 확인 실패"
   check "forward-broken: 진단 포트 확인은 통과했음(전달 확인이 잡은 것)" grep -q "집 송신 IP(Agent 진단 포트): $HOME_IP" $R/cli.log
+  # 전달 확인을 기다리는 동안 disconnect하면 연결 프로세스가 마감을 기다리지 않고 끝나야 한다.
+  log_lines=$(wc -l < $R/cli.log)
+  start_connect home
+  wait_for $((TIMEOUT + 5)) sh -c "tail -n +$((log_lines + 1)) $R/cli.log | grep -q '집 송신 IP'"
+  start=$(date +%s.%N)
+  hv disconnect; rc=$?
+  elapsed=$(echo "$(date +%s.%N) - $start" | bc)
+  wait $connect_pid; connect_rc=$?
+  note "검증 중 disconnect: ${elapsed}초"
+  check "검증 중 disconnect: 종료 코드 0, 연결 프로세스도 0으로 끝남" test $rc = 0 -a $connect_rc = 0
+  # 진행 중인 전달 확인 시도 하나(최대 2초)는 끝나야 멈춘다. 고치기 전에는 마감(15초)을 기다리다 5초 뒤 강제 종료됐다.
+  check "검증 중 disconnect: 4초 안에 끝남(마감이나 강제 종료를 기다리지 않음)" sh -c "test \$(echo '$elapsed < 4' | bc) = 1 && ! grep -q '강제 종료' $R/cli.log"
+  check "검증 중 disconnect: 연결 전과 같음" test -z "$(same_as_before disconnect-during-verify)"
   ip netns exec home sysctl -qw net.ipv4.ip_forward=1
   blocked_case wrong-key wrongkey "공개키"
   start_connect home

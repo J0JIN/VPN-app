@@ -132,7 +132,7 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
     log("송신 IP 확인");
     match exit.reach_check {
         Some(target) => {
-            check_forwarding(target, deadline)?;
+            check_forwarding(target, deadline, &|| false)?;
             log("전달 확인");
         }
         None => log("전달 확인 생략(reach_check 없음)"),
@@ -142,8 +142,16 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
 
 /// 터널을 거쳐 출구 밖의 대상과 TCP 연결이 맺어지는지 본다. 출구의 전달과 주소 변환이 동작한다는 증거다.
 /// 연결만 보고 응답은 읽지 않으므로 대상이 무엇을 답하든 송신 IP 판정에는 영향이 없다.
-fn check_forwarding(target: SocketAddrV4, deadline: Instant) -> Result<(), String> {
+/// cancelled가 참이 되면 마감 전에 멈춘다.
+fn check_forwarding(
+    target: SocketAddrV4,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     loop {
+        if cancelled() {
+            return Err("중단됨".into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
         let attempt = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
         match TcpStream::connect_timeout(&target.into(), attempt) {
@@ -194,6 +202,10 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     #[cfg(target_os = "linux")]
     if let Some(home) = config.homes.get(name) {
         return home::connect(config, name, home);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if config.homes.contains_key(name) {
+        return Err(format!("{name}은 집 출구라 Linux에서만 연결할 수 있음"));
     }
     let exit = config
         .exits
@@ -298,6 +310,10 @@ fn restore_dns(config: &Config) -> Result<(), String> {
 
 /// 상태 파일이 없어도 앱이 만드는 항목(차단표, 터널, 정책 규칙)은 지운다. 반복 호출해도 안전하다.
 fn disconnect(config: &Config) -> Result<ExitCode, String> {
+    // 집 출구의 연결 프로세스가 돌고 있으면 먼저 끝낸다. 그 뒤에 상태를 읽어야 그 프로세스가 마지막에 남긴
+    // 상대 주소(경로 규칙)를 지울 수 있고, 그 프로세스가 정리 뒤에 상태를 다시 쓰지 않는다.
+    #[cfg(target_os = "linux")]
+    home::stop(config)?;
     // 상태 파일이 깨져도 정리는 계속한다. 남은 것은 게이트웨이 경로 규칙 하나뿐이고 평문을 내보내지 않는다.
     let saved = load_saved(config).unwrap_or_else(|error| {
         log(&format!(
@@ -307,9 +323,6 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     });
     // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
     refuse_other_connection(config, saved.is_some())?;
-    // 집 출구의 연결 프로세스가 돌고 있으면 먼저 끝낸다. 그 뒤에 정리해야 그 프로세스가 상태를 다시 쓰지 않는다.
-    #[cfg(target_os = "linux")]
-    home::stop(config)?;
     match &saved {
         Some(saved) => net::remove_routing(Some(saved.gateway)),
         // 어느 게이트웨이였는지 모르므로 설정의 모든 출구 주소에 대해 앱 규칙(31999)을 지운다.
@@ -358,8 +371,23 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             None => home_alive(config, &saved.exit),
         };
         saved.last_checked_unix = Some(now_unix());
-        store(config, saved)?;
+        // 확인하는 동안 집 출구의 연결 프로세스가 상태를 바꿨으면(BLOCKED와 이유) 덮어쓰지 않는다.
+        if load_saved(config)?.is_some_and(|current| current.state == State::Connected) {
+            store(config, saved)?;
+        }
         tunnel_dead = !alive;
+    }
+    // 연결 시도 중에 죽은 집 출구 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    if let Some(saved) = saved.as_mut().filter(|saved| {
+        saved.state == State::Connecting
+            && config.homes.contains_key(&saved.exit)
+            && !home_running(config)
+    }) {
+        saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
+        saved.error = Some(
+            "연결 프로세스 없음(연결 도중 끝남, 차단표는 유지). 다시 connect하거나 disconnect"
+                .into(),
+        );
     }
     if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
         // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.

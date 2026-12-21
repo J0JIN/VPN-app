@@ -11,9 +11,12 @@ use crate::control::{ControlClient, ControlError, Offer};
 use crate::ice::{Ended, IceLink};
 use crate::net;
 use crate::plan::{self, Event, Saved, State, FWMARK, INTERFACE};
-use crate::signals::{self, STOP};
-use std::fs;
+use crate::signals::{self, INTERRUPTED, STOP};
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,43 +31,63 @@ fn pid_path(config: &Config) -> PathBuf {
     config.state_dir.join("connect.pid")
 }
 
-/// pid가 지금 이 프로그램으로 살아 있는지. 번호가 다른 프로세스에 재사용됐으면 아니다.
-fn is_ours(pid: u32) -> bool {
-    match (
-        fs::read_link(format!("/proc/{pid}/exe")),
-        std::env::current_exe(),
-    ) {
-        (Ok(running), Ok(own)) => running == own,
-        _ => false,
-    }
+/// 연결 프로세스는 pid 파일에 배타 잠금을 쥔 채 돈다. 잠금은 프로세스가 끝나면 커널이 푼다.
+/// 그래서 pid 번호 재사용이나 실행 파일 교체(업그레이드)와 상관없이 살아 있는지 알 수 있다.
+fn try_lock(file: &File) -> bool {
+    // SAFETY: fd는 file이 가진 열린 파일이다.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
-/// 살아 있는 연결 프로세스의 pid.
+/// 살아 있는 연결 프로세스(pid 파일의 잠금을 쥔 프로세스)의 pid.
 pub fn running_pid(config: &Config) -> Option<u32> {
-    let pid: u32 = fs::read_to_string(pid_path(config))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (pid != std::process::id() && is_ours(pid)).then_some(pid)
+    let mut file = File::open(pid_path(config)).ok()?;
+    // 잠금을 얻으면 쥔 프로세스가 없다는 뜻이다. file이 닫히며 바로 풀린다.
+    if try_lock(&file) {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
+}
+
+/// pid 파일을 만들고 잠근다. 돌려준 파일을 연결 프로세스가 끝날 때까지 쥐고 있어야 한다.
+fn hold_pid_file(config: &Config) -> Result<File, String> {
+    let path = pid_path(config);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("{} 열기 실패: {error}", path.display()))?;
+    if !try_lock(&file) {
+        return Err("다른 연결 프로세스가 있음. 먼저 homevpn disconnect".into());
+    }
+    file.set_len(0)
+        .and_then(|()| file.rewind())
+        .and_then(|()| write!(file, "{}", std::process::id()))
+        .map_err(|error| format!("{} 쓰기 실패: {error}", path.display()))?;
+    Ok(file)
 }
 
 /// 연결 프로세스를 끝내고 끝날 때까지 기다린다. 기다리지 않으면 그 프로세스가 정리 뒤에 상태 파일을 다시 쓸 수 있다.
 pub fn stop(config: &Config) -> Result<(), String> {
     if let Some(pid) = running_pid(config) {
         let signal = |number| {
-            // SAFETY: kill은 메모리를 건드리지 않는다. pid는 위에서 이 프로그램임을 확인했다.
+            // SAFETY: kill은 메모리를 건드리지 않는다. pid는 잠금을 쥔 연결 프로세스다.
             unsafe { libc::kill(pid as libc::pid_t, number) };
         };
+        let running = || running_pid(config).is_some();
         signal(libc::SIGTERM);
         let deadline = Instant::now() + STOP_WAIT;
-        while is_ours(pid) && Instant::now() < deadline {
+        while running() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if is_ours(pid) {
+        if running() {
             crate::log(&format!("연결 프로세스({pid})가 끝나지 않아 강제 종료"));
             signal(libc::SIGKILL);
-            while is_ours(pid) {
+            while running() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -190,6 +213,10 @@ fn establish(
     crate::log("후보 교환");
     link.start(&offer, true, &|_| true)?;
     link.connect(deadline, &STOP)?;
+    // 여기부터 호스트의 경로와 DNS를 바꾼다. 그 사이 disconnect가 왔으면 바꾸지 않고 멈춘다.
+    if STOP.load(Ordering::Relaxed) {
+        return Err("중단됨".into());
+    }
     let pair = link.pair().expect("연결되면 선택된 쌍이 있음");
     let SocketAddr::V4(remote) = pair[1].1 else {
         return Err("선택된 상대 주소가 IPv4가 아님".into());
@@ -238,8 +265,10 @@ fn establish(
 
 /// 피어 인증(핸드셰이크), 터널 내부 응답, Agent의 진단 포트(집 송신 IP), 터널을 거친 전달을 차례로 확인한다.
 /// 진단 포트는 Agent 자신이 답하므로 집 PC의 전달 고장은 전달 확인(reach_check)이 잡는다.
-fn verify(exit: &Exit, deadline: Instant) -> Result<Ipv4Addr, String> {
-    let expired = || Instant::now() >= deadline;
+/// abandoned가 서면(어댑터가 끝남, 종료 신호) 마감을 기다리지 않고 멈춘다.
+fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4Addr, String> {
+    let cancelled = || abandoned.load(Ordering::Relaxed);
+    let expired = || cancelled() || Instant::now() >= deadline;
     while !net::handshake_done(exit)? {
         if expired() {
             return Err("Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)".into());
@@ -264,7 +293,7 @@ fn verify(exit: &Exit, deadline: Instant) -> Result<Ipv4Addr, String> {
     };
     crate::log(&format!("집 송신 IP(Agent 진단 포트): {home_ip}"));
     let target = exit.reach_check.expect("집 출구는 전달 확인 대상이 있음");
-    crate::check_forwarding(target, deadline)?;
+    crate::check_forwarding(target, deadline, &cancelled)?;
     crate::log("전달 확인");
     Ok(home_ip)
 }
@@ -283,11 +312,13 @@ fn run_tunnel(
     deadline: Instant,
 ) -> Outcome {
     let result: Arc<Mutex<Option<Result<Ipv4Addr, String>>>> = Arc::new(Mutex::new(None));
+    let abandoned = Arc::new(AtomicBool::new(false));
     let verifier = {
         let result = result.clone();
+        let abandoned = abandoned.clone();
         let exit = tunnel.exit.clone();
         std::thread::spawn(move || {
-            let verdict = verify(&exit, deadline);
+            let verdict = verify(&exit, deadline, &abandoned);
             *result.lock().expect("검증 결과 잠금") = Some(verdict);
         })
     };
@@ -322,6 +353,7 @@ fn run_tunnel(
     let ended = tunnel
         .link
         .forward(&tunnel.loopback, tunnel.wireguard, &stop_adapter, &mut tick);
+    abandoned.store(true, Ordering::Relaxed);
     let _ = verifier.join();
     if STOP.load(Ordering::Relaxed) {
         return Outcome::Stopped;
@@ -381,7 +413,7 @@ pub fn connect(config: &Config, name: &str, home: &Home) -> Result<ExitCode, Str
     saved.state = plan::transition(saved.state, Event::ConnectRequested)?;
     saved.error = None;
     crate::store(config, &saved)?;
-    crate::write_durable(config, &pid_path(config), &std::process::id().to_string())?;
+    let _pid_lock = hold_pid_file(config)?;
     signals::install();
     let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_seconds);
     let outcome = match establish(config, home, &mut saved, deadline) {
@@ -393,7 +425,16 @@ pub fn connect(config: &Config, name: &str, home: &Home) -> Result<ExitCode, Str
         },
     };
     let (event, error) = match outcome {
-        // disconnect가 보낸 종료. 정리는 disconnect가 한다.
+        // Ctrl+C: 사용자가 이 명령을 끝냈다. 해제가 아니므로 차단 상태로 남기고 알린다.
+        Outcome::Stopped if INTERRUPTED.load(Ordering::Relaxed) => (
+            if saved.state == State::Connected {
+                Event::CheckFailed
+            } else {
+                Event::VerificationFailed
+            },
+            "연결 프로세스 중단(Ctrl+C)".to_string(),
+        ),
+        // disconnect(또는 서비스 관리자)가 보낸 SIGTERM. 정리는 disconnect가 한다.
         Outcome::Stopped => return Ok(ExitCode::SUCCESS),
         Outcome::Failed { event, error } => (event, error),
     };

@@ -348,12 +348,22 @@ pub fn tcp_connect_marked(
             events: libc::POLLOUT,
             revents: 0,
         };
-        let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: poll_fd 하나짜리 배열이고 호출 동안 살아 있다.
-        match unsafe { libc::poll(&mut poll_fd, 1, milliseconds) } {
-            0 => return Err(std::io::ErrorKind::TimedOut.into()),
-            count if count < 0 => return Err(std::io::Error::last_os_error()),
-            _ => {}
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let milliseconds = left.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: poll_fd 하나짜리 배열이고 호출 동안 살아 있다.
+            match unsafe { libc::poll(&mut poll_fd, 1, milliseconds) } {
+                0 => return Err(std::io::ErrorKind::TimedOut.into()),
+                count if count > 0 => break,
+                // 신호(SIGUSR1 등)에 깨면 남은 시간으로 다시 기다린다.
+                _ => {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
         }
         if let Some(error) = stream.take_error()? {
             return Err(error);
