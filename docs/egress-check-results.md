@@ -34,14 +34,15 @@
 ### 노출 범위
 
 - 바인드: 게이트웨이 터널 주소(`TUNNEL_ADDRESS`)만.
-- nft(`gateway.sh`, `EGRESS_CHECK_PORT`가 있을 때만): `input`에 `iifname wg0 ip daddr 10.66.0.1 tcp dport 8080 accept`, `iifname != wg0 tcp dport 8080 drop`. 두 번째 규칙은 리눅스의 약한 호스트 모델 때문이다. 바깥 인터페이스로 터널 주소를 겨냥해 온 패킷도 받아들이므로 인터페이스로 막는다. Lightsail 방화벽도 8080을 열지 않는다.
-- 응답 본문은 공인 IP 한 줄뿐이다. 요청자 주소를 싣지 않고 로그에도 남기지 않는다(메타데이터 조회 실패만 오류 종류로 남긴다).
-- 한 번에 요청 하나씩 처리한다(`HTTPServer`, 소켓 제한 2초). 닿을 수 있는 것은 WireGuard로 인증된 피어뿐이다.
+- nft(`gateway.sh`, `EGRESS_CHECK_PORT`가 있을 때만): `input`에 `iifname wg0 ip daddr 10.66.0.1 tcp dport 8080 accept`, `iifname != wg0 ip daddr 10.66.0.1 drop`. 두 번째 규칙은 리눅스의 약한 호스트 모델 때문이다. 바깥 인터페이스로 터널 주소를 겨냥해 온 패킷도 받아들이므로, 터널 주소로 오는 것은 포트와 상관없이 터널에서 온 것만 받는다. 다른 주소의 같은 포트는 건드리지 않는다. Lightsail 방화벽도 8080을 열지 않는다.
+- 응답 본문은 공인 IP 한 줄뿐이다. 요청자 주소를 싣지 않고 로그에도 남기지 않는다. 메타데이터 조회 실패와 요청 처리 실패는 예외 종류만 남긴다(기본 `handle_error`의 주소·traceback 대신). 응답 헤더에 파이썬 버전을 싣지 않는다(`Server: homevpn`).
+- 요청마다 스레드를 쓴다(`ThreadingHTTPServer`, 수신 한 번마다 2초). 느린 피어 하나가 다른 기기의 확인을 막지 못한다. 닿을 수 있는 것은 WireGuard로 인증된 피어뿐이다.
 
 ### systemd 유닛(`scripts/homevpn-egress.service`)
 
 - `DynamicUser=yes`: 고정 계정 없이 실행마다 임시 UID. 파일을 쓰지 않으므로 상태 디렉터리도 없다.
-- 샌드박스: `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, `CapabilityBoundingSet=`(권한 없음, 8080은 1024 이상), `RestrictAddressFamilies=AF_INET`, `SystemCallFilter=@system-service`, `MemoryMax=64M` 등. `systemd-analyze security` 노출 점수 1.2(OK).
+- 샌드박스: `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, `CapabilityBoundingSet=`(권한 없음, 8080은 1024 이상), `RestrictAddressFamilies=AF_INET`, `IPAddressDeny=any` + `IPAddressAllow=169.254.169.254 10.66.0.0/24`(메타데이터와 터널 피어만), `SystemCallFilter=@system-service`, `MemoryMax=64M` 등. `systemd-analyze security` 노출 점수 1.1(OK). 터널 대역을 바꾸면 `IPAddressAllow`도 바꿔야 한다(안 바꾸면 응답이 막혀 BLOCKED).
+- `gateway.conf`는 systemd도 읽으므로 값 뒤에 주석을 붙이지 않는다(셸과 해석이 다르다).
 - 순서: `After=`·`BindsTo=homevpn-gateway.service`, `WantedBy=homevpn-gateway.service`. 게이트웨이가 올라온 뒤 시작하고, 게이트웨이를 멈추거나 다시 시작하면 같이 멈추고 다시 올라온다.
 - 주소와 포트는 `EnvironmentFile=/etc/homevpn-gateway/gateway.conf`에서 읽는다(systemd가 root로 읽고 서비스에 값만 넘긴다. 서비스 자신은 그 디렉터리를 읽지 못한다).
 
@@ -53,16 +54,16 @@
 
 | 항목 | 결과 |
 |---|---|
-| `make test` | 41개 통과(새 시험 4개 포함) |
+| `make test` | 43개 통과(새 시험 6개: 정상 응답 형식, 모름·잘못된 값 503, 느린 메타데이터에 1초 안 503, 캐시 안 재조회 없음, 성공 뒤 실패에 옛 값 없음) |
 | `make client-check` | 통과(Rust 11개). `client/`는 바뀌지 않았다 |
 | `gateway.sh up`을 `EGRESS_CHECK_PORT=8080`으로 Target PC의 `unshare -rn` 안에서 실행 | 위 두 규칙이 `input` 체인에 들어감 |
-| `lab/real_exit.sh`, `HV_EGRESS_CHECK=10.66.0.1:8080` | 통과 32, 실패 0(배포 직후, 재부팅 뒤 각 1회). connect 0.068초 |
-| 터널 밖에서 게이트웨이 공인 IP의 8080 | 연결 안 됨(위 실행의 "연결 전" 항목) |
-| 서버 안 루프백에서 `10.66.0.1:8080` | 응답 없음(`curl` 코드 000, `iifname != wg0` 규칙) |
-| 메타데이터 차단(`systemctl set-property --runtime homevpn-egress IPAddressDeny=169.254.169.254`) 상태의 연결 | BLOCKED, 소요 10.2초(제한 10초), hv0 없음, 누수 없음, 통과 9·실패 0(2회). 서비스 로그 `메타데이터 조회 실패: URLError`. 시험 뒤 런타임 설정을 지우고 원래대로 |
-| 서버 재부팅 | 1분 안에 `homevpn-gateway`, `homevpn-egress` active, 8080 수신, nft 규칙 복구 |
-| `make lab-exit` / `lab-exit-blocked` | 통과 53·실패 0 / 통과 37·실패 0 |
-| `make lab-fixed` / `lab-direct`(3회) / `lab-blocked` | 합격 / 합격 / 합격. 호스트 기본 경로와 DNS 변경 없음 |
+| `lab/real_exit.sh`, `HV_EGRESS_CHECK=10.66.0.1:8080` | 통과 32, 실패 0(배포 직후, 재부팅 뒤, 리뷰 반영 재배포 뒤 각 1회). connect 0.068초 |
+| 터널 밖에서 게이트웨이 공인 IP의 8080 | 연결 안 됨(위 실행의 "연결 전" 항목). Lightsail 방화벽도 막으므로 nft 규칙의 증거는 아니다 |
+| 서버 안 루프백에서 `10.66.0.1:8080` | 응답 없음(`curl` 코드 000). nft `iifname != wg0 ip daddr 10.66.0.1 drop` 규칙의 증거. 같은 때 `127.0.0.1:22`는 연결됨(다른 주소는 영향 없음) |
+| 메타데이터 차단 상태의 연결 | BLOCKED, 소요 10.2초(제한 10초), hv0 없음, 누수 없음, 통과 9·실패 0(3회). 서비스 로그 `메타데이터 조회 실패: URLError`. 차단 방법: 리뷰 반영 전 2회는 `systemctl set-property --runtime homevpn-egress IPAddressDeny=169.254.169.254`, 반영 뒤 1회는 `IPAddressAllow= IPAddressAllow=10.66.0.0/24`(유닛의 허용 목록이 거부보다 우선해 앞의 방법은 듣지 않는다. 실제로 CONNECTED가 나와 방법을 바꿨다). 시험 뒤 `/run/systemd/system.control/homevpn-egress.service.d/`의 런타임 설정을 지우고 원래대로 |
+| 서버 재부팅 | 1분 안에 `homevpn-gateway`, `homevpn-egress` active, 8080 수신, nft 규칙 복구. 리뷰 반영 전 코드로 1회. 반영은 유닛 순서(After·BindsTo·WantedBy)를 바꾸지 않아 다시 하지 않았다 |
+| `make lab-exit` / `lab-exit-blocked` | 통과 53·실패 0 / 통과 37·실패 0(리뷰 반영 전후 각 1회) |
+| `make lab-fixed` / `lab-direct`(3회) / `lab-blocked` | 합격 / 합격 / 합격(리뷰 반영 전). 호스트 기본 경로와 DNS 변경 없음. 반영은 이 시험들이 쓰는 경로를 바꾸지 않는다 |
 
 시작 때 Target PC 1분 부하 평균은 1.7~4.1이었다(다른 세션 작업). 이번 판정은 시간·처리량 기준이 없어 부하 영향은 보지 않았다.
 
@@ -87,6 +88,7 @@ sudo install -m 0644 homevpn-egress.service /etc/systemd/system/homevpn-egress.s
 echo EGRESS_CHECK_PORT=8080 | sudo tee -a /etc/homevpn-gateway/gateway.conf
 sudo systemctl daemon-reload && sudo systemctl enable homevpn-egress
 sudo systemctl restart homevpn-gateway   # 2026-12-21 15:32:07~08 UTC, 터널 약 1초 끊김
+# 리뷰 반영 재배포: 같은 예약(homevpn-revert2)과 설치 세 줄, 게이트웨이 재시작 15:46:37~38 UTC
 # 검증 중 서버 재부팅 1회(15:37 UTC 무렵, 약 1분)
 ```
 
