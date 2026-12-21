@@ -1,8 +1,8 @@
 # HomeVPN 포팅 매뉴얼(설치·배포 안내서)
 
-기준: `main` `9609551`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
+기준: `main` `5420013`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
-**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스). 실행하지 않은 것: 제어 서버의 실서버 설치, 실제 노트북의 클라이언트 설치. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
+**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 실험망의 Rust 피어 직접 연결(`make lab-rust`). 실행하지 않은 것: 제어 서버의 실서버 설치, 실제 노트북의 클라이언트 설치. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
 ## 1. 구성
 
@@ -22,9 +22,10 @@ flowchart LR
 
 | 기기 | 역할 | 지금 있는 코드 |
 |---|---|---|
-| 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`) |
+| 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`). 집 직접 연결용 ICE·어댑터·제어 서버 클라이언트(`ice.rs`, `control.rs`)는 실험 전용 `homevpn peer`에서만 쓴다 |
 | 서울 서버 | ① 클라우드 출구 게이트웨이: WireGuard 종단, 인터넷 방향 전달과 송신 주소 변환 ② 제어 서버: 기기 승인·폐기, 세션 발급, 후보 교환. 계획서는 한 대에 함께 두는 것을 허용한다 | `scripts/gateway.sh`, `control/` |
-| 집 PC(Linux) | 집 출구(Home Agent). 개발 중에는 Linux 검증 기기(Target PC)도 겸한다 | 준비 중 |
+| 집 PC(Linux) | 집 출구(Home Agent). 개발 중에는 Linux 검증 기기(Target PC)도 겸한다 | 준비 중(`homevpn agent`, 다음 PR) |
+| Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중(개발 중, 아직 병합된 것 없음) |
 | 개발 PC | 저장소 편집. Linux 전용 검증은 SSH로 Linux 기기에서 한다 | - |
 
 서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 집 직접 연결의 후보 교환에 쓰인다(집 쪽은 준비 중).
@@ -44,6 +45,7 @@ flowchart LR
 | Python 패키지 | `aioice==0.10.2`, `pyroute2==0.9.8`(`uv.lock` 고정) | - |
 | uv | `uv sync --locked`가 되는 버전 | 0.14.0 |
 | Rust | `cargo`, edition 2021 | rustc·cargo 1.100.1 |
+| C 컴파일러 | `cc`. 클라이언트 의존성 ring을 빌드한다. `make doctor`는 확인하지 않는다 | GCC 11.5.0 |
 | 명령 | `ip`, `nft`, `ping`, `python3`, `make`, `bash`, `openssl`, `unshare`, `bc`, `uv`, `curl`, `dig`, `cargo` | nftables 1.0.9, iproute2 6.2.0, curl 7.76.1, dig 9.16.23 |
 | openssl | 제어 서버 관리 CLI와 루프백 TLS 시험은 3.0 이상(`-noenc`, `x509 -req -subj`) | 3.5.5 |
 | 권한 | 일반 사용자. root와 sudo 필요 없음 | - |
@@ -58,7 +60,7 @@ flowchart LR
 | 실행 권한 | root(nft, `ip rule`, WireGuard netlink, `/etc/resolv.conf` 쓰기) |
 | 명령 | `nft`, `ip`, `ping`(코드가 직접 부른다) |
 | DNS | `/etc/resolv.conf`가 일반 파일이어야 한다. 심볼릭 링크(systemd-resolved)면 연결을 거부한다 |
-| 빌드 | Rust(`cargo`). 다른 기기에서 빌드해 실행 파일만 옮겨도 된다(같은 아키텍처) |
+| 빌드 | Rust(`cargo`), C 컴파일러(ring 빌드). 다른 기기에서 빌드해 실행 파일만 옮겨도 된다(같은 아키텍처) |
 
 ### 서울 서버
 
@@ -113,8 +115,8 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 5. 단위 테스트와 클라이언트 검사를 돌린다. 권한이 필요 없다.
 
    ```
-   make test           # Python 단위 테스트 37개(2026-12-21 실행: Ran 37 tests ... OK)
-   make client-check   # cargo fmt --check, cargo clippy -D warnings, cargo test(11개 통과)
+   make test           # Python 단위 테스트(2026-12-22 실행: Ran 38 tests ... OK)
+   make client-check   # cargo fmt --check, cargo clippy -D warnings, cargo test(2026-12-22 실행: 15개 통과)
    ```
 
 6. 클라이언트를 빌드한다. 결과는 `client/target/release/homevpn`이다.
@@ -136,9 +138,11 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-exit` | 서울 출구: 연결, 송신 IP, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. 2026-12-21 실행: 53개 항목 통과 |
 | `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치가 BLOCKED로 끝나고 평문이 나가지 않는지. 2026-12-21 실행: 37개 항목 통과 |
 | `make lab-control` | `lab-direct`의 망에서 후보 교환을 제어 서버로 하고, 폐기 뒤 활성 세션이 거부되기까지의 시간. 3회 |
+| `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`)로 `lab-fixed` 1회, `lab-control` 3회, `lab-blocked` 1회와 같은 판정. 후보 교환은 모두 제어 서버로 한다. 2026-12-22 실행: 5개 모두 합격, 47초 |
+| `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
 
-각 명령의 관측값은 [m0-results.md](m0-results.md), [m1-results.md](m1-results.md), [m2-control-results.md](m2-control-results.md), [adapter-measure-results.md](adapter-measure-results.md)에 있다. CPU·처리량 측정(`lab-measure`)은 다른 빌드와 겹치면 흔들린다. 실행 전에 `uptime`으로 부하를 본다.
+각 명령의 관측값은 [m0-results.md](m0-results.md), [m1-results.md](m1-results.md), [m2-control-results.md](m2-control-results.md), [m2-home-results.md](m2-home-results.md), [adapter-measure-results.md](adapter-measure-results.md)에 있다. CPU·처리량 측정(`lab-measure`, `lab-measure-rust`)은 다른 빌드와 겹치면 흔들린다. 실행 전에 `uptime`으로 부하를 본다.
 
 ## 4. 게이트웨이 서버 설치
 
@@ -420,15 +424,17 @@ sudo apt-get remove -y python3-pyroute2
 
 ### 6.3 기기 등록
 
-[usage.md](usage.md#기기-승인)의 "기기 승인" → "쌍 승인" 순서로 한다. 기기에는 자기 키(`device.key`), 발급받은 인증서(`device.pem`), `ca.pem`이 있어야 한다.
+[usage.md](usage.md#기기-승인)의 "기기 승인" → "쌍 승인" 순서로 한다. 기기에는 자기 키(`device.key`), 발급받은 인증서(`device.pem`), `ca.pem`이 있어야 한다. Rust 클라이언트(rustls)는 `openssl req -newkey ec ... -noenc`가 만든 PKCS#8 PEM 키와 PEM 인증서를 그대로 읽는다(`make lab-rust`로 확인).
 
 ### 6.4 실서버 배포 전에 남은 일
 
-[m2-control-results.md](m2-control-results.md)의 "실서버 배포 전에 남은 일"을 먼저 정한다: CA 키 보관(오프라인), 인증 전 연결 폭주에 대한 앞단 속도 제한, 인증서 갱신 절차, 서버 인증서 이름, 세션 만료와 장애 때 유지 시간, Rust 클라이언트 호환, 로그 보관과 DB 백업, 쌍 승인 해제.
+[m2-control-results.md](m2-control-results.md)의 "실서버 배포 전에 남은 일"을 먼저 정한다: CA 키 보관(오프라인), 인증 전 연결 폭주에 대한 앞단 속도 제한, 인증서 갱신 절차, 서버 인증서 이름, 세션 만료와 장애 때 유지 시간, 로그 보관과 DB 백업, 쌍 승인 해제. 그 목록의 "Rust 클라이언트 호환"은 실험망에서 확인됐다([m2-home-results.md](m2-home-results.md)).
 
 ## 7. 집 PC(Home Agent) **[준비 중]**
 
-Rust Home Agent와 `homevpn connect home`은 아직 `main`에 없다. 집 직접 연결 작업(m2-home-direct)이 병합되면 요구 사항(전달·NAT·방화벽 설정, sudo 필요 작업), 설치, 제어 서버 등록, 확인 방법을 이 절에 채운다.
+Home Agent(`homevpn agent`)와 클라이언트의 `homevpn connect home --path direct`는 아직 `main`에 없다. 지금 있는 것은 실험 전용 `homevpn peer`가 격리 실험망의 두 NAT 뒤에서 제어 서버로 후보를 교환해 직접 경로로 WireGuard 터널을 맺는 것까지다(`make lab-rust`, 결과는 [m2-home-results.md](m2-home-results.md)). `homevpn peer`는 실제 설치에 쓰지 않는다.
+
+집 직접 연결의 다음 PR(② Home Agent, ③ `connect home`)이 병합되면 요구 사항(전달·NAT·방화벽 설정, sudo 필요 작업), 설치, 제어 서버 등록, 확인 방법을 이 절에 채운다.
 
 ## 8. 환경마다 바꿔야 하는 값
 
