@@ -116,9 +116,11 @@ existing_rc=$?
 check "Agent: 이미 있는 인터페이스(wg0)는 거부하고 그 인터페이스와 주소를 그대로 둠, nft 표와 ip_forward도 되돌림" sh -c \
   "test $existing_rc != 0 -a $existing_rc != 124 && ip -n home addr show dev wg0 | grep -q 10.77.0.1 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
 note "이미 있는 인터페이스: $(tail -1 $R/agent-existing.log)"
-ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent check > /dev/null 2>> $R/agent.log
-check "agent check: 실험망 설정은 통과(시스템은 바꾸지 않음: 표 없음, ip_forward 0)" sh -c \
-  "test $? = 0 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
+checked_interface=$(ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent check 2>> $R/agent.log)
+check "agent check: 실험망 설정은 통과하고 터널 인터페이스 이름을 출력(시스템은 바꾸지 않음: 표 없음, ip_forward 0)" sh -c \
+  "test $? = 0 -a '$checked_interface' = hvagent0 && ! ip netns exec home nft list table inet homevpn_agent && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0"
+ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent-existing.json "$BIN" agent check > /dev/null 2>> $R/agent.log
+check "agent check: 이미 있는 인터페이스(wg0)를 쓰는 설정은 거부(설치 스크립트가 firewalld에 넣기 전에)" test $? != 0
 ip netns exec home env HOMEVPN_AGENT_CONFIG=$PWD/scripts/agent.json.example "$BIN" agent check 2> $R/agent-example.log
 check "agent check: 채우지 않은 설정 예시(scripts/agent.json.example)는 거부" test $? != 0
 note "설정 예시 거부 이유: $(tail -1 $R/agent-example.log)"
@@ -234,6 +236,21 @@ check "cleanup 뒤 집 PC 호스트의 기본 경로, 정책 규칙, DNS가 Agen
 start_agent
 check "cleanup 뒤 다시 시작: WAITING" wait_for 10 agent_state_is WAITING
 check "cleanup 뒤 다시 시작: ip_forward 1" test "$(ip netns exec home sysctl -n net.ipv4.ip_forward)" = 1
+
+# ---- 3c. 다른 프로그램이 Agent의 표를 지우면(nftables 다시 읽기, flush ruleset) 정리하고 실패로 끝낸다(유닛이 다시 시작) ----
+connect_client client-flushed
+ip netns exec home nft delete table inet homevpn_agent
+flushed_at=$(date +%s.%N)
+wait_for 8 sh -c "! kill -0 $agent_pid 2> /dev/null"
+stopped_after=$(echo "$(date +%s.%N) - $flushed_at" | bc)
+wait $agent_pid; flushed_rc=$?
+note "표 삭제 → Agent 종료 ${stopped_after}초(확인 간격 2초)"
+check "표가 사라지면: Agent가 실패(0 아님)로 끝나고 hvagent0와 ip_forward를 되돌림" sh -c \
+  "test $flushed_rc != 0 && ! ip -n home link show hvagent0 && test \$(ip netns exec home sysctl -n net.ipv4.ip_forward) = 0 && test ! -f $R/agent/ip_forward.original"
+check "표가 사라지면: 확인 간격 2초 + 1.5초 안에 멈춤" test "$(echo "$stopped_after <= 3.5" | bc)" = 1
+stop_client
+start_agent
+check "표가 사라진 뒤 다시 시작: WAITING" wait_for 10 agent_state_is WAITING
 
 # ---- 4. 폐기: 확인 간격(2초) 안에 끊는다 ----
 connect_client client3

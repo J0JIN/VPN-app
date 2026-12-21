@@ -4,7 +4,7 @@
 
 집 PC는 원격 관리(SSH)로 쓰는 기기다. 설치 중 접속을 잃지 않게 다음 두 가지를 지킨다.
 
-- 설치 스크립트는 10분 뒤 자동 되돌림을 예약한다. 확인을 마치기 전에 접속을 잃어도 10분 뒤 Agent가 멈추고 자동 시작이 꺼진다. Agent가 멈추면 nft 표, 터널 인터페이스, `ip_forward`가 설치 전으로 돌아간다.
+- 설치 스크립트는 Agent를 시작만 하고 자동 시작은 켜지 않는다. 그리고 10분 뒤 자동 되돌림(Agent 멈춤)을 예약한다. 확인을 마치기 전에 접속을 잃어도 10분 뒤, 또는 재부팅하면 Agent가 멈춰 있다. Agent가 멈추면 nft 표, 터널 인터페이스, `ip_forward`가 설치 전으로 돌아간다. firewalld의 `trusted` 영역과 모듈 설정(`/etc/modules-load.d/homevpn.conf`)은 되돌림이 건드리지 않는다(제거 때 지운다). 확인을 마치면 `--confirm`으로 되돌림을 취소하고 자동 시작을 켠다.
 - 설치하는 SSH 세션과 별도로, 설치 직후 새 SSH 접속을 하나 더 열어 본다.
 
 ## 1. Agent가 호스트에서 바꾸는 것
@@ -14,10 +14,11 @@
 | nft 표 `inet homevpn_agent` | input·forward 체인의 정책은 accept다. 규칙은 터널 인터페이스나 WireGuard 포트(`listen_port`)에만 걸린다. SSH와 다른 통신에는 걸리는 규칙이 없다(단위 시험 `ruleset_leaves_other_host_traffic_alone`) | Agent 종료, `homevpn agent cleanup` |
 | 터널 인터페이스(`interface`, 예 `hvagent0`) | Agent가 새로 만든다. 같은 이름이 이미 있으면 거부하고 건드리지 않는다 | 같음 |
 | `net.ipv4.ip_forward` | 1로 켠다. 원래 값은 상태 디렉터리의 `ip_forward.original`에 남긴다 | 원래 값으로 |
-| firewalld(있을 때) | 터널 인터페이스를 `trusted` 영역에 넣는다(설치 스크립트) | `--remove` |
+| firewalld(있을 때) | 터널 인터페이스를 `trusted` 영역에 넣는다(설치 스크립트, 실행 중과 영구 설정 둘 다). `--reload`는 쓰지 않는다. 영구 설정에 없는 실행 중 규칙까지 지우기 때문이다 | `--remove` |
 | 기본 경로, 정책 규칙, `/etc/resolv.conf` | 바꾸지 않는다(실험망 판정) | - |
 
-- `ip_forward`는 전역 설정이다. Agent가 켜 있는 동안 집 PC는 다른 인터페이스 사이의 전달도 한다. 종료 때는 시작 때 값으로 되돌리므로, 그 사이 다른 프로그램(podman, Docker)이 켰다면 그것까지 끈다.
+- `ip_forward`는 전역 설정이다. Agent가 켜 있는 동안 집 PC는 다른 인터페이스 사이의 전달도 한다. 종료 때는 시작 때 값으로 되돌리므로, 그 사이 다른 프로그램(rootful podman, Docker)이 켰다면 그것까지 끈다. 유닛에서는 자동 재시작, 되돌림, 제거 때마다 이 일이 생긴다. 설치 전에 `sysctl net.ipv4.ip_forward`를 보고, 컨테이너가 전달을 쓰는데 값이 0이면 먼저 `/etc/sysctl.d`로 1을 고정한다(그러면 Agent의 원래 값도 1이다).
+- 다른 프로그램이 Agent의 표를 지우면(`systemctl reload nftables`, `nft flush ruleset`) Agent가 2초 안에 알아차리고 정리한 뒤 실패로 끝난다. 유닛이 5초 뒤 다시 시작해 표를 다시 건다(실험망 판정).
 - firewalld: 꺼 두면 firewalld가 터널에서 오는 진단 포트 연결과 전달을 거부할 것으로 본다(추정, 기본 영역 설정 기준). 패킷은 모든 nft 표가 받아야 지나가므로 `trusted`에 넣어도 범위 제한은 Agent의 표가 그대로 한다.
 
 ## 2. 준비
@@ -25,7 +26,7 @@
 ### 키와 인증서
 
 ```bash
-sudo install -d -m 0700 /etc/homevpn
+sudo install -d -m 0700 /etc/homevpn   # 설치 스크립트가 root 소유, 0600/0700으로 맞춘다
 # WireGuard 키(실행할 때마다 새로 만든다. 공개키는 관리자와 외부 기기 설정에 넣는다)
 openssl genpkey -algorithm X25519 -out /tmp/agent.pem
 openssl pkey -in /tmp/agent.pem -outform DER | tail -c 32 | base64 | sudo tee /etc/homevpn/agent.key > /dev/null
@@ -50,6 +51,9 @@ sudo openssl pkey -in /etc/homevpn/agent-control.key -pubout -outform DER | sha2
 ip route show default; ip -4 rule; cat /etc/resolv.conf > /tmp/before-resolv.conf   # 설치 뒤와 비교
 ip -o link show                       # interface에 쓸 이름이 없는지
 ss -ulpn | grep ':51821 '             # listen_port가 비어 있는지(아무것도 안 나와야 한다)
+sysctl net.ipv4.ip_forward            # 1장의 ip_forward 설명
+getenforce                            # Enforcing이면 설치 뒤 확인 2번에서 SELinux 거부도 본다
+ls -l /usr/local/bin/homevpn          # 없어야 한다(제거 때 지운다)
 systemctl is-active firewalld nftables docker podman
 sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward 정책이 drop이면 Agent의 전달이 막힌다
 ```
@@ -73,17 +77,25 @@ sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward �
 | `control_*`, `stun_server` | 실서버 제어 서버와 STUN |
 | `egress_check` | 집 PC의 송신 IP를 IP 한 줄로 돌려주는 HTTP 확인 서버(`IPv4:포트`) |
 | `diagnostic_port` | 외부 기기 설정의 `diagnostic_port`와 같게 |
-| `status_file` | `/var/lib/homevpn-agent/status.json`(유닛의 상태 디렉터리) |
+| `status_file` | `/var/lib/homevpn-agent/status.json`. 유닛에서 쓸 수 있는 곳은 이 상태 디렉터리뿐이다(`ProtectSystem=strict`). `agent check`는 이것을 확인하지 않는다 |
 | 선택 | `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60) |
 
 ## 3. 설치
 
 ```bash
 cd <저장소 사본>
-sudo scripts/install-agent.sh
+sudo bash scripts/install-agent.sh
 ```
 
-스크립트가 하는 일: wireguard 모듈 올리기(부팅 때도), 바이너리(`/usr/local/bin/homevpn`)와 유닛 설치, `agent check`로 설정 확인, firewalld가 있으면 터널 인터페이스를 `trusted`에, 자동 시작 켜기, 10분 뒤 자동 되돌림 예약, 서비스 다시 시작. 갱신도 같은 명령이다(확인을 이미 마친 갱신은 `--no-revert`).
+스크립트가 하는 일:
+
+1. `/etc/homevpn`을 root 소유로 맞춘다.
+2. `agent check`로 설정, 키, 인증서, 터널 인터페이스 이름(이미 있는 인터페이스면 거부)을 확인한다. 여기서 실패하면 시스템은 바뀌지 않는다.
+3. 바이너리(`/usr/local/bin/homevpn`)와 유닛을 설치하고, wireguard 모듈을 올린다(부팅 때도).
+4. firewalld가 있으면 터널 인터페이스를 `trusted`에 넣는다.
+5. 10분 뒤 자동 되돌림을 예약하고 서비스를 시작한다. 자동 시작은 켜지 않는다.
+
+갱신도 같은 명령이다. 갱신 때도 자동 시작을 끄고 되돌림을 예약하므로, 확인 뒤 다시 `--confirm`을 한다.
 
 ## 4. 설치 직후 확인 목록 (사용자와 함께, 10분 안에)
 
@@ -97,17 +109,20 @@ sudo scripts/install-agent.sh
    - `sudo systemctl kill -s KILL homevpn-agent` → 5초 뒤 다시 active, `WAITING`. 그 사이 ExecStopPost가 정리하고 다시 시작한다.
    - `sudo systemctl stop homevpn-agent` → `nft list table inet homevpn_agent`가 없음, 터널 인터페이스 없음, `ip_forward`가 원래 값. `sudo systemctl start homevpn-agent`로 다시 켠다.
    - `systemd-analyze security homevpn-agent`의 노출 점수를 기록한다.
-8. 외부 기기에서 연결 시험(아래 "실제 회선 시험")을 하거나, 그 전에 되돌림 타이머만 취소한다: `sudo systemctl stop homevpn-agent-revert.timer`.
+8. `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
+9. 외부 기기에서 연결 시험([m2-home-results.md](m2-home-results.md)의 "실제 회선 시험").
 
-하나라도 이상하면 타이머를 두고 기다리거나(10분 뒤 자동 되돌림) 바로 `sudo systemctl disable --now homevpn-agent`.
+2번에서 함께 본다: SELinux가 Enforcing이면 `sudo ausearch -m avc -ts recent | grep -i homevpn`에 거부가 없다. 시스템 호출 필터에 걸린 호출은 `EPERM`으로 실패하므로 로그의 "Operation not permitted"도 본다.
+
+하나라도 이상하면 타이머를 두고 기다리거나(10분 뒤 자동 되돌림) 바로 `sudo systemctl stop homevpn-agent`.
 
 ## 5. 제거
 
 ```bash
-sudo scripts/install-agent.sh --remove
+sudo bash scripts/install-agent.sh --remove
 ```
 
-서비스를 멈추고(정리), 자동 시작·유닛·바이너리·모듈 설정·상태 디렉터리를 지우고, firewalld의 `trusted` 영역에서 터널 인터페이스를 뺀다. `/etc/homevpn`(설정, 키, 인증서)은 남기므로 필요 없으면 직접 지운다. 제어 서버에서 이 기기를 폐기한다(`revoke`).
+서비스를 멈추고(정리), 표와 정리 표시 파일이 남지 않았는지 본다. 남았으면 멈추고 "손으로 정리"를 가리킨다. 그다음 firewalld의 `trusted` 영역에서 설치 때 넣은 인터페이스를 빼고, 자동 시작·유닛·바이너리(`/usr/local/bin/homevpn`, 같은 경로에 클라이언트를 따로 두었다면 그것도)·모듈 설정·상태 디렉터리를 지운다. `/etc/homevpn`(설정, 키, 인증서)은 남기므로 필요 없으면 직접 지운다. 제어 서버에서 이 기기를 폐기한다(`revoke`).
 
 ## 6. 손으로 정리 (Agent와 유닛 없이)
 
@@ -123,6 +138,8 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 ## 확인한 것과 하지 않은 것
 
 - 실험망(`make lab-agent`, 사용자 네임스페이스)에서 확인:
+  - Agent의 표가 지워지면 Agent가 정리하고 실패로 끝난다.
+  - `agent check`는 이미 있는 인터페이스 이름을 거부하고, 통과하면 인터페이스 이름을 출력한다.
   - Agent가 SIGKILL로 죽은 뒤 남은 표와 인터페이스를 다시 시작한 Agent가 이어 쓴다. 클라이언트가 다시 연결되고, `ip_forward` 원래 값도 유지된다.
   - `agent cleanup`이 모든 것을 되돌리고, 반복해도 된다.
   - 연결 중과 죽은 뒤에도 집 LAN에서 집 PC 관리 포트로의 접속과 집 PC의 인터넷이 그대로다.
@@ -133,3 +150,6 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
   - 유닛 실행. 샌드박스(CAP_NET_ADMIN만, ProtectSystem=strict 등) 아래에서 nft, `ip`, WireGuard netlink, `ip_forward` 쓰기가 되는지는 아직 모른다.
   - 설치 스크립트 실행, firewalld 연동, 자동 되돌림 타이머, 재부팅 뒤 자동 시작.
   - 위 "설치 직후 확인 목록"이 그 검증이다.
+- 알려진 사항:
+  - 정리 표시 파일(`interface.created`, `ip_forward.original`)은 `/var/lib`에 있어 정전·재부팅을 넘어 남는다. 유닛에서는 멈출 때마다 ExecStopPost가 지우므로, 남는 것은 Agent가 돌던 중 전원이 나간 경우뿐이다. 그 경우 다음 시작 때 이전 `ip_forward` 원래 값을 그대로 쓴다.
+  - `listen_port`가 다른 프로그램과 겹쳐도 `agent check`는 거르지 않는다(Agent가 돌고 있을 때의 갱신과 구별할 수 없다). 설치 전 확인의 `ss -ulpn`으로 본다.

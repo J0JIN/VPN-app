@@ -1,6 +1,7 @@
-# Home Agent(집 PC). 설치는 scripts/install-agent.sh, 설명과 설치 뒤 확인 목록은 docs/home-agent-install.md.
+# Home Agent(집 PC). 설치는 sudo bash scripts/install-agent.sh, 설명과 설치 뒤 확인 목록은 docs/home-agent-install.md.
 # nft 표, WireGuard 인터페이스, ip_forward를 다루므로 root로 돌되 권한은 CAP_NET_ADMIN 하나만 남긴다.
-# nftables.service가 ruleset을 비우면(재시작, 다시 읽기) Agent의 표도 사라지므로 Agent를 함께 다시 시작해 표를 다시 건다.
+# nftables.service가 멈추거나 다시 시작하면 ruleset을 비우므로 Agent도 함께 다시 시작해 표를 다시 건다(PartOf).
+# 다시 읽기(reload)는 PartOf로 오지 않는다. 그때는 Agent가 2초마다 표를 확인해, 없으면 정리하고 실패로 끝나 다시 시작된다.
 [Unit]
 Description=HomeVPN Home Agent
 Wants=network-online.target
@@ -40,6 +41,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# 목록 밖 호출은 프로세스를 죽이지 않고 실패로 돌려 로그로 원인을 볼 수 있게 한다.
+SystemCallErrorNumber=EPERM
 UMask=0077
 MemoryMax=128M
 TasksMax=32

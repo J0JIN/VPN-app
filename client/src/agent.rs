@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NFT_TABLE: &str = "homevpn_agent";
+/// 다른 프로그램(nftables.service의 다시 읽기, `nft flush ruleset`)이 표를 지웠는지.
+/// 표 없이 전달을 켜 두면 터널에서 집 LAN과 호스트로 열리므로, 알아차리면 정리하고 실패로 끝낸다.
+static TABLE_LOST: AtomicBool = AtomicBool::new(false);
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 const DIAGNOSTIC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EGRESS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -372,6 +375,12 @@ fn record(
 fn monitor(control: Arc<ControlClient>, config: Arc<Config>, check: Arc<Mutex<Check>>) {
     while !signals::stopping() {
         let started = Instant::now();
+        if !net::nft_table_exists(NFT_TABLE) {
+            eprintln!("homevpn agent: nft 표 inet {NFT_TABLE}가 사라짐. 정리하고 멈춘다");
+            TABLE_LOST.store(true, Ordering::Relaxed);
+            signals::STOP.store(true, Ordering::Relaxed);
+            break;
+        }
         let result = control.peer_status(&config.peer);
         record(
             &mut check.lock().expect("감시 상태 잠금"),
@@ -835,7 +844,16 @@ pub fn check() -> Result<ExitCode, String> {
         &config.control_key,
         &config.control_ca,
     )?;
-    println!("설정 확인: 이상 없음");
+    // setup과 같은 규칙. 설치 스크립트가 이 이름을 firewalld의 trusted 영역에 넣으므로 그 전에 거른다.
+    if !interface_marker_path(&config).exists() && net::interface_exists(&config.interface) {
+        return Err(format!(
+            "인터페이스 {}가 이미 있음(Agent가 만든 것이 아님). 설정의 interface를 없는 이름으로",
+            config.interface
+        ));
+    }
+    eprintln!("설정 확인: 이상 없음");
+    // 설치 스크립트가 읽는다.
+    println!("{}", config.interface);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -858,6 +876,9 @@ pub fn run() -> Result<ExitCode, String> {
     let cleaned = teardown(&config);
     result?;
     cleaned?;
+    if TABLE_LOST.load(Ordering::Relaxed) {
+        return Err(format!("nft 표 inet {NFT_TABLE}가 사라져 멈춤(정리함)"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -918,15 +939,27 @@ mod tests {
     #[test]
     fn ruleset_leaves_other_host_traffic_alone() {
         let rules = ruleset(&parse_config(&sample()).unwrap());
+        let mut chain = false;
         for line in rules.lines().map(str::trim) {
-            if line.starts_with("type filter") {
-                assert!(line.ends_with("policy accept;"), "{line}");
+            if line.starts_with("chain ") {
+                chain = true;
+                continue;
             }
-            let is_rule =
-                line.contains("accept") || line.contains("drop") || line.contains("masquerade");
-            if is_rule && !line.starts_with("type ") {
+            if !chain || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "}" {
+                chain = false;
+            } else if line.starts_with("type ") {
                 assert!(
-                    line.contains(r#""wg0""#) || line.contains("udp dport 51820"),
+                    line.contains("hook postrouting") || line.ends_with("policy accept;"),
+                    "{line}"
+                );
+            } else {
+                assert!(
+                    line.starts_with(r#"iifname "wg0""#)
+                        || line.starts_with(r#"oifname "wg0""#)
+                        || line.starts_with(r#"iifname != "lo" udp dport 51820 "#),
                     "{line}"
                 );
             }
