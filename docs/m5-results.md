@@ -54,7 +54,7 @@
 - 상태 파일을 쓰는 부분(0700 디렉터리, 0600 파일, fsync)은 `std::os::unix`를 쓰므로 `platform/linux.rs`의 `write_private_durable`로 옮겼다.
 - `plan.rs`의 nft 차단표와 Linux 상수(`INTERFACE`, `FWMARK`, `NFT_TABLE`, 규칙 우선순위)는 `cfg(target_os = "linux")`로 가렸다. 내용과 위치는 그대로다.
 - 집 직접 연결 모듈(`ice`, `peer`, `control`)과 그 의존성(`bytes`, `libc`, `rtc-*`, `rustls`, `sansio`, `wireguard-uapi`)은 Linux에서만 빌드한다. 모듈 선언과 `Cargo.toml`만 바꿨고 모듈 내용은 그대로다. `Cargo.lock`은 바뀌지 않았다.
-- Windows 빌드의 `connect`, `status`, `disconnect`(와 `peer`)는 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 낸다.
+- W1의 Windows 빌드는 `connect`, `status`, `disconnect`(와 `peer`)에서 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 냈다. W2에서 이 막음을 없앴다(아래 W2).
 - 앞으로 Windows 시스템 적용 코드는 `platform/windows/` 아래에 둔다(터널, 방화벽, 경로, DNS). OS 호출은 `platform/` 밖에 두지 않는다.
 
 ### W1 검증 (2026-12-22)
@@ -68,12 +68,62 @@
 | Target PC | `make lab-exit`, `make lab-exit-blocked` | 53개, 37개 모두 통과. 호스트 기본 경로와 DNS 변경 없음 |
 | Target PC | `make lab-rust` | fixed, control 3회, blocked 모두 합격 |
 
+## W2: WFP 차단표와 disconnect (코드와 단위 시험까지, 실행 검증 전)
+
+상태: 이 PC에서 컴파일, clippy, 단위 시험만 했다. WFP 필터를 실제로 걸고 지우는 실행은 하지 않았다. 가상 머신에서 아래 실행 검증을 마치기 전에는 병합하지 않는다.
+
+### 동작
+
+- `connect <출구>`: 상태 파일에 CONNECTING을 쓴 뒤 차단표를 건다. 터널은 아직 없어서 BLOCKED(종료 코드 1, 차단표 유지)로 끝난다. 다른 출구로 넘어가지 않는다. 차단표를 걸지 못하면(관리자 권한 없음 등) 보호되지 않음(종료 코드 2).
+- `disconnect`: 앱의 필터, sublayer, provider와 상태 파일을 지운다. 없어도 성공하고, 반복해도 안전하다.
+- `status`: 차단 필터가 실제로 있는지(`killswitch_active`)를 WFP에서 확인한다.
+
+### 차단표 (`client/src/platform/windows/rules.rs`)
+
+| 순서 | 계층(ALE) | 동작 | 조건 |
+|---|---|---|---|
+| 0~3 | 나가는 연결·들어오는 연결 × IPv4·IPv6 | 차단(가중치 0) | 없음(전부) |
+| 4~7 | 같은 네 계층 | 허용 | 루프백 |
+| 8~9 | IPv4 나가는·들어오는 | 허용 | UDP, 로컬 68, 원격 67(DHCPv4) |
+| 10~11 | IPv6 나가는·들어오는 | 허용 | UDP, 로컬 546, 원격 547(DHCPv6) |
+| 12 | IPv6 나가는 | 허용 | ICMPv6 유형 133, 135, 136(NDP) |
+| 13 | IPv6 들어오는 | 허용 | ICMPv6 유형 134, 135, 136, 137(NDP) |
+| 14 | IPv4 나가는 | 허용 | 이 실행 파일, UDP, 게이트웨이 주소, 게이트웨이 포트 |
+
+- 허용은 모두 가중치 10이고, 앱 전용 sublayer(가중치 최대) 안에 있다. 다른 sublayer의 차단은 그대로 효력이 있다(WFP는 차단을 우선한다).
+- 터널 인터페이스와 터널 DNS 허용은 W3에서 더한다. 그 전에는 DNS를 포함한 모든 평문이 막힌다.
+- provider, sublayer, 필터 키가 고정돼 있다. 필터 키는 기준 GUID의 마지막 바이트에 순서 번호를 넣는다. 지울 때는 0~63번 키를 모두 시도한다. 차단표가 있는지는 0~3번(차단 필터)으로 확인한다.
+- 이전 차단표 삭제와 새 차단표 추가를 한 트랜잭션으로 해서, 다시 걸 때도 차단에 빈틈이 없다.
+
+### 손 복구
+
+`homevpn disconnect`가 안 될 때 관리자 PowerShell에서:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir <state_dir>]
+```
+
+앱과 같은 키로 필터, sublayer, provider만 지운다. 키가 같은지는 `wfp.rs`의 단위 시험이 확인한다. 이 PC에서는 구문 분석과 내장 C# 컴파일만 확인했고 실행하지 않았다.
+
+### 가상 머신에서 할 실행 검증
+
+1. 연결 전 기준을 기록한다: `netsh wfp show filters`의 HomeVPN 항목 수(0), 기본 경로, DNS, 바깥으로의 HTTP·DNS·ping.
+2. 일반 권한으로 `connect`: 종료 코드 2, 보호되지 않음, 필터 없음.
+3. 관리자 권한으로 `connect seoul`: 종료 코드 1, BLOCKED. 필터 15개. HTTP, DNS, ping, IPv6가 막힘. pktmon으로 바깥 NIC에서 게이트웨이 UDP·DHCP·NDP 말고 나가는 것이 없음. 게이트웨이 UDP는 이 단계에서 보낼 주체가 없으므로, 허용 규칙은 W3에서 확인한다.
+4. `connect`를 다시: 필터 15개 그대로(겹치지 않음).
+5. `connect` 도중 강제 종료, 재부팅: 차단 유지(`status`의 `killswitch_active`가 true, 평문 막힘).
+6. `disconnect`: 필터 0개, 기준과 같음. 다시 `disconnect`: 종료 코드 0.
+7. 다른 프로그램의 필터를 하나 만든 뒤 `disconnect`·복구 스크립트: 그 필터는 남음.
+8. 복구 스크립트로 3~5의 상태에서 기준으로 돌아옴.
+9. DHCP 갱신(`ipconfig /renew`)이 차단 중에도 됨.
+10. 판정 방법 확인: 차단표를 지운 상태에서 같은 시도를 하면 pktmon이 그 패킷을 잡는지(누수를 잡아낼 수 있는지).
+
 ## PR 나누기
 
 | PR | 내용 | 완료 기준 | 실행 시험 위치 |
 |---|---|---|---|
 | W1 | 플랫폼 분리. 동작 변화 없음 | Target PC에서 `make client-check`, `make test`, `make lab-exit`, `make lab-exit-blocked`, `make lab-rust`. 이 PC에서 `cargo fmt --check`, `cargo clippy`, `cargo test` | Target PC, 이 PC(빌드만) |
-| W2 | WFP 차단표와 `disconnect`(빈 허용 목록) | 차단·해제·반복·강제 종료 뒤 차단 유지, 앱 필터만 삭제 | 가상 머신 |
+| W2 | WFP 차단표와 `disconnect`(터널 허용 없이) | 차단·해제·반복·강제 종료 뒤 차단 유지, 앱 필터만 삭제 | 가상 머신 |
 | W3 | 터널·경로·DNS·검증, 상주 프로세스와 파이프 | `connect`, `status --json`, BLOCKED 처리, 송신 IP 검증 | 가상 머신 |
 | W4 | 서비스 등록·해제, 재부팅 복구, 손 복구 스크립트, pktmon 누수 시험 | 재부팅·비정상 종료 뒤 복구, 바깥 NIC 캡처에서 누수 없음 | 가상 머신 |
 
