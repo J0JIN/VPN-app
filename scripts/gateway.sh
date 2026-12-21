@@ -27,7 +27,7 @@ wireguard_exists() { ip -d -o link show dev "$WG_INTERFACE" 2> /dev/null | grep 
 
 refuse_foreign_interface() {
   if ! wireguard_exists && ip link show dev "$WG_INTERFACE" > /dev/null 2>&1; then
-    echo "$WG_INTERFACE가 WireGuard가 아닌 인터페이스로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
+    echo "WireGuard가 아닌 인터페이스가 같은 이름($WG_INTERFACE)으로 이미 있어 아무것도 바꾸지 않고 중단" >&2; exit 1
   fi
 }
 
@@ -66,7 +66,8 @@ table inet $TABLE {
   chain forward {
     type filter hook forward priority 0; policy accept;
     iifname "$WG_INTERFACE" meta nfproto ipv6 drop
-    iifname "$WG_INTERFACE" ip daddr @blocked_destinations drop
+    # 막힌 시도가 있었는지 운영 중에 볼 수 있게 센다(nft list table inet homevpn_gateway).
+    iifname "$WG_INTERFACE" ip daddr @blocked_destinations counter drop
     iifname "$WG_INTERFACE" oifname "$WAN_INTERFACE" accept
     iifname "$WG_INTERFACE" drop
     oifname "$WG_INTERFACE" ct state established,related accept
