@@ -1,6 +1,6 @@
 # HomeVPN 포팅 매뉴얼(설치·배포 안내서)
 
-기준: `main` `5420013`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
+기준: `main` `605aa90`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
 **검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 실험망의 Rust 피어 직접 연결(`make lab-rust`). 실행하지 않은 것: 제어 서버의 실서버 설치, 실제 노트북의 클라이언트 설치. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
@@ -25,7 +25,7 @@ flowchart LR
 | 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`). 집 직접 연결용 ICE·어댑터·제어 서버 클라이언트(`ice.rs`, `control.rs`)는 실험 전용 `homevpn peer`에서만 쓴다 |
 | 서울 서버 | ① 클라우드 출구 게이트웨이: WireGuard 종단, 인터넷 방향 전달과 송신 주소 변환 ② 제어 서버: 기기 승인·폐기, 세션 발급, 후보 교환. 계획서는 한 대에 함께 두는 것을 허용한다 | `scripts/gateway.sh`, `control/` |
 | 집 PC(Linux) | 집 출구(Home Agent). 개발 중에는 Linux 검증 기기(Target PC)도 겸한다 | 준비 중(`homevpn agent`, 다음 PR) |
-| Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중(개발 중, 아직 병합된 것 없음) |
+| Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중. 빌드는 되지만 모든 명령이 "아직 지원하지 않음"(5.1, [m5-results.md](m5-results.md)) |
 | 개발 PC | 저장소 편집. Linux 전용 검증은 SSH로 Linux 기기에서 한다 | - |
 
 서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 집 직접 연결의 후보 교환에 쓰인다(집 쪽은 준비 중).
@@ -50,7 +50,7 @@ flowchart LR
 | openssl | 제어 서버 관리 CLI와 루프백 TLS 시험은 3.0 이상(`-noenc`, `x509 -req -subj`) | 3.5.5 |
 | 권한 | 일반 사용자. root와 sudo 필요 없음 | - |
 
-`make doctor`가 위 명령, 사용자 네임스페이스, WireGuard 모듈, 가상환경을 확인한다. 실서버 검증(4.9)에만 쓰는 `slirp4netns`는 없으면 FAIL이 아니라 WARN으로 알린다.
+`make doctor`가 위 명령, 사용자 네임스페이스, WireGuard 모듈, 가상환경을 확인한다. 실서버 검증(4.10)에만 쓰는 `slirp4netns`는 없으면 FAIL이 아니라 WARN으로 알린다.
 
 ### 외부 클라이언트
 
@@ -77,9 +77,10 @@ flowchart LR
 | 서울 서버 | 인바운드 | UDP `LISTEN_PORT`(51820) | WireGuard(서울 출구). 모든 IPv4에 연다 |
 | 서울 서버 | 인바운드 | TCP 22 | 관리 SSH. 관리 PC의 공인 IP만 |
 | 서울 서버 | 인바운드 | TCP 8443(`control.server --port`의 기본값) | 제어 서버. 제어 서버를 띄울 때만(지금은 닫혀 있다) |
+| 서울 서버 | 터널 안에서만 | TCP `EGRESS_CHECK_PORT`(8080) | 송신 IP 확인 엔드포인트(4.8). 터널 주소에만 바인드하고 nft가 터널에서 온 것만 받는다. Lightsail 방화벽에는 열지 않는다 |
 | 외부 클라이언트, 집 PC | 인바운드 | 없음 | 집 공유기 포트를 열지 않는 것이 목표다(계획서 2장) |
 
-지금 서울 서버(Lightsail 방화벽)에 열린 것은 UDP 51820과 TCP 22뿐이다. STUN/TURN 포트는 아직 없다(M3).
+지금 서울 서버(Lightsail 방화벽)에 열린 것은 UDP 51820과 TCP 22뿐이다. 8080은 터널 안에서만 닿는다. STUN/TURN 포트는 아직 없다(M3).
 
 ## 3. 개발 환경 준비와 빌드 **[실행 확인]**
 
@@ -167,7 +168,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 
 ### 4.2 스크립트 옮기기 **[실서버 실행 확인]**
 
-저장소 전체를 서버에 받을 필요는 없다. 스크립트, 유닛(4.7), 설정(4.5)만 옮긴다. 개발 PC의 저장소 루트에서:
+저장소 전체를 서버에 받을 필요는 없다. 스크립트, 유닛(4.7), 설정(4.5), 송신 IP 확인 엔드포인트(4.8)만 옮긴다. 개발 PC의 저장소 루트에서:
 
 ```
 scp scripts/gateway.sh <서버>:/tmp/gateway.sh
@@ -232,6 +233,7 @@ PEERS="<클라이언트 공개키>,10.66.0.2/32"
 BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 <게이트웨이 공인 IPv4>/32"
 PYTHON=/usr/bin/python3
 STATE_DIR=/var/lib/homevpn-gateway
+EGRESS_CHECK_PORT=8080
 ```
 
 | 변수 | 뜻 |
@@ -245,6 +247,7 @@ STATE_DIR=/var/lib/homevpn-gateway
 | `BLOCKED_DESTINATIONS` | 터널에서 가지 못하게 막을 IPv4 대역(메타데이터, 사설망, CGNAT). 마지막에 서버 자신의 공인 IPv4(/32)를 넣는다. 공인 주소가 인스턴스에 붙어 있지 않아 터널에서 오는 패킷이 input이 아니라 forward로 가기 때문이다 |
 | `PYTHON` | pyroute2가 있는 파이썬 |
 | `STATE_DIR` | `ip_forward`의 원래 값을 남기는 디렉터리 |
+| `EGRESS_CHECK_PORT` | 선택. 송신 IP 확인 엔드포인트의 TCP 포트(4.8). 비우거나 빼면 엔드포인트용 nft 규칙이 생기지 않는다. systemd도 이 파일을 읽으므로 값 뒤에 주석을 붙이지 않는다 |
 
 예시 파일의 `<게이트웨이 공인 IPv4>/32` 자리표시자를 그대로 두면 nft 문법 오류로 멈춘다. 전달을 켜기 전이라 필터 없는 전달은 남지 않는다.
 
@@ -278,7 +281,7 @@ sudo nft list table inet homevpn_gateway  # 위 규칙과 차단 대역 규칙�
 sysctl net.ipv4.ip_forward                # 1
 ```
 
-끝으로 클라이언트에서 연결해 본다(5장, 또는 4.9의 실서버 검증).
+끝으로 클라이언트에서 연결해 본다(5장, 또는 4.10의 실서버 검증).
 
 ### 4.7 재부팅 뒤 유지(systemd) **[실서버 실행 확인: 재부팅 1회]**
 
@@ -309,13 +312,71 @@ sudo systemctl enable --now homevpn-gateway.service
 - `up`이 중간에 실패하면 유닛은 failed로 남고 `ip_forward`는 켜지지 않는다. 남은 wg0·nft 표는 원인을 고친 뒤 `sudo systemctl restart homevpn-gateway`로 정리된다.
 - 실서버에서 재부팅 1회 뒤 약 1분 만에 SSH가 돌아왔고, 유닛 active, wg0·nft 표·`ip_forward=1`이 복원됐다.
 
-### 4.8 운영 중 확인과 조치
+### 4.8 송신 IP 확인 엔드포인트 **[실서버 실행 확인]**
+
+게이트웨이가 자기 송신 공인 IPv4를 터널 안 클라이언트에게 알려 주는 작은 HTTP 서버다(`scripts/egress_check.py`, 표준 라이브러리만). 클라이언트 설정의 `egress_check`를 `"10.66.0.1:8080"`으로 두면 공용 확인 서비스 없이 송신 IP를 확인한다. 서울 서버에는 2026-12-22에 올려 포트 8080으로 가동 중이다(결과: [egress-check-results.md](egress-check-results.md)).
+
+동작:
+
+- 공인 IP는 인스턴스 메타데이터(IMDSv2, `169.254.169.254`)에서 읽어 60초 동안 쓴다. 다시 읽다가 실패하면 옛 값 대신 503 `unknown`으로 답하고, 클라이언트는 BLOCKED가 된다.
+- 게이트웨이 터널 주소(`TUNNEL_ADDRESS`의 주소 부분)에만 바인드한다. `EGRESS_CHECK_PORT`가 있으면 `gateway.sh`가 nft `input`에 두 규칙을 더한다: 터널에서 터널 주소의 그 포트로 오는 TCP는 받고, 터널이 아닌 인터페이스에서 터널 주소로 오는 것은 포트와 상관없이 막는다. Lightsail 방화벽은 8080을 열지 않는다.
+- 응답 본문은 공인 IPv4 한 줄뿐이다. 요청자 주소는 응답에도 로그에도 남기지 않는다.
+
+**확인하는 것과 못 하는 것.** 이 엔드포인트는 "연결한 게이트웨이(WireGuard 피어 인증으로 확인)가 아는 자기 송신 공인 IP가 기대값이다"를 확인한다. 다른 서버의 키·주소를 넣었거나 고정 IP가 바뀐 경우를 잡는다. **"내 트래픽이 실제로 전달되어 그 주소로 나간다"는 확인하지 못한다.** 게이트웨이 자신이 답하므로 `ip_forward`가 꺼졌거나 forward 규칙이 막아도 CONNECTED가 된다. 그때는 통신이 안 될 뿐 평문으로 새지는 않는다(클라이언트 차단표). 공용 확인 서비스는 클라이언트 트래픽의 실제 출발지를 보므로 전달 고장도 잡지만 주소가 바뀌고 평문이다. 어느 방식을 기본으로 할지는 사용자 결정을 기다리고 있다.
+
+설치(개발 PC에서 두 파일을 서버 `/tmp`로 옮긴 뒤, 4.2와 같은 방법):
+
+```
+sudo install -m 644 -o root -g root /tmp/egress_check.py /usr/local/lib/homevpn-gateway/egress_check.py
+sudo install -m 644 /tmp/homevpn-egress.service /etc/systemd/system/homevpn-egress.service
+rm /tmp/egress_check.py /tmp/homevpn-egress.service
+sudoedit /etc/homevpn-gateway/gateway.conf      # EGRESS_CHECK_PORT=8080 (값 뒤에 주석을 붙이지 않는다)
+sudo systemctl daemon-reload
+sudo systemctl enable homevpn-egress
+sudo systemctl restart homevpn-gateway          # nft 규칙을 더하고 엔드포인트도 함께 올린다. 터널이 약 1초 끊긴다
+```
+
+`scripts/homevpn-egress.service`:
+
+| 항목 | 값 |
+|---|---|
+| 실행 | `/usr/bin/python3 /usr/local/lib/homevpn-gateway/egress_check.py ${TUNNEL_ADDRESS} ${EGRESS_CHECK_PORT}`. 두 값은 `EnvironmentFile=/etc/homevpn-gateway/gateway.conf`에서 읽는다. 그래서 `gateway.conf`의 값 뒤에 주석을 붙이지 않는다(systemd와 셸의 해석이 다르다) |
+| 순서 | `After=`·`BindsTo=homevpn-gateway.service`, `WantedBy=homevpn-gateway.service`. 게이트웨이를 멈추거나 다시 시작하면 같이 멈추고 다시 올라온다 |
+| 권한 | `DynamicUser=yes`(실행마다 임시 계정), 권한 없음, `ProtectSystem=strict` 등 샌드박스, `MemoryMax=64M` |
+| 네트워크 | `RestrictAddressFamilies=AF_INET`, `IPAddressDeny=any`, `IPAddressAllow=169.254.169.254 10.66.0.0/24`(메타데이터와 터널 피어만) |
+
+**터널 대역을 바꾸면(`TUNNEL_ADDRESS`, `PEERS`) 유닛의 `IPAddressAllow`도 바꾼다.** 안 바꾸면 응답이 막혀 모든 클라이언트가 BLOCKED가 된다.
+
+확인:
+
+```
+systemctl is-active homevpn-egress                # active
+sudo nft list chain inet homevpn_gateway input     # tcp dport 8080 accept 규칙과 터널 주소 drop 규칙
+journalctl -u homevpn-egress                       # 메타데이터 조회 실패만 찍힌다(정상이면 거의 비어 있다)
+```
+
+클라이언트에서는 연결 뒤 `curl -s http://10.66.0.1:8080/`이 게이트웨이 공인 IPv4를 돌려준다. 실서버 검증은 `HV_EGRESS_CHECK=10.66.0.1:8080`을 더해 `lab/real_exit.sh`를 돌린다(4.10).
+
+엔드포인트만 되돌릴 때:
+
+```
+sudo systemctl disable --now homevpn-egress
+sudo rm /etc/systemd/system/homevpn-egress.service /usr/local/lib/homevpn-gateway/egress_check.py
+sudo systemctl daemon-reload
+sudoedit /etc/homevpn-gateway/gateway.conf      # EGRESS_CHECK_PORT 줄을 지운다
+sudo systemctl restart homevpn-gateway          # nft에서 엔드포인트 규칙이 빠진다
+```
+
+클라이언트 설정의 `egress_check`는 공용 확인 서비스 주소로 되돌린다.
+
+### 4.9 운영 중 확인과 조치
 
 | 확인 | 명령 | 정상 |
 |---|---|---|
 | 유닛 상태 | `systemctl status homevpn-gateway` | `active (exited)` |
 | 터널과 피어 | `ip -d link show wg0` | wireguard, UP |
 | 필터 | `sudo nft list table inet homevpn_gateway` | 표가 있음 |
+| 확인 엔드포인트 | `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress` | active. 로그에는 메타데이터 조회 실패만 찍힌다 |
 | 차단 카운터 | 위 출력의 `ip daddr @blocked_destinations counter packets N bytes M drop` | 터널에서 차단 대역(메타데이터, 사설망, 서버 공인 IP)으로 가려다 막힌 패킷 수. 늘었다면 기기가 그쪽으로 보내려 했다는 뜻이다 |
 | 전달 | `sysctl net.ipv4.ip_forward` | 1 |
 
@@ -323,9 +384,9 @@ sudo systemctl enable --now homevpn-gateway.service
 - **유닛이 failed일 때:** `journalctl -u homevpn-gateway`로 원인을 보고, 고친 뒤 `sudo systemctl restart homevpn-gateway`.
 - **기기 추가·폐기:** `/etc/homevpn-gateway/gateway.conf`의 `PEERS`를 고치고 `sudo systemctl restart homevpn-gateway`(9장 폐기 절차).
 
-### 4.9 실서버 검증(`lab/real_exit.sh`) **[실행 확인]**
+### 4.10 실서버 검증(`lab/real_exit.sh`) **[실행 확인]**
 
-실제 게이트웨이에 클라이언트를 붙여 송신 IP, DNS, 터널 밖 차단, 게이트웨이 접근 제한, 바깥 캡처, 해제 뒤 복원, BLOCKED 경우를 확인한다. 클라이언트는 Linux 검증 기기의 비특권 네임스페이스이고, slirp4netns가 사용자 공간에서 인터넷으로 내보낸다. 호스트의 경로·DNS·방화벽은 바꾸지 않는다. 2026-12-21~22에 30개 항목이 연속 3회, 서버 재부팅 뒤 1회 통과했다.
+실제 게이트웨이에 클라이언트를 붙여 송신 IP, DNS, 터널 밖 차단, 게이트웨이 접근 제한, 바깥 캡처, 해제 뒤 복원, BLOCKED 경우를 확인한다. 클라이언트는 Linux 검증 기기의 비특권 네임스페이스이고, slirp4netns가 사용자 공간에서 인터넷으로 내보낸다. 호스트의 경로·DNS·방화벽은 바꾸지 않는다. 2026-12-21~22에 공용 확인 서비스로 30개 항목이 연속 3회와 서버 재부팅 뒤 1회 통과했다. 확인 엔드포인트(`HV_EGRESS_CHECK`)로는 32개 항목이 통과했다([egress-check-results.md](egress-check-results.md)).
 
 필요한 것:
 
@@ -341,12 +402,13 @@ HV_GATEWAY=<공인 IPv4> HV_GATEWAY_KEY=<게이트웨이 공개키> HV_CLIENT_KE
 ```
 
 - 결과는 `.lab/results/real-exit-*.txt`, 마지막 줄이 `합계: 통과 N, 실패 0`이면 합격이다. 종료 코드도 0이다.
-- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
+- `HV_EGRESS_CHECK=10.66.0.1:8080`을 더하면 클라이언트 설정의 `egress_check`를 게이트웨이의 확인 엔드포인트(4.8)로 한다. 없으면 공용 확인 서비스다. 어느 쪽이든 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다. 엔드포인트를 쓰면 "엔드포인트가 게이트웨이 공인 IP를 답함"과 "터널 밖에서 그 포트에 닿지 않음" 항목이 더해진다.
+- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다. 다른 이유로 BLOCKED를 기대할 때(엔드포인트가 송신 IP를 모름 등)도 `HV_REVOKED=1`을 주고, 결과에 적을 설명을 `HV_BLOCKED_LABEL`에 준다.
 - 확인 서비스는 `checkip.amazonaws.com`(평문 HTTP, 실행 때 DNS로 얻은 IPv4), DNS 확인은 터널 안 `1.1.1.1`의 `whoami.cloudflare`다. 인터넷이 필요하다.
-- "게이트웨이 제한" 항목은 연결이 안 되는 것만 본다. 게이트웨이 nft가 막았는지는 서버의 차단 카운터(4.8)로 따로 확인한다.
+- "게이트웨이 제한" 항목은 연결이 안 되는 것만 본다. 게이트웨이 nft가 막았는지는 서버의 차단 카운터(4.9)로 따로 확인한다.
 - 강제 종료 뒤 정리, 손 복구, 전달 트래픽 등 서버와 무관한 클라이언트 동작은 격리 실험망(`make lab-exit`)에서 본다.
 
-### 4.10 되돌리기 **[실서버 실행 확인: `down`]**
+### 4.11 되돌리기 **[실서버 실행 확인: `down`]**
 
 게이트웨이만 내릴 때:
 
@@ -359,8 +421,8 @@ sudo systemctl disable --now homevpn-gateway
 서버에서 모두 지울 때(코드로만 확인):
 
 ```
-sudo systemctl disable --now homevpn-gateway
-sudo rm /etc/systemd/system/homevpn-gateway.service && sudo systemctl daemon-reload
+sudo systemctl disable --now homevpn-egress homevpn-gateway
+sudo rm /etc/systemd/system/homevpn-egress.service /etc/systemd/system/homevpn-gateway.service && sudo systemctl daemon-reload
 sudo rm -r /usr/local/lib/homevpn-gateway /var/lib/homevpn-gateway
 sudo rm -r /etc/homevpn-gateway        # 게이트웨이 키도 지워진다
 sudo apt-get remove -y python3-pyroute2
@@ -373,7 +435,7 @@ sudo apt-get remove -y python3-pyroute2
 1. 빌드한다(3장 6단계). 실행 파일 `client/target/release/homevpn`을 root만 쓸 수 있는 경로에 둔다(예: `/usr/local/bin/homevpn`).
 2. 클라이언트 키를 만든다. 4.3과 같은 명령으로 `/etc/homevpn/private.key`(0600, root 소유)와 공개키를 만든다. 앱은 키 파일 권한을 검사하지 않으므로 직접 맞춘다.
 3. 서버의 `/etc/homevpn-gateway/gateway.conf`의 `PEERS`에 `<클라이언트 공개키>,<터널 주소>/32`를 더하고 `sudo systemctl restart homevpn-gateway`. 기기마다 터널 주소를 다르게 준다. 지금 서버의 `PEERS`에는 시험용 클라이언트 키(10.66.0.2/32)가 있으므로 실제 기기 키로 바꾼다.
-4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. `egress_check`에 쓸 확인 서비스는 아직 정하지 않았다(usage.md의 알려진 제약).
+4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. `egress_check`는 게이트웨이의 확인 엔드포인트(`"10.66.0.1:8080"`, 4.8)나 공용 확인 서비스 중 하나다. 둘의 차이와 기본값 결정 대기는 usage.md의 "설정 파일".
 5. `/etc/resolv.conf`가 일반 파일인지 확인한다(`ls -l /etc/resolv.conf`). 심볼릭 링크면 지금은 지원하지 않는다.
 6. root로 연결하고 확인한다.
 
@@ -384,6 +446,12 @@ sudo apt-get remove -y python3-pyroute2
    ```
 
 문제가 생기면 [usage.md](usage.md#문제-해결)의 확인 순서와 잠겼을 때의 복구 절차를 따른다.
+
+### 5.1 Windows 클라이언트 **[준비 중]**
+
+Windows용은 개발 중이다(설계와 진행: [m5-results.md](m5-results.md)). 지금 `main`의 코드는 Windows에서 빌드되지만 `connect`, `status`, `disconnect`, `peer`가 모두 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 낸다. 집 직접 연결 모듈과 그 의존성은 Linux에서만 빌드한다.
+
+빌드에 쓴 도구(m5-results 기준, Windows 11): rustup의 `stable-x86_64-pc-windows-msvc`(rustc 1.100.1), Visual Studio Build Tools 2022의 C++ 워크로드(Windows SDK 10.0.26100 포함). `client`에서 `cargo build`, `cargo test`. 저장소가 OneDrive 아래에 있으면 빌드 산출물을 `CARGO_TARGET_DIR`로 OneDrive 밖에 둔다.
 
 ## 6. 제어 서버 설치
 
@@ -447,7 +515,9 @@ Home Agent(`homevpn agent`)와 클라이언트의 `homevpn connect home --path d
 | 터널 주소 대역 | 게이트웨이 `10.66.0.1/24`, 클라이언트 `10.66.0.2/32` | 게이트웨이 `TUNNEL_ADDRESS`·`PEERS`, 클라이언트 `tunnel_address`·`tunnel_check_ip` |
 | 차단 대역 | `169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10` | 게이트웨이 `BLOCKED_DESTINATIONS` |
 | 터널 DNS | 공용 DNS IPv4 | 클라이언트 `dns` |
-| 확인 서버 | `192.0.2.10:80`(실험망), `checkip.amazonaws.com`의 IPv4:80(실서버 검증) | 클라이언트 `egress_check`. 실사용 확인 서비스는 미정 |
+| 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라이언트 `egress_check`. 기본 방식은 사용자 결정 대기 |
+| 확인 엔드포인트 포트 | `8080` | 게이트웨이 `EGRESS_CHECK_PORT`, 클라이언트 `egress_check`의 포트 |
+| 확인 엔드포인트가 받는 대역 | `169.254.169.254 10.66.0.0/24` | `homevpn-egress.service`의 `IPAddressAllow`. 터널 대역을 바꾸면 같이 바꾼다 |
 | 키 경로 | `/etc/homevpn/private.key`, `/etc/homevpn-gateway/private.key` | 클라이언트 `private_key_file`, 게이트웨이 `PRIVATE_KEY_FILE` |
 | 클라이언트 상태 디렉터리 | `/var/lib/homevpn` | 클라이언트 `state_dir` |
 | 클라이언트 설정 경로 | `/etc/homevpn/config.json` | 환경 변수 `HOMEVPN_CONFIG` |
@@ -479,8 +549,9 @@ Home Agent(`homevpn agent`)와 클라이언트의 `homevpn connect home --path d
 ### 열어 둔 포트
 
 - [ ] 서울 서버 인바운드는 UDP 51820(모든 IPv4), 관리 PC 공인 IP로 제한한 TCP 22, 제어 서버를 쓸 때만 TCP 8443
-- [ ] 게이트웨이 nft가 터널에서 게이트웨이 자신으로는 ICMP echo만 받는지(`sudo nft list table inet homevpn_gateway`)
-- [ ] `homevpn-gateway` 유닛이 enabled이고 active인지. 손으로 `nft flush ruleset`을 했다면 바로 `sudo systemctl restart homevpn-gateway`(4.8)
+- [ ] 게이트웨이 nft가 터널에서 게이트웨이 자신으로는 ICMP echo와 확인 엔드포인트 포트(`EGRESS_CHECK_PORT`)만 받고, 다른 인터페이스에서 터널 주소로 오는 것은 막는지(`sudo nft list table inet homevpn_gateway`)
+- [ ] Lightsail 방화벽에 8080을 열지 않았는지. `homevpn-egress.service`의 `IPAddressAllow`가 지금 터널 대역과 맞는지
+- [ ] `homevpn-gateway` 유닛이 enabled이고 active인지. 손으로 `nft flush ruleset`을 했다면 바로 `sudo systemctl restart homevpn-gateway`(4.9)
 - [ ] `BLOCKED_DESTINATIONS`에 게이트웨이 공인 IPv4(/32)가 있는지
 - [ ] 제어 서버 앞단의 출발지별 연결 속도 제한(미정, 6.4)
 
