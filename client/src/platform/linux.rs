@@ -1,4 +1,4 @@
-//! 시스템에 실제로 적용하는 부분: nft, ip, WireGuard netlink, resolv.conf, 터널 검증.
+//! Linux에서 시스템에 실제로 적용하는 부분: nft, ip, WireGuard netlink, resolv.conf, 상태 파일 권한, 터널 검증.
 
 use crate::config::Exit;
 use crate::plan::{
@@ -8,12 +8,37 @@ use crate::plan::{
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use wireguard_uapi::set::{AllowedIp, Device, Peer, WgDeviceF};
 use wireguard_uapi::{DeviceInterface, WgSocket};
 
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// 이 플랫폼에서 명령을 쓸 수 없을 때의 이유. Linux는 모두 지원한다.
+pub const UNSUPPORTED: Option<&str> = None;
+
+/// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
+/// 디렉터리는 0700, 파일은 0600으로 만든다.
+pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    fs::File::open(directory)?.sync_all()
+}
 
 fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Result<String, String> {
     let mut child = Command::new(program)

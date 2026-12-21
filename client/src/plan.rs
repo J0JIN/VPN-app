@@ -1,16 +1,22 @@
-//! 부작용 없는 로직: 상태 전이, 저장 상태, 상태 출력, 차단표와 resolv.conf 내용.
+//! 부작용 없는 로직: 상태 전이, 저장 상태, 상태 출력, 차단표(Linux)와 resolv.conf 내용.
 
 use crate::config::Exit;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
+#[cfg(target_os = "linux")]
 pub const INTERFACE: &str = "hv0";
 /// WireGuard 소켓에 붙이는 표시이자 터널 경로표 번호. wg-quick 기본값(51820)과 겹치지 않게 고른다.
+#[cfg(target_os = "linux")]
 pub const FWMARK: u32 = 18518;
+#[cfg(target_os = "linux")]
 pub const NFT_TABLE: &str = "homevpn";
+#[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_GATEWAY: u32 = 31999;
+#[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_SUPPRESS: u32 = 32000;
+#[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_TUNNEL: u32 = 32001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +142,7 @@ pub fn format_utc(unix_seconds: u64) -> String {
 
 /// 출력 방향 차단표. 루프백, 터널의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP만 허용한다.
 /// 같은 이름의 표가 있으면 한 트랜잭션 안에서 지우고 다시 만들어, 반복 적용해도 규칙이 겹치지 않는다.
+#[cfg(target_os = "linux")]
 pub fn killswitch_ruleset(exit: &Exit) -> String {
     let mut text = String::new();
     writeln!(text, "add table inet {NFT_TABLE}").unwrap();
@@ -235,6 +242,7 @@ mod tests {
         assert!(transition(Blocked, CheckFailed).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn killswitch_allows_only_tunnel_and_gateway() {
         let rules = killswitch_ruleset(&exit());
