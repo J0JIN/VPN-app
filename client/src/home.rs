@@ -214,7 +214,7 @@ fn establish(
     killswitch(home, &peers)?;
     crate::log("후보 교환");
     link.start(&offer, true, &|_| true)?;
-    link.connect(deadline, &STOP)?;
+    link.connect(deadline, &|| STOP.load(Ordering::Relaxed))?;
     // 여기부터 호스트의 경로와 DNS를 바꾼다. 그 사이 disconnect가 왔으면 바꾸지 않고 멈춘다.
     if STOP.load(Ordering::Relaxed) {
         return Err("중단됨".into());
