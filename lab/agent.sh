@@ -167,6 +167,30 @@ check "차단 집계: 막힌 대역으로 간 시도가 nft 카운터에 잡힘"
 check "차단: 터널로 집 공인 IP(203.0.113.20:80, 공유기)" fails in_cli curl -s -m 2 --interface wg0 http://203.0.113.20/
 check "막힌 곳(공유기, lanhost, 관리 포트, 공인 IP)의 접속 기록이 차단 시도 동안 늘지 않음" test "$(lines)" = "$lines_before"
 check "Agent가 STUN으로 얻은 자기 공인 주소(srflx 203.0.113.20)를 막음" test "$(agent_field 's["blocked_public_addresses"] == ["203.0.113.20"]')" = True
+# 집 PC의 포트 하나를 컨테이너로 DNAT한다. 목적지가 바뀐 패킷은 INPUT이 아니라 FORWARD로 간다.
+ip netns add box
+ip -n home link add box0 type veth peer name eth0 netns box
+ip -n home addr add 10.3.0.1/24 dev box0 && ip -n home link set box0 up
+ip -n box addr add 10.3.0.2/24 dev eth0 && ip -n box link set eth0 up && ip -n box route add default via 10.3.0.1
+ip netns exec box python3 lab/exit_servers.py http 8000 $R/box.log & box_pid=$!
+ip netns exec home nft 'add table ip lab_container; add chain ip lab_container pre { type nat hook prerouting priority -100; }; add rule ip lab_container pre fib daddr type local tcp dport 8000 dnat to 10.3.0.2:8000'
+box_open() { ip netns exec lanhost curl -s -m 2 http://10.2.0.2:8000/; }
+check "컨테이너 포트(DNAT): 집 LAN에서는 열려 있음" wait_for 5 box_open
+box_lines=$(wc -l < $R/box.log)
+check "차단: 터널로 컨테이너 포트(터널 주소 10.99.0.2:8000)" fails get http://10.99.0.2:8000/
+check "차단: 터널로 컨테이너 포트(LAN 주소 10.2.0.2:8000)" fails get http://10.2.0.2:8000/
+ip -n cli route add 10.3.0.0/24 dev wg0
+check "차단: 터널로 컨테이너 주소(10.3.0.2:8000)" fails get http://10.3.0.2:8000/
+check "컨테이너의 접속 기록이 차단 시도 동안 늘지 않음" test "$(wc -l < $R/box.log)" = "$box_lines"
+# 판정의 검증: Agent의 전달 차단을 비켜 가면 같은 요청이 컨테이너에 닿아야 한다.
+ip netns exec home nft insert rule inet homevpn_agent forward iifname hvagent0 accept
+check "판정 검증: 전달 차단이 없으면 터널 주소와 LAN 주소 모두 컨테이너에 닿음" sh -c \
+  "ip netns exec cli curl -s -m 2 http://10.99.0.2:8000/ && ip netns exec cli curl -s -m 2 http://10.2.0.2:8000/"
+ip netns exec home nft delete rule inet homevpn_agent forward handle \
+  "$(ip netns exec home nft -a list chain inet homevpn_agent forward | sed -n 's/.*iifname "hvagent0" accept # handle //p')"
+check "규칙을 되돌린 뒤 다시 막힘" fails get http://10.2.0.2:8000/
+kill $box_pid; ip netns exec home nft delete table ip lab_container; ip -n home link del box0
+ip -n cli route del 10.3.0.0/24 dev wg0 2> /dev/null
 # 진단 포트는 터널 주소에만 열려 있고, 그 주소로 오더라도 피어의 터널 주소가 아니면 답하지 않는다.
 ip -n natb route add 10.99.0.0/24 via 10.2.0.2
 check "진단 포트: 집 LAN(lanhost)에서 터널 주소로 보낸 요청에는 답하지 않음" sh -c \
@@ -261,8 +285,16 @@ start_agent
 check "표가 사라진 뒤 다시 시작: WAITING" wait_for 10 agent_state_is WAITING
 
 # ---- 4. 폐기: 확인 간격(2초) 안에 끊는다 ----
-connect_client client3
-check "client3: 다시 양쪽 CONNECTED" both_connected client3
+# 다시 시작한 Agent는 아직 만료되지 않은 이전 세션에 붙는다. 상대는 이미 없어 ICE 검사가 끝나지 않는다.
+# 그때 새로 연결하면 이전 시도의 제한 시간을 기다리지 않고 새 세션으로 옮겨야 한다.
+check "다시 시작 뒤: Agent가 이전 세션에 붙음(아래 판정의 전제)" wait_for 5 agent_state_is CONNECTING
+sleep 1
+switch_from=$(date +%s.%N)
+connect_client client3; rc=$?
+switch_took=$(echo "$(date +%s.%N) - $switch_from" | bc)
+check "client3: 다시 양쪽 CONNECTED" test $rc = 0
+check "client3: 이전 세션의 제한 시간(${TIMEOUT}초)을 기다리지 않고 7초 안에 연결" test "$(echo "$switch_took < 7" | bc)" = 1
+check "Agent: 이전 세션의 ICE 검사를 '상대의 새 연결 시도'로 그만둠" test "$(agent_field 's["last_cut"]["reason"] == "상대의 새 연결 시도" and not s["last_cut"]["connected"]')" = True
 start_ping revoke
 sleep 1
 ip netns exec pub "$PY" -m control.admin --dir $C revoke cli > $R/revoked_at

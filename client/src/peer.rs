@@ -271,13 +271,14 @@ fn establish(
     };
     status.step("ICE 연결성 검사");
     link.start(&offer, controlling, &|_| true)?;
-    link.connect(deadline, &STOP).map_err(|error| {
-        if Instant::now() >= deadline {
-            "timeout".into()
-        } else {
-            error
-        }
-    })?;
+    link.connect(deadline, &|| STOP.load(Ordering::Relaxed))
+        .map_err(|error| {
+            if Instant::now() >= deadline {
+                "timeout".into()
+            } else {
+                error
+            }
+        })?;
     let pair = link.pair().expect("연결되면 선택된 쌍이 있음");
     let describe = |(kind, address): &(String, SocketAddr)| {
         json!([kind, address.ip().to_string(), address.port()])

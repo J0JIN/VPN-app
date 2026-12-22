@@ -613,12 +613,14 @@ impl Attempt<'_> {
             Err(error) => return (error, false),
         }
         report.write();
-        if let Err(error) = link.connect(deadline, &signals::STOP) {
-            let reason = if Instant::now() >= deadline {
-                "timeout: ICE 연결성 검사".to_string()
+        // 상대가 이미 떠난 세션이면 검사는 마감까지 끝나지 않는다. 그 사이 온 새 세션을 놓치지 않게 그만둘 이유를 함께 본다.
+        let leaving = || self.leave_reason(&self.verdict().1);
+        if let Err(error) = link.connect(deadline, &|| leaving().is_some()) {
+            let reason = leaving().unwrap_or(if Instant::now() >= deadline {
+                "timeout: ICE 연결성 검사".into()
             } else {
                 error
-            };
+            });
             return (reason, false);
         }
         let describe = |(kind, address): &(String, SocketAddr)| {
