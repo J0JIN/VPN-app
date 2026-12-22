@@ -134,3 +134,5 @@ Windows 클라이언트(M5)를 앞당겨 M2와 함께 진행한다(사용자 결
 - 2026-12-22 집 직접 연결 ④(7항 설치 준비): Home Agent의 systemd 유닛, 설치·제거 스크립트(10분 자동 되돌림, firewalld), 설정 예시, 설치 문서([home-agent-install.md](home-agent-install.md))를 만들었다. `homevpn agent cleanup`과 `agent check`를 더했고, `make lab-agent`가 SIGKILL 뒤 재시작 복구, 정리, 집 PC의 관리 포트·인터넷·기본 경로·DNS 보존을 판정한다. 유닛 실행과 설치는 sudo가 필요해 사용자와 함께 한다. 8항에 필요한 것(실서버 STUN, 기기 등록, 송신 IP 확인 서버 등)은 [m2-home-results.md](m2-home-results.md)의 ④에 정리했다.
 - 2026-12-22 집 직접 연결 ⑤: Agent의 진단 포트가 STUN으로 얻은 집 주소(srflx)를 돌려준다. Agent 설정의 `egress_check`를 없앴고, 실제 회선 시험에 별도의 송신 IP 확인 서버가 필요 없다.
 - 2026-12-22 STUN 응답기 설치(8항 준비): 서울 서버에 `homevpn-stun`을 설치하고 Lightsail UDP 3478을 열었다(사용자 승인). 인터넷을 거쳐 공인 주소 응답과 출발지별 제한(50개 중 10개 응답)을 확인했다. 결과는 [stun-results.md](stun-results.md). 집 출구는 실제 회선에서 아직 확인하지 않았다. 남은 것: 기기 등록과 쌍 승인, 7항(집 PC 설치), 8항(두 회선 시험).
+- 2026-12-22 실서버 제어 서버 갱신: 서명과 등록을 나눈 관리 명령과 연결 제한의 집합 크기 65536을 반영했다(사용자 승인). 결과는 [control-deploy-results.md](control-deploy-results.md)의 "설치와 코드 갱신".
+- 2026-12-22 CA 키 복사: `ca.key`를 개발 PC로 복사해 해시, 짝, 서명을 확인했다. 서버의 `ca.key`는 아직 지우지 않았다. 결과와 보관 위치는 [ca-offline.md](ca-offline.md).

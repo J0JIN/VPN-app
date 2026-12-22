@@ -363,7 +363,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
 
 **서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`만 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4.
 
-**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. 지금 실서버의 CA 키는 아직 서버 안에 있고, 서버 밖으로 옮기는 일은 사용자와 함께 할 예정이다. 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
+**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. CA 키는 2026-12-22에 개발 PC로 복사했고, 서버의 `ca.key`는 아직 지우지 않았다(삭제는 사용자 승인 대기). 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
 
 | 명령 | 하는 일 |
 |---|---|
