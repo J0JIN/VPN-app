@@ -557,7 +557,7 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 | 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
 | 실서버 STUN | 설치됨(2026-12-22, UDP 3478 개방, 인터넷 경유 응답 확인. [stun-results.md](stun-results.md)) | 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
 | 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
-| 외부 기기의 `reach_check` | 정해지지 않음 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. 권장: 애니캐스트로 운영되는 큰 공용 서비스의 443(사용자 결정) |
+| 외부 기기의 `reach_check` | 정함 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. `<서울 서버>:8443`(제어 서버 포트, 이미 열려 있음) |
 | 외부 기기의 `dns` | 정해지지 않음 | 공용 DNS(집 LAN과 사설 대역은 Agent가 막는다) |
 | 집 PC 설정 값 | - | `wan_interface`(기본 경로의 dev), `interface`와 `listen_port`(겹치지 않게), `tunnel_address`. 이름·주소는 저장소에 적지 않는다 |
 | 외부 기기 | - | Linux 클라이언트(`homes.<이름>`), 집 밖 회선(휴대폰 핫스팟 등) |

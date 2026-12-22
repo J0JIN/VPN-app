@@ -5,7 +5,7 @@
 ## 0. 먼저: SSH가 끊길 때
 
 - SSH 창을 두 개 연다. 하나는 설치용, 하나는 손대지 않는 예비다. 집 PC에 모니터와 키보드가 연결되는지도 미리 본다.
-- **10분 자동 되돌림**: 4-1의 설치 스크립트가 서비스를 켜기 직전에 예약한다. 접속을 잃으면 10분 기다린 뒤 다시 접속한다. 되돌리는 것은 Agent(nft 표, 터널 인터페이스, `ip_forward`)뿐이다. 1~3단계에서 바꾼 것과 firewalld의 `trusted` 등록은 남지만, 이것들은 SSH 규칙을 바꾸지 않는다.
+- **10분 자동 되돌림**: 4-1의 설치 스크립트가 서비스를 켜기 직전에 예약한다. 접속을 잃으면 12분 기다린 뒤 다시 접속한다(타이머 오차가 최대 1분이다). 그동안 패키지 설치나 `systemctl daemon-reload`를 하지 않는다. 10분을 처음부터 다시 셀 수 있다. 되돌리는 것은 Agent(nft 표, 터널 인터페이스, `ip_forward`)뿐이다. 1~3단계에서 바꾼 것과 바이너리, 유닛, 모듈 설정, firewalld의 `trusted` 등록은 남지만, 이것들은 SSH 규칙을 바꾸지 않는다.
 - **집 PC 앞에서 할 수 있는 복구**(콘솔에 로그인한 뒤 차례로, 되면 멈춘다):
   1. `sudo systemctl stop homevpn-agent`
   2. `cd ~/VPN-app-m2-home-direct && sudo bash scripts/install-agent.sh --remove`
@@ -56,13 +56,13 @@ sudo firewall-cmd --get-active-zones; sudo firewall-cmd --zone=trusted --list-al
 **1-3. 컨테이너와 다시 시작 정책**
 
 ```bash
-sudo podman ps --format '{{.Names}} {{.Status}} {{.Ports}}'
-sudo podman inspect $(sudo podman ps -q) --format '{{.Name}} {{.HostConfig.RestartPolicy.Name}}'
+sudo podman ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'
+sudo podman inspect $(sudo podman ps -aq) --format '{{.Name}} {{.HostConfig.RestartPolicy.Name}}'
 ```
 
 - 바뀌는 것: 없음.
-- 기대: 돌고 있는 컨테이너 목록. 4단계 뒤에 같은 목록인지 비교한다.
-- 이상하면: 멈춘 컨테이너가 있으면 설치와 무관한 문제이므로 먼저 해결한다.
+- 기대: 컨테이너 목록과 각각의 다시 시작 정책. 4단계 뒤에 같은 목록인지 비교한다.
+- 이상하면: 돌고 있어야 할 컨테이너가 `Exited`면 설치와 무관한 문제이므로 먼저 해결한다.
 
 **1-4. 설치 전 상태 저장**(sudo 없음)
 
@@ -85,6 +85,16 @@ echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/90-homevpn-ip-forward.co
 - 기대: `net.ipv4.ip_forward = 1` 한 줄.
 - 되돌리기: `sudo rm /etc/sysctl.d/90-homevpn-ip-forward.conf`. `--remove`는 이 파일을 지우지 않는다.
 
+**1-6. 바이너리 빌드**(sudo 없음. 세션이 이 폴더에 `main`의 최신 코드를 동기화하고 빌드해 두었다. 그 뒤 코드가 바뀌었으면 세션이 다시 동기화한 다음 실행한다)
+
+```bash
+(cd ~/VPN-app-m2-home-direct/client && cargo build --release --locked)
+```
+
+- 바뀌는 것: 홈의 빌드 폴더뿐이다.
+- 기대: `Finished`로 시작하는 줄.
+- 이상하면: 설치로 넘어가지 말고 출력을 알려 준다.
+
 ## 2. 키와 등록 (외부 기기가 정해진 뒤)
 
 **2-1. 설정 폴더**
@@ -100,16 +110,17 @@ sudo install -d -m 0700 /etc/homevpn
 **2-2. WireGuard 키**
 
 ```bash
-(umask 077; openssl genpkey -algorithm X25519 -out ~/agent.pem)
-openssl pkey -in ~/agent.pem -outform DER | tail -c 32 | base64 | sudo tee /etc/homevpn/agent.key > /dev/null
-sudo chmod 0600 /etc/homevpn/agent.key
-openssl pkey -in ~/agent.pem -pubout -outform DER | tail -c 32 | base64
+sudo -v &&
+(umask 077; openssl genpkey -algorithm X25519 -out ~/agent.pem) &&
+openssl pkey -in ~/agent.pem -outform DER | tail -c 32 | base64 | sudo tee /etc/homevpn/agent.key > /dev/null &&
+sudo chmod 0600 /etc/homevpn/agent.key &&
+openssl pkey -in ~/agent.pem -pubout -outform DER | tail -c 32 | base64 &&
 shred -u ~/agent.pem
 ```
 
 - 바뀌는 것: `/etc/homevpn/agent.key`가 생긴다.
 - 기대: `=`로 끝나는 44자 한 줄. 이것이 공개키이고, 알려 줘도 되는 값이다.
-- 이상하면: 다시 실행하면 새 키로 바뀐다. 등록한 뒤에는 다시 실행하지 않는다.
+- 이상하면: 공개키가 나오지 않으면 중간에 실패한 것이다. 처음부터 다시 실행한다(새 키로 바뀐다). 등록한 뒤에는 다시 실행하지 않는다. 등록한 공개키는 고칠 수 없어 새 이름으로 다시 등록해야 한다.
 
 **2-3. 제어 서버용 키와 CSR**
 
@@ -123,7 +134,7 @@ sudo openssl pkey -in /etc/homevpn/agent-control.key -pubout -outform DER | sha2
 - 기대: `CERTIFICATE REQUEST` 블록과 64자 지문. 이 둘과 2-2의 공개키를 관리자(마스터 세션)에게 준다. `.key` 파일은 주지 않는다.
 - 이상하면: 등록 전에는 다시 실행해도 된다.
 
-**2-4. 등록**: 관리자가 [ca-offline.md](ca-offline.md)의 "기기 등록"대로 두 기기를 서명·등록하고 쌍을 승인한다. 집 PC용 인증서와 `ca.pem`을 홈에 받는다.
+**2-4. 외부 기기와 등록**: 외부 기기에서도 2-1~2-3과 같은 방법으로 WireGuard 키와 CSR을 만든다(파일 이름과 설정은 [usage.md](usage.md)의 "설정 파일" 중 `homes`). 그다음 관리자가 [ca-offline.md](ca-offline.md)의 "기기 등록"대로 두 기기를 서명·등록하고 쌍을 승인한다. 집 PC용 인증서와 `ca.pem`을 홈에 받는다.
 
 **2-5. 인증서 넣기**
 
@@ -182,44 +193,49 @@ sudo ss -tulpn | grep -E ':(51821|18080) '
 
 ## 4. 설치 (여기서부터 10분)
 
+시간은 4-1부터 센다. 10분이 지나면 Agent가 멈춘다. 그때는 `systemctl start`로 켜지 말고 4-1을 다시 실행한다. `start`로 켜면 되돌림 예약이 없다. 4-1을 다시 실행하면 10분이 새로 걸린다.
+
 **4-1. 설치와 시작**
 
 ```bash
+cd ~/VPN-app-m2-home-direct
 sudo bash scripts/install-agent.sh
 ```
 
 - 바뀌는 것: `/usr/local/bin/homevpn`, systemd 유닛, wireguard 모듈 자동 적재, firewalld `trusted`에 `hvagent0`, 10분 되돌림 예약, 서비스 시작.
 - 기대: `firewalld: hvagent0를 trusted 영역에 넣음`, `10분 뒤 Agent를 멈춘다. ...`, 마지막 줄 `active`.
-- 이상하면: `sudo systemctl stop homevpn-agent`로 멈추고 `sudo journalctl -u homevpn-agent -n 50 --no-pager`를 알려 준다.
+- 이상하면: `sudo systemctl stop homevpn-agent`로 멈추고 `sudo journalctl -u homevpn-agent -n 50 --no-pager`를 알려 준다. 고친 뒤에는 `sudo systemctl reset-failed homevpn-agent`를 하고 4-1을 다시 실행한다. `was already loaded`로 실패하면 되돌림이 실행 중인 것이니 30초 뒤 다시 한다.
 
 **4-2. 새 SSH 창으로 접속**
 
 - 기대: 새 접속이 된다.
-- 이상하면: 살아 있는 창에서 `sudo systemctl stop homevpn-agent`. 살아 있는 창도 없으면 10분 기다린다.
+- 이상하면: 살아 있는 창에서 `sudo systemctl stop homevpn-agent`. 살아 있는 창도 없으면 12분 기다린다.
 
 **4-3. 되돌림 예약과 상태**
 
 ```bash
 systemctl list-timers homevpn-agent-revert.timer --no-pager
-sudo cat /var/lib/homevpn-agent/status.json
+sudo cat /var/lib/homevpn-agent/status.json; date +%s
 sudo journalctl -u homevpn-agent -n 30 --no-pager
-sudo ausearch -m avc -ts recent | grep -iE 'homevpn|nft'
+sudo ausearch -m avc -ts recent | grep -iE 'homevpn|comm="(nft|ip)"'
 ```
 
 - 바뀌는 것: 없음.
-- 기대: 타이머 하나, `"state": "WAITING"`, 로그에 오류 없음, 마지막 명령은 출력 없음.
-- 이상하면: `BLOCKED`의 `reason`이 `pair_not_approved`면 2-4의 쌍 승인을 본다. `Operation not permitted`나 SELinux 거부가 있으면 멈추고 알려 준다. 이 유닛은 실제 기기에서 처음 도는 것이다.
+- 기대: 타이머 하나, `"state": "WAITING"`, `last_check_unix`가 `date` 값과 몇 초 차이, `last_check_error`가 `null`, 로그에 오류 없음. 마지막 명령은 출력이 없거나 `<no matches>`.
+- 주의: 시작 뒤 60초까지는 제어 서버에 닿지 않아도 `WAITING`이다. `last_check_unix`가 `null`이면 아직 닿지 않은 것이다.
+- 이상하면: `BLOCKED`의 `reason`이 `pair_not_approved`면 2-4의 쌍 승인을, `unregistered_device`면 집 PC 등록을, `상대 공개키가 등록값과 다름`이면 3-1의 `peer_public_key`를, `제어 서버 확인 실패`면 `control_server` 주소와 인증서를 본다. `Operation not permitted`나 SELinux 거부가 있으면 멈추고 알려 준다. 이 유닛은 실제 기기에서 처음 도는 것이다.
 
 **4-4. 설치 전과 비교**
 
 ```bash
 (ip route show default; ip -4 rule; cat /etc/resolv.conf; sysctl net.ipv4.ip_forward) | diff ~/homevpn-before.txt - && echo 같음
 sudo nft list table inet homevpn_agent | grep hook
-sudo podman ps --format '{{.Names}} {{.Status}}'
+sudo firewall-cmd --get-zone-of-interface=hvagent0
+sudo podman ps -a --format '{{.Names}} {{.Status}}'
 ```
 
 - 바뀌는 것: 없음.
-- 기대: `같음`, filter 체인 둘이 `policy accept`, 컨테이너 목록이 1-3과 같다. 다른 기기에서 집 PC의 웹 서비스도 열어 본다.
+- 기대: `같음`, filter 체인 둘이 `policy accept`, `trusted`, 컨테이너 목록이 1-3과 같다. 다른 기기에서 집 PC의 웹 서비스도 열어 본다.
 - 이상하면: `sudo systemctl stop homevpn-agent` 뒤 다시 비교한다.
 
 **4-5. 강제 종료 뒤 복구**
@@ -237,36 +253,42 @@ sudo systemctl kill -s KILL homevpn-agent; sleep 10; systemctl is-active homevpn
 ```bash
 sudo systemctl stop homevpn-agent
 sudo nft list table inet homevpn_agent; ip link show hvagent0; sysctl net.ipv4.ip_forward
-sudo systemctl start homevpn-agent
+systemctl is-active --quiet homevpn-agent-revert.timer && sudo systemctl start homevpn-agent || echo '예약이 없거나 시작 실패: 4-1부터 다시'
+sleep 5; systemctl is-active homevpn-agent
 ```
 
-- 바뀌는 것: Agent를 껐다 켠다. 되돌림 예약은 그대로다.
-- 기대: 표와 인터페이스는 없다는 오류, `ip_forward = 1`(1-5로 고정한 값).
+- 바뀌는 것: Agent를 껐다 켠다. 되돌림 예약이 남아 있을 때만 켠다. 남은 시간은 4-1부터 센 그대로다.
+- 기대: 표와 인터페이스는 없다는 오류, `ip_forward = 1`(Agent를 켜기 전 값), 마지막 줄 `active`.
 - 이상하면: 표나 인터페이스가 남으면 [home-agent-install.md](home-agent-install.md) 6장 "손으로 정리".
 
 ## 5. 확정 또는 제거
 
-**5-1. 확정**(4단계가 모두 기대대로일 때만. 10분이 지나 멈췄으면 4-1부터 다시)
+**5-1. 확정**(4단계가 모두 기대대로일 때만. `systemctl list-timers homevpn-agent-revert.timer`의 남은 시간이 2분 아래거나 이미 멈췄으면 4-1을 다시 실행해 10분을 새로 얻는다)
 
 ```bash
+cd ~/VPN-app-m2-home-direct
 sudo bash scripts/install-agent.sh --confirm
+sleep 20; systemctl is-active homevpn-agent; systemctl is-enabled homevpn-agent; systemctl list-timers homevpn-agent-revert.timer --no-pager
 ```
 
 - 바뀌는 것: 되돌림 예약을 취소하고, 부팅 때 자동 시작을 켠다.
-- 기대: `되돌림을 취소하고 자동 시작을 켰다.`
-- 되돌리기: `sudo systemctl disable --now homevpn-agent`.
+- 기대: `되돌림을 취소하고 자동 시작을 켰다.`, `active`, `enabled`, 타이머 0개.
+- 이상하면: `inactive`면 확정과 되돌림이 겹쳐 Agent는 꺼지고 자동 시작만 켜진 것이다. 4-1부터 다시 한다.
+- 되돌리기: `sudo systemctl disable --now homevpn-agent`. Agent를 멈추고 자동 시작만 끈다. firewalld `trusted`의 `hvagent0`, `/etc/modules-load.d/homevpn.conf`, `/usr/local/bin/homevpn`, 유닛 파일은 남는다. 모두 지우려면 5-2.
 
 재부팅 시험은 컨테이너를 다시 켜는 방법을 확인한 뒤 따로 한다.
 
 **5-2. 제거**
 
 ```bash
+cd ~/VPN-app-m2-home-direct
 sudo bash scripts/install-agent.sh --remove
 ```
 
 - 바뀌는 것: 서비스, 유닛, 바이너리, 모듈 설정, firewalld 등록, 상태 폴더를 지운다. `/etc/homevpn`과 1-5의 파일은 남는다.
 - 기대: `제거함. ...`
 - 이상하면: `정리가 끝나지 않음`이 나오면 "손으로 정리" 뒤 다시 실행한다.
+- 완전히 그만 쓸 때는 관리자가 제어 서버에서 이 기기를 `revoke`한다. 폐기한 이름은 다시 쓸 수 없다.
 
 ## 외부 기기: 집 밖 회선 시험을 무엇으로 할까
 
@@ -282,8 +304,23 @@ sudo bash scripts/install-agent.sh --remove
 | D. Windows판의 집 연결을 기다림 | 개발 | 최종 사용 형태 | 아직 시작하지 않았다 |
 
 - 권장 순서: A로 먼저 해 보고, ICE 연결성 검사에서 실패하면 노트북이 있을 때 B로 다시 해 원인을 가린다. 둘 다 실패하면 M3(중계)로 넘긴다.
-- A에서 PC가 정말 테더링으로 나가는지 먼저 본다. VM에서 본 공인 IP가 집 공인 IP와 달라야 한다. 유선이 우선 경로로 남으면 시험 동안 랜선을 뺀다. 그동안 이 PC에서 집 PC로 SSH가 되지 않으므로, Agent 상태는 시험 뒤에 읽거나 집 PC 앞에서 본다.
 - 빌드한 바이너리는 glibc 2.34 이상이 필요하다(확인함). Debian 12는 2.36이라 맞을 것으로 본다(실행하지 않음).
+
+### A에서 테더링으로 나가는지 확인하는 순서
+
+공인 IP가 집과 다르다는 것만으로는 부족하다. PC에 VPN이 켜져 있으면 유선으로 나가도 다르게 보이고, 목적지마다 경로가 다를 수도 있다. `connect` 전에 차례로 본다.
+
+1. 랜선이 꽂힌 상태에서 VPN을 모두 끄고, PC에서 `curl.exe -4 https://checkip.amazonaws.com`으로 집 공인 IP를 적어 둔다.
+2. 휴대폰의 Wi-Fi를 끄고 USB 테더링을 켠다. 휴대폰이 집 Wi-Fi에 붙어 있으면 테더링이 집 회선으로 나갈 수 있다. **PC의 랜선을 뺀다.** 그동안 이 PC에서 집 PC로 SSH가 되지 않는다.
+3. PC의 PowerShell에서 실제 상대로 가는 경로를 본다. 세 줄 모두 테더링 어댑터여야 한다. VPN 어댑터가 나오면 그 프로그램을 끝내고 다시 본다.
+
+   ```powershell
+   '<서울 서버>','<집 공인 IP>','1.1.1.1' | % { Find-NetRoute -RemoteIPAddress $_ | Where-Object NextHop | Select-Object InterfaceAlias,NextHop }
+   ```
+
+4. VM에서 `wget -4qO- https://checkip.amazonaws.com`. 1번의 집 공인 IP와 달라야 한다. 휴대폰 브라우저에서 본 주소와 같거나 같은 통신사의 주소인지도 본다.
+5. `connect`한다. 확인은 연결 중 VM의 `status --json`으로 한다.
+6. 끝나면 랜선을 다시 꽂고 집 PC의 `/var/lib/homevpn-agent/status.json`에서 `pair`의 `remote`가 통신사 주소인지 본다. 실제 UDP 경로의 증거다. 다음 연결을 시도하기 전까지 남는다.
 
 ### 외부 기기 키가 정해지기 전에 설치해도 되나
 
