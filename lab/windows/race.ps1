@@ -48,7 +48,7 @@ Measure-Race $Old 100
 "  대조에서 재현됨: $($broken -gt 0)"
 '새 빌드'
 Measure-Race $New 100
-Check '새 빌드는 어긋남 0번' ($broken -eq 0) "$broken/100"
+Check '새 빌드는 어긋남 0번(중간에 멈춘 것과 거부가 있어야 유효함)' ($broken -eq 0 -and $held -gt 0 -and $refused -gt 0) "$broken/100"
 
 '== 일반 권한 프로세스의 이름 선점'
 $Open = 'C:\Users\Public\hvsquat'
@@ -108,6 +108,38 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object Com
 Start-Sleep 1
 Unregister-ScheduledTask hv-squat -Confirm:$false
 Remove-Item -Recurse -Force $Open
+
+"== 소유권 이벤트의 권한"
+# 예약 작업은 SYSTEM으로 돈다. 관리자도 해제를 요청할 수 있도록 두 계정 모두 전체 권한이어야 한다
+Add-Type -Namespace N -Name Own -MemberDefinition @"
+[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateBoundaryDescriptor(string n, uint f);
+[DllImport("kernel32", SetLastError=true)] public static extern bool AddSIDToBoundaryDescriptor(ref IntPtr b, byte[] s);
+[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr OpenPrivateNamespace(IntPtr b, string p);
+[DllImport("kernel32")] public static extern bool ClosePrivateNamespace(IntPtr h, uint f);
+[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr OpenEvent(uint a, bool i, string n);
+[DllImport("advapi32", SetLastError=true)] public static extern bool GetKernelObjectSecurity(IntPtr h, uint i, byte[] d, int l, out int n);
+"@
+[IO.File]::WriteAllText("$Data\throwaway.key", [Convert]::ToBase64String([byte[]](1..32 | ForEach-Object { Get-Random -Maximum 256 })))
+New-Config "$Data\own.json" "$Data\throwaway.key"   # 등록되지 않은 키라 핸드셰이크를 기다리는 동안 소유권을 쥐고 있다
+$env:HOMEVPN_CONFIG = "$Data\own.json"
+$holder = Start-Process $Exe 'connect seoul' -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\own.txt"
+Start-Sleep 3
+$sid = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+$bytes = New-Object byte[] $sid.BinaryLength
+$sid.GetBinaryForm($bytes, 0)
+$boundary = [N.Own]::CreateBoundaryDescriptor('HomeVPN', 0)
+[void][N.Own]::AddSIDToBoundaryDescriptor([ref]$boundary, $bytes)
+$namespace = [N.Own]::OpenPrivateNamespace($boundary, 'HomeVPN')
+$event = [N.Own]::OpenEvent(0x20000, $false, 'HomeVPN\disconnect')
+$descriptor = New-Object byte[] 1024
+$size = 0
+$read = [N.Own]::GetKernelObjectSecurity($event, 4, $descriptor, 1024, [ref]$size)
+[void][N.Own]::ClosePrivateNamespace($namespace, 0)
+$entries = if ($read) { (New-Object Security.AccessControl.RawSecurityDescriptor $descriptor, 0).DiscretionaryAcl | ForEach-Object { '{0}={1:x}' -f $_.SecurityIdentifier, $_.AccessMask } }
+Check '이벤트: SYSTEM과 관리자만, 모두 전체 권한' ((@($entries) | Sort-Object) -join ' ' -eq 'S-1-5-18=1f0003 S-1-5-32-544=1f0003') "$entries"
+Invoke-HomeVpn "$Data\own.json" disconnect
+Check '해제됨' ($code -eq 0 -and $holder.HasExited)
+Remove-Item "$Data\throwaway.key"
 
 '== 기본 설정 경로'
 "  폴더 권한: $((Get-Acl $Data).Owner); $(((Get-Acl $Data).Access | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" }) -join '; ')"

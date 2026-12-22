@@ -13,7 +13,11 @@ Check-Blocked '9 평문 막힘'
 Stop-Capture w3-reboot
 Invoke-HomeVpn $Good disconnect
 Check '9 disconnect: 종료 코드 0, 필터 0개' ($code -eq 0 -and (Get-OwnFilterCount) -eq 0)
-Compare-NetState '9 기준과 같음' (Get-Content "$Local\net-before-w3.txt" -Encoding utf8)
+$before = Get-Content "$Local\net-before-w3.txt" -Encoding utf8
+Compare-NetState '9 기준과 같음' $before
+"  어댑터를 껐다 켜기 전 IPv6 차이: $(@(Get-NetDifference $before | Where-Object { Test-Advertised $_ }).Count)개"
+Get-NetAdapter -Physical | Where-Object Status -EQ Up | Restart-NetAdapter
+Wait-SameNetState '9 어댑터를 껐다 켜면 IPv6까지 기준과 같음' $before 60
 $plain = Test-Plain
 Check '9 HTTP, DNS, ping이 다시 됨' ($plain.http -and $plain.dns -and $plain.ping) (Format-Plain $plain)
 "합계: 실패 $failed"

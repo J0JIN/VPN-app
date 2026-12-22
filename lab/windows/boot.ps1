@@ -61,6 +61,7 @@ switch ($Step) {
     }
 }
 "합계: 실패 $failed"
+"exit=$failed" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii   # 재부팅하면 runner가 종료 코드를 남기지 못한다
 if ($Step -in 0, 2, 4, 6) { Restart-Computer -Force; Start-Sleep 600 }
 if ($Step -in 1, 3, 5) { Stop-Computer -Force; Start-Sleep 600 }
 exit $failed

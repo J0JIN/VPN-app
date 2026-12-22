@@ -432,7 +432,7 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect"
                 .into()
         } else {
-            "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into()
+            "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED). 계속되면 disconnect 뒤 다시 connect".into()
         });
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();

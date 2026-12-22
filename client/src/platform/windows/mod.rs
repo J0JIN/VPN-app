@@ -23,7 +23,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
     WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{CreateWellKnownSid, WinBuiltinAdministratorsSid};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_ATTRIBUTES,
+};
 use windows_sys::Win32::System::Threading::{
     AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW, CreateEventW,
     CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenEventW, OpenPrivateNamespaceW, SetEvent,
@@ -36,6 +41,8 @@ const ADAPTER_GUID: GUID = GUID::from_u128(0x189dd6bb_52a1_4bd9_b013_efa1e822bab
 /// 관리자 SID를 경계로 둔 private namespace. 일반 사용자는 이 이름을 먼저 만들거나 열 수 없다.
 const NAMESPACE: &str = "HomeVPN";
 const DISCONNECT_EVENT: &str = "HomeVPN\\disconnect";
+/// SYSTEM과 관리자만 모든 권한. 기본 권한으로 두면 SYSTEM이 만든 것을 관리자가 끝내지 못한다.
+const ADMIN_ONLY: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 /// 터널과 그 허용 필터. 필드는 적힌 순서로 놓이므로 허용이 먼저 사라진다.
 struct Tunnel {
@@ -114,10 +121,32 @@ fn with_boundary(
     }
 }
 
+/// ADMIN_ONLY로 만든 보안 속성. 프로세스가 곧 끝나므로 풀지 않는다(disconnect가 기다리며 되풀이해도 한 번에 수십 바이트다).
+fn admin_only() -> Result<SECURITY_ATTRIBUTES, String> {
+    let mut descriptor = std::ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(ADMIN_ONLY).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(os_error("보안 설명자 만들기", last_error()));
+    }
+    Ok(SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    })
+}
+
 /// 소유권을 얻으면 true, 다른 homevpn이 쥐고 있으면 false.
 fn claim() -> Result<bool, String> {
+    let security = admin_only()?;
     let namespace = with_boundary(|boundary| unsafe {
-        CreatePrivateNamespaceW(std::ptr::null(), boundary, wide(NAMESPACE).as_ptr())
+        CreatePrivateNamespaceW(&security, boundary, wide(NAMESPACE).as_ptr())
     })?;
     // 핸들은 프로세스가 끝날 때 닫힌다.
     match namespace {
@@ -125,7 +154,7 @@ fn claim() -> Result<bool, String> {
         Err(error) if is_code(&error, &[ERROR_ALREADY_EXISTS]) => return Ok(false),
         Err(error) => return Err(os_error("CreatePrivateNamespaceW", error)),
     }
-    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(DISCONNECT_EVENT).as_ptr()) };
+    let event = unsafe { CreateEventW(&security, 1, 0, wide(DISCONNECT_EVENT).as_ptr()) };
     if event.is_null() {
         return Err(os_error("CreateEventW", last_error()));
     }
@@ -252,22 +281,35 @@ pub fn hold_until_disconnect() -> Result<(), String> {
     Ok(())
 }
 
+/// with_holder 안에서만 부른다. 소유자가 아직 이벤트를 만들기 전이거나 막 끝났으면 이벤트가 없다. 다음 차례에 다시 본다.
+fn request_disconnect() -> Result<(), String> {
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(DISCONNECT_EVENT).as_ptr()) };
+    if event.is_null() {
+        let error = last_error();
+        if is_code(&error, &[ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]) {
+            return Ok(());
+        }
+        return Err(os_error("OpenEventW", error));
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+        return Err(os_error("SetEvent", last_error()));
+    }
+    Ok(())
+}
+
 /// 터널을 유지하는 connect 프로세스에 끝내라고 알리고, 끝나면 소유권을 넘겨받는다. 그 뒤로 이 프로세스가 끝날 때까지
 /// 새 connect는 거부되므로 정리하는 동안 새 차단표를 지우는 일이 없다. 끝나지 않으면 실패해 차단표를 남긴다.
 /// 연결 중인 connect는 검증을 마친 뒤에야 끝나므로 `timeout`은 연결 제한 시간보다 길어야 한다.
 pub fn stop_holder(timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while !claim()? {
-        // 소유자가 아직 이벤트를 만들기 전이거나 막 끝났으면 열리지 않는다. 다음 차례에 다시 본다.
-        with_holder(|| unsafe {
-            let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide(DISCONNECT_EVENT).as_ptr());
-            if !event.is_null() {
-                SetEvent(event);
-                drop(OwnedHandle::from_raw_handle(event));
-            }
-        })?;
+        with_holder(request_disconnect)?.transpose()?;
         if Instant::now() >= deadline {
-            return Err("터널을 유지하는 connect 프로세스가 끝나지 않음(차단표는 유지)".into());
+            return Err(
+                "터널을 유지하는 connect 프로세스가 끝나지 않음(차단표는 유지). 해제 요청은 전달했으니 잠시 뒤 다시 homevpn disconnect"
+                    .into(),
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }

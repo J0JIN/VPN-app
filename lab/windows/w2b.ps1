@@ -40,6 +40,7 @@ Remove-NetFirewallRule -Name hv-other
 Compare-NetState '8 복구 뒤 연결 전과 같음' $before
 $plain = Test-Plain
 Check '8 복구 뒤 HTTP, DNS, ping이 됨' ($plain.http -and $plain.dns -and $plain.ping) (Format-Plain $plain)
+Wait-SameNetState '8 라우터 광고를 받은 뒤에는 IPv6까지 연결 전과 같음' $before 600
 Invoke-HomeVpn $Config status, --json
 Check '8 status: DISCONNECTED' ($output -match '"state":\s*"DISCONNECTED"')
 "합계: 실패 $failed"

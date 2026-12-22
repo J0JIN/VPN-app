@@ -310,7 +310,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 `error`가 아래 문구이고 `killswitch_active`가 `false`이면, 상태 파일은 연결을 말하지만 앱의 차단표가 없다.
 
 ```
-차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
+차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
 ```
 
 - 원인: 재부팅(nft 표는 재부팅하면 사라지지만 상태 파일과 바뀐 `resolv.conf`는 디스크에 남는다), 다른 프로그램의 `nft flush ruleset`, 또는 `connect` 중 차단표 적용 실패.
@@ -341,18 +341,30 @@ nft delete table inet homevpn
 
 가상 머신에서만 확인한 시험판이다. 클라우드 출구만 되고 집 출구는 아직 안 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
 
-**준비(관리자 PowerShell).** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻을 수 있다. `C:\ProgramData` 아래에는 일반 사용자도 폴더를 만들 수 있으므로, `HomeVPN` 폴더가 이미 있으면 누가 만들었는지 먼저 확인한다. 앱은 폴더 권한을 검사하지 않는다.
+**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 앱은 폴더 권한을 검사하지 않는다.
 
-```
-cd client; cargo build --release --locked    # client 폴더에서 해야 C 런타임이 정적으로 링크된다
-mkdir 'C:\Program Files\HomeVPN', C:\ProgramData\HomeVPN
-copy <빌드 폴더>\release\homevpn.exe 'C:\Program Files\HomeVPN\'
-powershell -ExecutionPolicy Bypass -File ..\scripts\fetch-wireguard-nt.ps1 -Destination 'C:\Program Files\HomeVPN'
-icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544
-icacls C:\ProgramData\HomeVPN /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
-```
+1. 일반 창에서 빌드한다. `client` 폴더 안에서 해야 C 런타임이 정적으로 링크된다.
 
-설정 파일, 개인키, `state_dir`을 모두 `C:\ProgramData\HomeVPN` 아래에 둔다.
+   ```
+   cd client; cargo build --release --locked
+   ```
+
+2. 관리자 PowerShell에서 폴더를 새로 만든다. `C:\ProgramData` 아래에는 일반 사용자도 폴더를 만들 수 있으므로, 이미 있으면 멈추고 내용을 본 뒤 이름을 바꾸거나 지운다. 있는 폴더에 `icacls`만 실행하면 먼저 들어 있던 권한이 남는다.
+
+   ```
+   if (Test-Path C:\ProgramData\HomeVPN) { throw '이미 있음' }
+   mkdir C:\ProgramData\HomeVPN
+   icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544
+   icacls C:\ProgramData\HomeVPN /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   mkdir 'C:\Program Files\HomeVPN'
+   copy <빌드 폴더>\release\homevpn.exe 'C:\Program Files\HomeVPN\'
+   powershell -ExecutionPolicy Bypass -File scripts\fetch-wireguard-nt.ps1 -Destination 'C:\Program Files\HomeVPN'
+   powershell -ExecutionPolicy Bypass -File lab\windows\keygen.ps1
+   ```
+
+   마지막 줄은 개인키를 `C:\ProgramData\HomeVPN\private.key`에 만들고 공개키만 출력한다. 그 공개키를 게이트웨이에 등록한다.
+3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다. 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
+4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다.
 
 **다른 점**
 
@@ -364,6 +376,8 @@ icacls C:\ProgramData\HomeVPN /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-
 **보호를 확인하지 못한 것**
 
 - **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
+- 시험은 SYSTEM 계정의 예약 작업으로 했다. 사용자가 관리자 창에서 직접 실행하는 것은 아직 확인하지 못했다.
+- 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
 - CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
 ## 집 PC의 Home Agent

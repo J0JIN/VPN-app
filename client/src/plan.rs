@@ -79,7 +79,7 @@ pub struct Status {
 }
 
 pub const UNPROTECTED: &str =
-    "차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
+    "차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
 
 /// 측정하지 않은 품질 값(RTT, 지터, 손실률, 중계 사용량)은 빈 값으로 둔다.
 pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: bool) -> Status {

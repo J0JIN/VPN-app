@@ -40,13 +40,27 @@ function Get-NetState { # 연결 전과 비교할 경로, 주소, DNS, 어댑터
     $lines += Get-NetAdapter -IncludeHidden | ForEach-Object { "adapter $($_.Name) $($_.Status)" }
     $lines | Sort-Object -Unique
 }
+function Get-NetDifference($Before, $After = (Get-NetState)) { @(Compare-Object $Before $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
+function Test-Advertised([string]$Line) { # 라우터 광고로 생기는 IPv6만: 링크 로컬 라우터로 가는 기본 경로, 바깥 NIC의 /64와 자기 주소, 바깥 NIC의 IPv6 DNS
+    $Line -notmatch 'HomeVPN' -and $Line -match '^(=>|<=) (route ::/0 fe80::\S+ |route [23fF][0-9a-dA-D][0-9a-fA-F]{2}:\S*/(64|128) :: |dns .+ 23 )'
+}
 function Compare-NetState([string]$Name, $Before) {
-    $difference = @(Compare-Object $Before (Get-NetState) | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
-    # 라우터 광고로 생기는 IPv6 주소와 DNS. 차단한 채 부팅하면 라우터 요청이 막혀 다음 광고 때까지 늦게 돌아온다(docs/m5-results.md)
-    $advertised = @($difference | Where-Object { $_ -match '^\S+ (route (::/0|[23fF][0-9a-dA-D]\w*:)|dns .* 23 )' -and $_ -notmatch 'HomeVPN' })
-    $difference = @($difference | Where-Object { $_ -notin $advertised })
-    Check $Name ($difference.Count -eq 0) ($difference -join '; ')
-    if ($advertised) { "    참고: 라우터 광고에 따라 바뀐 IPv6: $($advertised -join '; ')" }
+    # 차단한 채 부팅하면 라우터 요청이 막혀 IPv6 주소가 다음 광고 때까지 늦게 돌아온다(docs/m5-results.md). 그 밖의 차이는 모두 실패다
+    $difference = @(Get-NetDifference $Before)
+    $other = @($difference | Where-Object { -not (Test-Advertised $_) })
+    Check $Name ($other.Count -eq 0) ($other -join '; ')
+    if ($difference.Count -gt $other.Count) { "    참고: 라우터 광고로 생기는 IPv6 차이 $($difference.Count - $other.Count)개" }
+}
+function Wait-SameNetState([string]$Name, $Before, [int]$Seconds) { # IPv6까지 완전히 같아질 때까지
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do { Start-Sleep 2; $difference = @(Get-NetDifference $Before) } while ($difference.Count -and $watch.Elapsed.TotalSeconds -lt $Seconds)
+    Check $Name ($difference.Count -eq 0) "$([int]$watch.Elapsed.TotalSeconds)초 $($difference -join '; ')"
+}
+function Wait-Advertisement { # 기준에 라우터 광고로 받은 IPv6 주소가 들어 있게 한다
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Get-NetIPAddress -AddressFamily IPv6 -PrefixOrigin RouterAdvertisement -AddressState Preferred -ErrorAction SilentlyContinue) -and $watch.Elapsed.TotalSeconds -lt 480) { Start-Sleep 2 }
+    Start-Sleep 3
+    Check '기준에 IPv6 주소가 있음' ([bool](Get-NetIPAddress -AddressFamily IPv6 -PrefixOrigin RouterAdvertisement -ErrorAction SilentlyContinue)) "$([int]$watch.Elapsed.TotalSeconds)초"
 }
 function Test-Http { & curl.exe -4 -s -o NUL -m 3 http://1.1.1.1/; $LASTEXITCODE -eq 0 }
 function Test-Http6 { & curl.exe -6 -s -o NUL -m 3 'http://[2606:4700:4700::1111]/'; $LASTEXITCODE -eq 0 }

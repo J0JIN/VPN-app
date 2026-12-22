@@ -21,13 +21,15 @@ try {
 
     Expand-Archive -LiteralPath $zip -DestinationPath $work
     $dll = Join-Path $work 'wireguard-nt\bin\amd64\wireguard.dll'
-    $signature = Get-AuthenticodeSignature -LiteralPath $dll
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    # 임시 폴더는 일반 권한 프로세스도 바꿀 수 있으므로, 둘 자리에 복사한 것의 서명을 확인한다.
+    $target = Join-Path $Destination 'wireguard.dll'
+    Copy-Item -LiteralPath $dll -Destination $target -Force
+    $signature = Get-AuthenticodeSignature -LiteralPath $target
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike $ExpectedSigner) {
+        Remove-Item -LiteralPath $target -Force
         throw "wireguard.dll 서명 확인 실패: $($signature.Status) $($signature.SignerCertificate.Subject)"
     }
-
-    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    Copy-Item -LiteralPath $dll -Destination (Join-Path $Destination 'wireguard.dll') -Force
     Copy-Item -LiteralPath (Join-Path $work 'wireguard-nt\LICENSE.txt') -Destination (Join-Path $Destination 'wireguard-nt-LICENSE.txt') -Force
     "wireguard.dll(1.1, amd64, 서명 확인)을 $Destination 에 둠"
 } finally {

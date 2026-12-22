@@ -5,6 +5,7 @@ $Good = "$Data\w3.json"
 New-Config $Good $Key
 $WrongKey = [Convert]::ToBase64String([byte[]](1..32 | ForEach-Object { Get-Random -Maximum 256 }))
 Invoke-HomeVpn $Good disconnect
+Wait-Advertisement
 $before = Get-NetState
 $before | Set-Content "$Local\net-before-w3.txt" -Encoding utf8
 
@@ -162,4 +163,5 @@ Start-Connect $Good
 Wait-Connect
 Check-Connected '9 재부팅 전'
 "합계: 실패 $failed. 재부팅"
+"exit=$failed" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii   # 재부팅하면 runner가 종료 코드를 남기지 못한다
 Restart-Computer -Force   # 연결 프로세스가 출력 파이프를 물려받아 runner는 이 작업이 끝난 것을 알 수 없다

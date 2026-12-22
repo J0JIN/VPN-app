@@ -5,7 +5,23 @@ New-Config $Config "$Data\no-such.key"   # 개인키가 없으면 차단표만 �
 Invoke-HomeVpn $Config disconnect
 
 '== 1. 연결 전 기준'
+Wait-Advertisement
 $before = Get-NetState
+'== 비교 판정 확인: 일부러 남긴 차이를 실패로 세는지'
+$nic = (Get-NetAdapter -Physical | Where-Object Status -EQ Up | Select-Object -First 1).Name
+foreach ($line in "=> route 192.0.2.0/24 10.0.2.2 $nic 256", "<= dns $nic 2 192.168.0.1", '=> adapter HomeVPN Up', '=> route 0.0.0.0/1 0.0.0.0 HomeVPN 0', '=> route fd00:1::/64 :: HomeVPN 256',
+    '=> dns HomeVPN 2 1.1.1.1', '=> dns HomeVPN 23 fd00::1', "=> route ::/1 fe80::2 $nic 256", "=> route ::/0 2001:db8::1 $nic 256", "=> route 2001:db8::/48 :: $nic 256") {
+    Check "비교: 실패로 셈 [$line]" (-not (Test-Advertised $line))
+}
+foreach ($line in "<= route ::/0 fe80::2 $nic 256", "=> route fd17:625c:f037:2::/64 :: $nic 256", "=> dns $nic 23 fd17:625c:f037:2::3") { Check "비교: 참고로 셈 [$line]" (Test-Advertised $line) }
+New-NetRoute -DestinationPrefix 192.0.2.0/24 -InterfaceAlias $nic -NextHop 10.0.2.2 -PolicyStore ActiveStore | Out-Null
+$failedBefore = $failed
+Compare-NetState '(실패해야 맞음) 실제로 남긴 IPv4 경로' $before
+$caught = $failed -eq $failedBefore + 1
+$failed = $failedBefore
+Check '비교: 실제로 남긴 IPv4 경로를 실패로 잡음' $caught
+Remove-NetRoute -DestinationPrefix 192.0.2.0/24 -Confirm:$false
+Compare-NetState '비교: 지우면 다시 같음' $before
 $before | Set-Content "$Local\net-before.txt" -Encoding utf8
 $before | ForEach-Object { "  $_" }
 Check '1 앱의 필터 0개' ((Get-OwnFilterCount) -eq 0)

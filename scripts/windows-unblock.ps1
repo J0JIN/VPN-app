@@ -36,9 +36,10 @@ function Assert-Code([string]$Call, [uint32]$Code, [uint32]$Missing = 0) {
 
 $running = @(Get-Process homevpn -ErrorAction SilentlyContinue)
 if ($running) {
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 10
-    Start-Sleep 1   # 필터 엔진이 끝난 프로세스의 필터를 지울 시간
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue   # 그 사이 스스로 끝났을 수 있다
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    if ($running | Where-Object { -not $_.HasExited }) { throw 'homevpn 프로세스를 끝내지 못함: 관리자 권한 필요' }
+    Start-Sleep 1   # 필터 엔진이 끝난 프로세스의 필터를 지울 시간. 모자라면 실패하고 차단이 남으니 다시 실행한다
 }
 
 $engine = [IntPtr]::Zero
@@ -67,7 +68,8 @@ try {
 
 if ($StateDir) {
     foreach ($name in 'state.json', 'state.tmp') {
-        Remove-Item -LiteralPath (Join-Path $StateDir $name) -ErrorAction SilentlyContinue
+        $path = Join-Path $StateDir $name
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     "상태 파일을 지움: $StateDir"
 }

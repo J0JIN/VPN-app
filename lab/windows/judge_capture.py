@@ -111,7 +111,10 @@ def judge(data, gateway, tunnel=None):
         if not any(frame):  # VirtualBox nictrace에 부팅마다 하나 있는 4바이트짜리. 내용이 없다
             continue
         if is_raw_ip(frame):
-            inner += 1
+            if data[:4] == b"\x0a\x0d\x0d\x0a":
+                inner += 1
+            else:  # nictrace(pcap)에는 바깥 NIC만 있어 나올 수 없다
+                unknown += 1
         elif frame[6:9] == GUEST_MAC:
             allowed, name = classify(frame, gateway)
             kind = (allowed and not (tunnel is False and name == "WireGuard UDP"), name)
@@ -145,15 +148,15 @@ def main():
         print(__doc__)
         return 2
     gateway = ipaddress.ip_address(open(arguments[0]).read().strip())
-    worst = 0
+    codes = set()
     for path in arguments[1:]:
         try:
             code, lines = judge(open(path, "rb").read(), gateway, tunnel)
         except ValueError as error:
             code, lines = 2, [f"판정 불가: {error}"]
         print(f"== {path}: " + "\n".join(lines))
-        worst = max(worst, code)
-    return worst
+        codes.add(code)
+    return next(code for code in (1, 2, 0) if code in codes)  # 누수를 판정 불가보다 먼저 알린다
 
 
 def self_test():
@@ -163,6 +166,15 @@ def self_test():
     def pcap(*packets):
         records = b"".join(struct.pack("<IIII", 1, 0, len(p), len(p)) + p for p in packets)
         return b"\xd4\xc3\xb2\xa1" + bytes(20) + records
+
+    def pcapng(*packets):
+        blocks = struct.pack("<IIIHHqI", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0, -1, 28)
+        for packet in packets:
+            body = packet + bytes(-len(packet) % 4)
+            length = 32 + len(body)
+            blocks += struct.pack("<IIIIIII", 6, length, 0, 0, 0, len(packet), len(packet)) + body
+            blocks += struct.pack("<I", length)
+        return blocks
 
     def udp(destination, port, source=guest, target=router):
         address = ipaddress.ip_address(destination).packed
@@ -183,9 +195,10 @@ def self_test():
         (0, pcap(arp), None),
         (0, pcap(b"\0\0\0\0", arp), None),
         (2, pcap(b"\0\0\0\0"), None),
-        (0, pcap(arp, wireguard, raw), True),
-        (2, pcap(arp, raw), False),
-        (2, pcap(raw), None),
+        (0, pcapng(arp, wireguard, raw), True),
+        (2, pcapng(arp, raw), False),
+        (2, pcapng(raw), None),
+        (2, pcap(arp, raw), None),
         (2, pcap(arp), True),
         (0, pcap(arp, wireguard), True),
         (1, pcap(arp, wireguard), False),
