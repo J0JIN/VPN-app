@@ -431,8 +431,12 @@ impl IceLink {
         }
     }
 
-    /// 선택된 쌍이 생길 때까지 연결성 검사를 돌린다. 그 사이 상대가 먼저 보낸 데이터(WireGuard 핸드셰이크)는 보관한다.
-    pub fn connect(&mut self, deadline: Instant, stop: &AtomicBool) -> Result<(), String> {
+    /// 선택된 쌍이 생길 때까지 연결성 검사를 돌린다. cancelled가 참이 되면 마감 전에 멈춘다. 그 사이 상대가 먼저 보낸 데이터(WireGuard 핸드셰이크)는 보관한다.
+    pub fn connect(
+        &mut self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         let mut buffer = vec![0u8; DATAGRAM_MAX];
         loop {
             if self.failed {
@@ -446,7 +450,7 @@ impl IceLink {
             {
                 return Ok(());
             }
-            if stop.load(Ordering::Relaxed) {
+            if cancelled() {
                 return Err("중단됨".into());
             }
             let left = deadline

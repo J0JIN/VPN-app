@@ -1,6 +1,6 @@
 # 제어 서버 CA 키를 서버 밖에 두기
 
-작성일: 2026-12-22. 사용자 결정(2026-12-22)에 따라 제어 서버의 사설 CA 개인키(`ca.key`)를 서버에서 없앤다. 이 문서는 코드 변경, 이전 절차, 이전 뒤의 운영 절차를 담는다. **실서버의 이전은 아직 하지 않았다**(사용자가 있을 때 실행한다).
+작성일: 2026-12-22. 제어 서버의 사설 CA 개인키(`ca.key`)를 서버에서 없애기 위한 코드 변경, 이전 절차, 이전 뒤의 운영 절차다. **실서버의 이전은 끝나지 않았다. 서버의 `ca.key`를 아직 지우지 않았으므로, 지울 때까지는 서버가 뚫리면 CA 키도 넘어간다.**
 
 ## 결론
 
@@ -9,9 +9,9 @@
   - `register`: 서버에서 CA 키 없이 등록한다. `ca.pem`으로 인증서가 이 CA의 기기 인증서인지 확인하고, 이름을 대조한 뒤 지문을 넣는다.
   - `sign-server`: 서버 인증서를 갱신할 때 서명한다.
   - `approve`는 `sign` + `register`로 남겼다. 실험망과, CA 키가 한곳에 있는 경우에 쓴다.
-- 서명은 openssl 1.1.1에서도 된다(개발 PC의 Git 동봉 openssl). 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 이름(출력 형태)과 확장은 예전과 같다. 주체의 문자열 인코딩은 이제 CSR이 정한다. 서버는 인증서 지문으로만 인증하므로 보안에는 영향이 없다.
+- 서명은 openssl 1.1.1에서도 된다(Windows의 Git 동봉 openssl로 확인). 기기에서 CSR을 만드는 명령의 `-noenc`는 3.0 이상에만 있다. 1.1.1에서는 `-nodes`로 바꾼다. 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 이름(출력 형태)과 확장은 예전과 같다. 주체의 문자열 인코딩은 이제 CSR이 정한다. 서버는 인증서 지문으로만 인증하므로 보안에는 영향이 없다.
 - 실험망 `lab-control`(과 같은 설정을 쓰는 `lab-agent`)이 이제 CA 키를 서버 디렉터리 밖으로 옮긴 상태에서 서명과 등록을 나눠 한다.
-- 권장 보관 위치: 개발 PC의 `%USERPROFILE%\HomeVPN-CA`(OneDrive 밖). 아래 "보관 위치".
+- 보관 기준은 아래 "보관 위치를 고르는 기준".
 
 ## 바뀐 동작
 
@@ -26,49 +26,56 @@
 - `sign`이 거부하는 것: 지문이 다른 CSR, 주체가 `CN=NAME`이 아닌 CSR. 거부되면 인증서 파일을 만들지 않는다.
 - 기기 쪽 절차는 그대로다. 기기는 이미 `-subj /CN=<이름>`으로 CSR을 만든다(`docs/usage.md`, `lab/control.sh`). 이름을 다르게 만든 CSR만 다시 만들어야 한다.
 
-## 보관 위치(권장안)
+## 보관 위치를 고르는 기준
 
-**개발 PC, `%USERPROFILE%\HomeVPN-CA`**. 사용자만 읽게 권한을 좁히고, 사본 하나는 사용자가 오프라인 매체(USB 등)에 둔다.
-
-- 이 PC는 바탕 화면과 문서가 OneDrive로 동기화된다(`[Environment]::GetFolderPath`로 확인). 그래서 사용자 폴더 바로 아래, 동기화 밖에 둔다. 저장소 밖이기도 하다.
-- 개발 PC는 이미 서버의 SSH 키(비밀번호 없는 sudo, 곧 root)를 갖고 있다. 이 PC가 뚫리면 서버의 root도 넘어가므로, CA 키를 여기 두어도 새로 믿어야 할 곳이 생기지 않는다. 서버에서 CA 키를 없애면 "서버만 뚫린 경우"에 CA가 넘어가지 않는다.
-- 이 PC에서 서명이 실제로 되는 것을 확인했다. Git Bash의 Python 3과 openssl 1.1.1u로 기기 인증서와 서버 인증서를 서명했고, 그 인증서를 Target PC(openssl 3)에서 `ca.key` 없이 `register`하고 검증했다.
-- 확인하지 못한 것: 디스크 암호화(BitLocker) 상태. 관리자 권한이 없어 읽지 못했다. 꺼져 있으면 PC를 잃어버렸을 때 키가 그대로 읽힌다. 사용자가 확인한다.
-- 버린 대안:
-  - Target PC(집 PC): 늘 켜져 있고 Home Agent로 인터넷 요청을 받는다.
-  - 서버 안의 root 전용 파일(지금 상태): 서버가 뚫리면 같이 넘어간다.
+- 저장소와 클라우드 동기화 폴더 밖에 두고, 본인만 읽게 권한을 좁힌다.
+- 인터넷 요청을 받는 기기에는 두지 않는다. 서버 안의 root 전용 파일은 서버가 뚫리면 같이 넘어가고, 집 PC는 늘 켜져 있으면서 Home Agent로 외부 연결을 받는다.
+- 디스크 암호화를 켠 기기를 권한다. 암호화하지 않으면 기기나 디스크를 잃어버렸을 때 키가 그대로 읽힌다.
+- 사본은 뽑아 두는 오프라인 매체를 권한다. 같은 기기 안의 사본은 디스크 고장만 견디고 도난, 악성 코드, 화재에는 함께 잃거나 노출한다.
+- 실제 보관 위치는 이 문서에 적지 않는다. **지금의 보관 방식은 위 권장 기준을 모두 채우지는 않는다.** 남은 위험으로 알고 있다.
 
 ## 이전 절차(실서버, 사용자가 있을 때)
 
-개발 PC의 Git Bash에서 실행한다. `<서버>`는 SSH 접속 이름이다. Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾸므로, 개발 PC에서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다.
+CA 키를 둘 기기에서 실행한다. `<서버>`는 SSH 접속 이름이다. 아래 예는 Windows의 Git Bash다. Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾸므로, 여기서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다.
 
 ```bash
 # 1. 보관 폴더를 만들고 사용자만 접근하게 한다
-mkdir -p ~/HomeVPN-CA
-icacls "$(cygpath -w ~/HomeVPN-CA)" /inheritance:r /grant:r "${USERNAME}:(OI)(CI)F"
+CA_DIR='<CA 보관 폴더>'   # 절대 경로로 쓴다(작은따옴표 안의 ~는 펼쳐지지 않는다). 아래 블록도 이 값을 쓴다
+: "${CA_DIR:?CA 보관 폴더를 먼저 정한다}"
+mkdir -p "$CA_DIR"
+icacls "$(cygpath -w "$CA_DIR")" /inheritance:r /grant:r "${USERNAME}:(OI)(CI)F"
 
 # 2. 서버에서 CA 키와 인증서를 가져온다(키는 SSH 안으로만 지나간다)
-ssh <서버> 'sudo cat /var/lib/homevpn-control/ca.key' > ~/HomeVPN-CA/ca.key
-ssh <서버> 'sudo cat /var/lib/homevpn-control/ca.pem' > ~/HomeVPN-CA/ca.pem
+ssh <서버> 'sudo cat /var/lib/homevpn-control/ca.key' > "$CA_DIR/ca.key"
+ssh <서버> 'sudo cat /var/lib/homevpn-control/ca.pem' > "$CA_DIR/ca.pem"
 
 # 3. 사본이 온전한지: 서버와 해시가 같고, 키와 인증서의 공개키가 짝인지
-sha256sum ~/HomeVPN-CA/ca.key; ssh <서버> 'sudo sha256sum /var/lib/homevpn-control/ca.key'
-diff <(openssl pkey -in ~/HomeVPN-CA/ca.key -pubout) <(openssl x509 -in ~/HomeVPN-CA/ca.pem -pubkey -noout) && echo 짝이 맞음
+sha256sum "$CA_DIR/ca.key"; ssh <서버> 'sudo sha256sum /var/lib/homevpn-control/ca.key'
+diff <(openssl pkey -in "$CA_DIR/ca.key" -pubout) <(openssl x509 -in "$CA_DIR/ca.pem" -pubkey -noout) && echo 짝이 맞음
 
-# 4. 이 PC에서 서명이 되는지 시험 기기로 확인한다(아래 "기기 등록" 절차 그대로, 끝나면 시험 기기를 폐기)
+# 4. 이 기기에서 서명이 되는지 시험 기기로 확인한다(아래 "기기 등록" 절차 그대로, 끝나면 시험 기기를 폐기)
 
-# 5. 사용자가 오프라인 매체에 사본을 둔다(이 단계가 끝나기 전에는 6을 하지 않는다)
+# 5. 다른 디스크나 매체에 사본을 두고 1과 같이 권한을 좁힌 뒤, 3의 확인을 사본에도 한다(이 단계가 끝나기 전에는 6을 하지 않는다)
 
 # 6. 서버의 사본을 지운다
 ssh <서버> 'sudo shred -u /var/lib/homevpn-control/ca.key && sudo ls -l /var/lib/homevpn-control'
 ```
 
-- `shred`는 SSD와 저널링 파일 시스템에서 완전 삭제를 보장하지 않는다. 디스크에 흔적이 남을 수 있다. Lightsail 자동 스냅숏은 꺼져 있다(개발 일지). 손으로 만든 스냅숏이 있으면 그 안에 키가 남으니 함께 지운다.
+**진행 상황(2026-12-22).**
+
+| 단계 | 결과 |
+|---|---|
+| 1~3 | 완료. 권한을 먼저 좁히고 키를 받았다. 서버와 해시가 같고 키와 인증서가 짝이다 |
+| 4 | 일부. 시험 CSR의 `sign`과 `openssl verify`까지 확인하고 시험 파일을 지웠다. 서버 `register`는 하지 않았다 |
+| 5 | 완료. 사본의 권한, 해시, 짝을 확인했다 |
+| 6 | **하지 않음.** 4의 `register`까지 확인한 뒤에 한다 |
+
+- `shred`는 SSD와 저널링 파일 시스템에서 완전 삭제를 보장하지 않는다. 디스크에 흔적이 남을 수 있다. 서버 스냅숏이 있으면 그 안에도 키가 남는다. 6을 하기 직전에 확인하고, 있으면 함께 지운다.
 - 서비스는 다시 시작할 필요가 없다. 서비스는 `ca.key`를 쓰지 않는다. 유닛의 `InaccessiblePaths=-…/ca.key`는 파일이 없으면 무시된다(`-`).
 - 이전 뒤 서버에서 `approve`는 `ca.key`가 없어 실패한다. 서버에서는 `register`만 쓴다.
-- 확인: 6 뒤에 새 시험 기기로 `sign`(개발 PC)과 `register`(서버)를 하고 `lab/real_control.sh`를 돌린다. 그다음 시험 기기를 폐기한다.
+- 확인: 6 뒤에 새 시험 기기로 `sign`(서버 밖)과 `register`(서버)를 하고 `lab/real_control.sh`를 돌린다. 그다음 시험 기기를 폐기한다.
 
-되돌리기(서버에 다시 둘 때): `cat ~/HomeVPN-CA/ca.key | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
+되돌리기(서버에 다시 둘 때, `CA_DIR`을 먼저 정한다): `[ -s "${CA_DIR:?}/ca.key" ] && cat "$CA_DIR/ca.key" | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
 
 ## 이전 뒤의 운영
 
@@ -79,10 +86,10 @@ ssh <서버> 'sudo shred -u /var/lib/homevpn-control/ca.key && sudo ls -l /var/l
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout device.key -out device.csr -subj /CN=<이름>
 openssl pkey -in device.key -pubout -outform DER | sha256sum
 
-# 개발 PC(저장소 최상위의 Git Bash): CSR만 받아 서명한다
-python -m control.admin --dir ~/HomeVPN-CA sign <이름> device.csr --expect <지문> --out <이름>.pem
+# CA 키가 있는 곳(저장소 최상위): CSR만 받아 서명한다
+python -m control.admin --dir "${CA_DIR:?CA 보관 폴더를 먼저 정한다}" sign <이름> device.csr --expect <지문> --out <이름>.pem
 
-# 개발 PC → 서버: 인증서를 서비스 계정이 읽을 수 있는 곳에 둔다(인증서는 공개 정보다)
+# CA 키가 있는 곳 → 서버: 인증서를 서비스 계정이 읽을 수 있는 곳에 둔다(인증서는 공개 정보다)
 cat <이름>.pem | ssh <서버> 'sudo -u homevpn-control tee /var/lib/homevpn-control/<이름>.pem > /dev/null'
 
 # 서버(서비스 계정): 인증서를 확인해 등록하고 쌍을 승인한다
@@ -97,7 +104,7 @@ sudo -u homevpn-control rm /var/lib/homevpn-control/<이름>.pem
 
 서버의 관리 명령이 이제 모두 서비스 계정으로 돈다. root로 서비스 계정 소유의 SQLite를 다루던 위험(배포 결과 문서의 알려진 사항)이 없어진다.
 
-### 서버 인증서 갱신(만료 2029-03-25, 또는 고정 IP가 바뀔 때)
+### 서버 인증서 갱신(만료 전, 또는 고정 IP가 바뀔 때)
 
 데이터 디렉터리는 서비스 계정만 들어갈 수 있다(0700). 그래서 서버 쪽 명령은 모두 서비스 계정의 셸 안에서 `cd`한다.
 
@@ -105,8 +112,8 @@ sudo -u homevpn-control rm /var/lib/homevpn-control/<이름>.pem
 # 서버: 새 키와 CSR을 서비스 계정으로 만든다. 키는 서버 밖으로 나가지 않는다
 ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout server.key.new -out server.csr -subj /CN=control"'
 ssh <서버> 'sudo cat /var/lib/homevpn-control/server.csr' > server.csr
-# 개발 PC: 서명
-python -m control.admin --dir ~/HomeVPN-CA sign-server server.csr --server-name <서버 공인 IP 또는 도메인> --out server.pem
+# CA 키가 있는 곳: 서명
+python -m control.admin --dir "${CA_DIR:?CA 보관 폴더를 먼저 정한다}" sign-server server.csr --server-name <서버 공인 IP 또는 도메인> --out server.pem
 # 서버: 새 인증서를 넣고, CA로 확인되고 새 키와 짝이 맞을 때만 옛 파일을 .old로 남기고 바꾼 뒤 다시 시작한다
 cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && cat > server.pem.new &&
   openssl verify -CAfile ca.pem -purpose sslserver server.pem.new &&
@@ -119,7 +126,7 @@ cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevp
 
 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다.
 
-### CA 자체의 만료(2036-12-18)
+### CA 자체의 만료(3650일)
 
 새 CA를 만들고 모든 기기의 인증서를 다시 발급해야 한다. 이 문서의 범위 밖이다.
 
@@ -127,9 +134,9 @@ cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevp
 
 | 항목 | 결과 |
 |---|---|
-| Target PC에서 `admin init` → `ca.key`를 개발 PC로 복사 → 개발 PC(Windows, Python 3, openssl 1.1.1u)에서 `sign`, `sign-server` → Target PC에서 `ca.key`를 지운 디렉터리로 `register` | 등록 성공. 서버 인증서는 `openssl verify -purpose sslserver` OK, SAN과 serverAuth 확인. 서명 쪽 디렉터리에는 `ca.key`, `ca.pem`만 남음(DB를 만들지 않음) |
+| Target PC에서 `admin init` → 시험용 `ca.key`를 Windows PC로 복사 → Windows PC(Python 3, openssl 1.1.1u)에서 `sign`, `sign-server` → Target PC에서 `ca.key`를 지운 디렉터리로 `register` | 등록 성공. 서버 인증서는 `openssl verify -purpose sslserver` OK, SAN과 serverAuth 확인. 서명 쪽 디렉터리에는 `ca.key`, `ca.pem`만 남음(DB를 만들지 않음) |
 | 같은 흐름의 거부: 서버 인증서를 기기로 `register`, 이름이 다른 인증서 `register`, 지문이 다른 `approve` | 셋 다 거부, DB에 넣지 않음 |
-| 개발 PC에서 지문이 틀린 `sign` | 거부 |
+| Windows PC에서 지문이 틀린 `sign` | 거부 |
 | 서버 인증서 갱신 명령(위 블록에서 `ssh`와 `sudo -u`만 빼고 Target PC에서 그대로) | 새 CSR → `sign-server` → 확인·짝 대조 통과 → `.old` 보관과 교체, 새 SAN 반영, 키·인증서 0600 |
 | `make test` | 52개 통과(리뷰 반영 뒤). 새 시험: CSR 주체가 다르면 서명 거부(파일 없음), CA 키 없는 디렉터리에서 `register` 뒤 그 인증서로 TLS 세션 발급, 다른 CA·이름 불일치·서버 인증서의 `register` 거부, CSR이 요청한 `CA:TRUE`·serverAuth·SAN이 서명 결과에서 빠짐(openssl 3), 명령줄 `sign`이 DB를 만들지 않음, 명령줄 `register`·`approve` 성공, CA 키 없는 `approve`·없는 파일·다른 용도 인증서가 traceback 없이 한 줄로 거부 |
 | `make lab-control` | 합격(CA 키를 서버 디렉터리 밖으로 옮긴 뒤 `sign` + `register`) |
@@ -137,16 +144,16 @@ cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevp
 
 ## 미실행
 
-- 실서버의 CA 키 이전(위 절차). 사용자가 있을 때 마스터가 요청한다.
+- 서버의 `ca.key` 삭제(이전 절차 6)와, 서버 밖에서 서명한 인증서의 실서버 `register`(이전 절차 4의 나머지).
 - 서버 인증서 갱신 절차와 기기 등록 절차의 실서버 실행. 명령의 각 부분(`sign-server`, `register`)은 따로 확인했지만, 문서의 셸 명령 전체를 그 순서대로 돌리지는 않았다. 이전할 때 시험 기기로 기기 등록 절차를 함께 확인한다.
 
 ---
 
-## 부록: 서울 서버에 STUN 두기(권장안, 설치와 포트 개방은 승인 뒤)
+## 부록: 서울 서버에 STUN 두기(권장안. 2026-12-22 설치함)
 
-구현과 실험망 검증은 `docs/stun-results.md`에 있다.
+구현, 실험망 검증, 실서버 설치 결과는 `docs/stun-results.md`에 있다. 아래는 설치 전에 쓴 권장안이다.
 
-Home Agent와 클라이언트가 바깥 주소(srflx)를 알려면 실서버용 STUN이 필요하다. 지금은 실험망의 `lab/server.py`(aioice 사용)만 있다.
+Home Agent와 클라이언트가 바깥 주소(srflx)를 알려면 실서버용 STUN이 필요하다. 권장안을 쓸 때는 실험망의 `lab/server.py`(aioice 사용)만 있었다.
 
 ### 클라이언트가 요구하는 것(코드로 확인, `client/src/ice.rs`)
 

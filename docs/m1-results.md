@@ -106,7 +106,7 @@ make lab-clean
 | 강제 종료: 차단표 직후 | 남은 것: 차단표만(터널·규칙 없음, resolv.conf 그대로). 캡처: 나간 패킷 0개. 이후 disconnect로 연결 전과 같음 |
 | 강제 종료: 정책 라우팅 중 | 남은 것: 차단표, 터널, 규칙 2개(31999, 32000). 캡처: 나간 패킷 0개. 이후 disconnect로 연결 전과 같음 |
 | 강제 종료: 검증 중(게이트웨이 막음) | 남은 것: 차단표, 터널, 규칙 3개, resolv.conf 바뀜. 캡처: 게이트웨이 WireGuard UDP 1개, 그 밖의 패킷 0개. 이후 disconnect로 연결 전과 같음 |
-| 손 복구 | CONNECTED 상태에서 README의 명령만으로 연결 전과 같음 |
+| 손 복구 | CONNECTED 상태에서 문서의 복구 명령만으로 연결 전과 같음 |
 | 게이트웨이 스크립트 | `up` 두 번 뒤 규칙 한 벌. `down` 뒤 wg0·nft 표 없음, ip_forward 처음 값(0). `WG_INTERFACE`에 바깥 인터페이스 이름을 주면 `up`·`down` 모두 거부, 바깥 인터페이스·wg0·nft 표·ip_forward 그대로 |
 | 비밀값 | cli 로그, 상태 출력, 결과 파일에 개인키 문자열 없음. 연결 중 상태 디렉터리(state.json, resolv.conf 원본)에도 없음 |
 
@@ -243,12 +243,12 @@ push 전 분리된 맥락의 리뷰(2회)에서 나온 지적 가운데 반영�
 
 | 항목 | 관측 |
 |---|---|
-| 연결 전 | 확인 서비스와 1.1.1.1이 본 출발지가 집 회선의 공인 IP(게이트웨이 아님). slirp DNS 응답. 게이트웨이 공인 IP의 22/tcp 연결됨(Lightsail이 집 회선 주소를 허용) |
+| 연결 전 | 확인 서비스와 1.1.1.1이 본 출발지가 집 회선의 공인 IP(게이트웨이 아님). slirp DNS 응답. 게이트웨이 공인 IP의 22/tcp 연결됨(연결 중 차단과 견주는 기준) |
 | connect seoul | 종료 코드 0, CONNECTED, 0.17초 |
 | 송신 IP | 확인 서비스가 본 출발지 = 게이트웨이 고정 공인 IPv4 |
 | DNS | 시스템 resolver(터널 안 1.1.1.1)가 본 질의 출발지 = 게이트웨이 공인 IPv4. slirp DNS 직접 질의 막힘 |
 | 터널 밖 차단 | IPv6 접속, 10.0.2.2 ping 막힘 |
-| 게이트웨이 제한(터널 경유) | 169.254.169.254:80, 172.26.0.2:53, 10.66.0.1:22, 게이트웨이 공인 IPv4:22(헤어핀, `--interface hv0`) 모두 연결 안 됨. 게이트웨이 자신에서는 메타데이터 HTTP 401(IMDSv2 토큰 요구, 연결됨), VPC DNS 응답. 서버의 차단 카운터가 3회 실행 동안 25 → 40(회당 5개)으로 올라 nft에서 막힌 것을 확인. 게이트웨이 자신에서 자기 공인 IPv4:22로도 연결되지 않았다: Lightsail 방화벽이 22/tcp를 관리 주소에만 열어 두었기 때문이며, 헤어핀은 nft와 Lightsail 방화벽 두 곳에서 막힌다 |
+| 게이트웨이 제한(터널 경유) | 169.254.169.254:80, 172.26.0.2:53, 10.66.0.1:22, 게이트웨이 공인 IPv4:22(헤어핀, `--interface hv0`) 모두 연결 안 됨. 게이트웨이 자신에서는 메타데이터 HTTP 401(IMDSv2 토큰 요구, 연결됨), VPC DNS 응답. 서버의 차단 카운터가 3회 실행 동안 25 → 40(회당 5개)으로 올라 nft에서 막힌 것을 확인. 게이트웨이 자신에서 자기 공인 IPv4:22로도 연결되지 않았다: 클라우드 방화벽도 이 접속을 막는다. 그래서 헤어핀 차단은 nft만의 결과가 아니라 두 곳에서 막힌 결과다 |
 | 터널 밖 게이트웨이 SSH | 연결 중에는 터널 밖으로도 막힘(규칙 31999 + 차단표, 실험망과 같음) |
 | 바깥 캡처(연결 중, 측정 포함) | 나간 패킷 6227~6892개 모두 게이트웨이 WireGuard UDP(51820). 그 밖의 패킷 0개 |
 | 비밀값 | 로그, 상태 출력, 상태 디렉터리에 클라이언트 개인키 없음 |
@@ -282,15 +282,11 @@ MTU: 터널(1420)에서 DF 1420바이트 ICMP가 게이트웨이 터널 주소�
 1. **비교 기준을 IPv6 주소 확인(DAD) 중에 찍음.** slirp4netns가 RA로 주는 주소가 tentative일 때 찍혀 해제 뒤 비교가 실패했다. `tap0`가 생기기 전에 DAD를 끄고 IPv6 기본 경로까지 생긴 뒤 찍는다(실험망과 같은 조치).
 2. **차단 경우 캡처에 확인 서비스로 가는 TCP 1개.** 확인 요청의 로컬 포트를 기록해 보니 캡처 시작 0.1초 전에 터널 없이 보낸 "disconnect 뒤" 확인 요청의 종료 패킷이었다(BLOCKED 중의 요청은 연결되지 않았다). 앱의 누수가 아니라 판정 순서 문제라 캡처 전에 앞선 TCP 연결이 닫히기를 기다린다.
 
-### 서버의 현재 상태(2026-12-22)
+### 되돌리는 명령
 
-- 게이트웨이 올라감(`homevpn-gateway.service` enabled, active). 열린 포트: UDP 51820(WireGuard, Lightsail이 모든 IPv4에 허용), TCP 22(sshd, Lightsail이 관리 주소에만 허용).
-- nft: `table inet homevpn_gateway` 하나(input, forward, postrouting). ip_forward 1. IPv6 전달은 꺼져 있다.
-- 피어: 시험용 클라이언트 키 1개(10.66.0.2/32). 개인키는 Target PC의 작업 폴더에만 있다(아래 남은 일).
+되돌리는 명령은 [porting-manual.md](porting-manual.md) 4.11에 있다. sshd, 사용자, ufw 설정은 바꾸지 않았다.
 
-### 서버에서 한 변경과 되돌리는 명령
-
-되돌리는 명령은 [porting-manual.md](porting-manual.md) 4.11에 있다. 바꾼 것: `python3-pyroute2` 설치(apt), `/etc/homevpn-gateway/`(키, 설정), `/usr/local/lib/homevpn-gateway/gateway.sh`, `/etc/systemd/system/homevpn-gateway.service`(enabled), `/var/lib/homevpn-gateway/`(ip_forward 원래 값 0), 실행 중인 wg0·nft 표·ip_forward=1. sshd, 사용자, ufw, Lightsail 방화벽은 바꾸지 않았다.
+피어를 더하는 변경도 한 번 했다(Windows 시험용 가상 머신). 다시 시작한 뒤 피어, nft 규칙, `ip_forward`와 나머지 서비스가 정상인 것을 확인했다. 가상 머신에서의 실제 연결과, 예약해 둔 자동 되돌리기의 실행은 확인하지 않았다.
 
 ### 배포 절차
 
@@ -306,6 +302,6 @@ MTU: 터널(1420)에서 DF 1420바이트 ICMP가 게이트웨이 터널 주소�
 
 ## 되돌리는 방법
 
-- 코드: 이 PR의 병합 커밋을 되돌리면 된다(`git revert -m 1 <병합 커밋>`). 이 작업은 Target PC 호스트의 경로, DNS, 방화벽을 바꾸지 않았다. Target PC에 남은 것은 `~/VPN-app-m1`, `~/.cargo`, `~/.rustup`(Rust), `.lab/results/`뿐이다.
-- 클라이언트를 실제 호스트에 쓴 뒤: `homevpn disconnect`. 앱이 동작하지 않으면 README의 "잠겼을 때의 복구 절차".
+- 코드: 이 PR의 병합 커밋을 되돌리면 된다(`git revert -m 1 <병합 커밋>`). 이 작업은 검증 기기 호스트의 경로, DNS, 방화벽을 바꾸지 않았다.
+- 클라이언트를 실제 호스트에 쓴 뒤: `homevpn disconnect`. 앱이 동작하지 않으면 [usage.md](usage.md)의 "네트워크가 잠겼을 때의 복구(앱 없이)".
 - 게이트웨이: `scripts/gateway.sh down <설정 파일>`.

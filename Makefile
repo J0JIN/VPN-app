@@ -85,3 +85,8 @@ lab-home: .venv client/target/release/homevpn
 
 lab-home-blocked: .venv client/target/release/homevpn
 	@bash lab/lab.sh home-blocked
+
+# M2 8항 준비: 임시 EC2에서 돌릴 lab/real_home.sh의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 확인한다.
+.PHONY: lab-real-home
+lab-real-home: .venv client/target/release/homevpn
+	@bash lab/lab.sh real-home

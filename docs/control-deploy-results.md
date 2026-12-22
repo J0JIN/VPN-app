@@ -4,7 +4,7 @@
 
 ## 결론
 
-- 서울 서버에서 `control.server`가 상주 서비스(`homevpn-control.service`)로 돈다. 전용 계정을 쓰고 TCP 8443에서 받는다. Lightsail 방화벽은 8443을 모든 IPv4에 연다(마스터가 콘솔에서 엶).
+- 서울 서버에서 `control.server`가 상주 서비스(`homevpn-control.service`)로 돈다. 전용 계정을 쓰고 TCP 8443에서 받는다.
 - Target PC의 격리 네임스페이스에서 인터넷을 거쳐 검증했다(`lab/real_control.sh`, 통과 10·실패 0, 재부팅 전후 각 1회). 등록된 기기가 세션을 받고 후보를 교환했고, 새 API(`fresh` 발급, `GET /peers/<이름>`)와 출발지별 연결 제한도 확인했다.
 - 거부 경우는 서버 안에서 SSH 터널로 확인했고 인터넷 경유로도 일부 확인했다. 미등록(CA 서명), 폐기, 인증서 없음, 다른 CA, 평문, 서버 사칭 모두 거부됐다.
 - 서버 재부팅 뒤 게이트웨이, 송신 IP 확인, 제어 서버의 세 유닛과 nft 표 둘이 자동으로 올라왔다. 게이트웨이 검증(`lab/real_exit.sh`)도 그대로 통과 32·실패 0이었다.
@@ -33,6 +33,13 @@ tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft sc
 
 갱신은 코드, nft 파일, 유닛을 바꾸고 서비스를 다시 시작한다. 데이터 디렉터리는 건드리지 않는다. 이번에 main `d8dd849`(m2-home-direct의 `fresh`, `GET /peers/<이름>`)로 이 방법으로 갱신했다. 그 변경은 DB 스키마를 바꾸지 않아(쿼리만 추가) 옮길 일이 없었다. 스키마가 바뀌는 갱신은 `CREATE TABLE IF NOT EXISTS`만으로는 기존 표에 열이 더해지지 않으므로, 그때는 이전 명령을 따로 만들어야 한다.
 
+**2026-12-22 갱신(`main` 60d5785, 사용자 승인).** 바뀐 것은 `admin.py`(`sign`, `register`, `sign-server`)와 nft의 출발지 집합 크기(65536)뿐이고 DB 스키마는 그대로다.
+
+- 갱신 전 파일을 백업하고, 5분 뒤 자동으로 되돌리는 예약을 건 뒤 갱신했다. 확인 뒤 예약을 취소했다. 되돌리기 자체는 실행해 보지 않았다.
+- 서버의 파일 해시가 저장소와 같고, 적용된 집합 크기가 65536이다. 데이터 디렉터리의 권한, 등록 기록, 다른 서비스의 시작 시각은 갱신 전후로 같다.
+- 개발 PC에서 인터넷을 거쳐 확인했다: 서버 인증서가 CA와 주소로 검증된다(TLS 1.3). 인증서 없는 접속은 `CERTIFICATE_REQUIRED`로, TLS 1.2는 버전 오류로 거부된다.
+- `lab/real_control.sh`는 돌리지 않았다(시험 기기의 키와 인증서가 필요하다). 등록된 기기의 세션 발급은 갱신 뒤 확인하지 못했다. 새 `register`도 실서버에서 아직 쓰지 않았다.
+
 ### 기기 등록(서버 안, root)
 
 기기에서 키와 CSR을 만들고 공개키 지문을 본다. CSR만 서버로 보낸다.
@@ -58,12 +65,12 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 | 항목 | 처리 |
 |---|---|
 | 1. CA 키 보관 | **이번 PR: 서버 안, root 0600, 서비스에서 가림.** 서비스 계정은 읽지 못한다. 서비스의 마운트 공간에서는 빈 파일로 보이고(`InaccessiblePaths`), 계정 권한으로도 `Permission denied`다(둘 다 확인). 남는 위험은 서버의 root 탈취다. 그때는 `server.key`도 함께 넘어가므로 같은 이름의 서버 사칭은 CA 키가 없어도 가능하다. CA 키가 더 주는 것은 다른 이름의 서버 인증서를 만드는 일과, 서버를 다시 만든 뒤에도 남는 신뢰다. **사용자 결정(2026-12-22): 서버 밖 보관.** 다음 PR에서 승인을 서명(서버 밖)과 등록(서버)으로 나누고 서버의 `ca.key`를 없앤다 |
-| 2. 인증 전 연결 폭주 | nft로 출발지별 새 연결을 분당 120개(몰아서 20개)까지만 받는다. 서버는 연결마다 10초 마감이 있어, 출발지 하나가 붙잡을 수 있는 연결은 약 40개다(서버 한도 64). 남는 위험: 출발지가 둘 이상인 분산 공격은 한도를 채울 수 있다(서비스 거부. 누수나 우회는 아님). 아래 "연결 제한" 참고 |
-| 3. 인증서 만료와 갱신 | 서버 인증서는 2029-03-25, CA는 2036-12-18에 만료된다(`openssl x509 -enddate`). 기기 인증서는 825일이다. 기기 갱신: 기기가 새 키와 CSR을 만든다 → 새 이름(예: `<이름>-2`, 이름은 중복될 수 없다)으로 `approve` → `pair` → 새 인증서로 동작을 확인한 뒤 옛 이름을 `revoke`. 서버 인증서 갱신: root로 새 키와 CSR을 만들고 `ca.key`로 서명한다(`admin init`의 서버 인증서 부분과 같은 openssl 명령. 명령 묶음은 다음 PR에서 서버 밖 CA 절차와 함께 정한다). 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다 |
+| 2. 인증 전 연결 폭주 | nft로 출발지별 새 연결을 분당 120개(몰아서 20개)까지만 받는다. 서버는 동시 연결 한도와 연결마다 10초 마감이 있다. 남는 위험: 여러 출발지로 나눈 연결 폭주로 서비스 거부가 가능하다(누수나 우회는 아님). 아래 "연결 제한" 참고 |
+| 3. 인증서 만료와 갱신 | 서버 인증서와 기기 인증서는 825일, CA는 3650일이다(`openssl x509 -enddate`로 확인한다). 기기 갱신: 기기가 새 키와 CSR을 만든다 → 새 이름(예: `<이름>-2`, 이름은 중복될 수 없다)으로 `approve` → `pair` → 새 인증서로 동작을 확인한 뒤 옛 이름을 `revoke`. 서버 인증서 갱신: root로 새 키와 CSR을 만들고 `ca.key`로 서명한다(`admin init`의 서버 인증서 부분과 같은 openssl 명령. 명령 묶음은 다음 PR에서 서버 밖 CA 절차와 함께 정한다). 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다 |
 | 4. 서버 인증서 이름 | IP SAN은 서버의 공인 IP(Lightsail 고정 IP). 고정 IP를 바꾸면 서버 인증서를 새로 만들어야 한다. 도메인을 쓰면 `--server-name`에 도메인을 준다 |
 | 5. 세션 만료와 장애 때 유지 시간 | 사용자 결정: 폐기 확인 주기 2초, 제어 서버에 닿지 않을 때 유지 60초. 이 둘은 Home Agent의 동작이다(m2-home-direct). 서버는 세션 만료 600초(기본값)를 그대로 둔다. 2초 주기는 서버의 기기별 빈도 제한(10초에 100회) 안이다. 기기 하나가 분당 30회, 같은 NAT 뒤의 기기 둘이면 분당 60회라 nft 한도(분당 120회) 안이다. 서버는 `peer_status` 성공을 로그에 남기지 않는다(m2-home-direct가 넣음) |
 | 6. Rust 클라이언트 호환 | m2-home-direct가 rustls 0.23.49로 확인했다(그쪽 결과). 이 PR에서는 Python 클라이언트(`control/client.py`)로만 인터넷 경유를 확인했다 |
-| 7. 로그 보관과 DB 백업 | 로그는 journald다. 이 서버는 `/var/log/journal`이 있어 재부팅해도 남는다. 보관 한도는 전역 기본값(디스크 비율 기준, 기간 제한 없음)이고 바꾸지 않았다(전역 설정이라 사용자 결정). 로그에는 IP 주소가 없다(검증 뒤 30분 로그에서 IPv4 형식 0줄). DB 백업은 자동화하지 않았다. 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업: `sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/homevpn-control/control.db').backup(sqlite3.connect('/var/lib/homevpn-control/backup.db'))"` 뒤 서버 밖으로 옮긴다. DB에는 활성 세션 동안 후보 주소가 있다 |
+| 7. 로그 보관과 DB 백업 | 로그는 journald다. 보관 기간은 정하지 않았다(호스트 전역 설정). 로그에는 IP 주소가 없다(검증 뒤 30분 로그에서 IPv4 형식 0줄). DB 백업은 자동화하지 않았다. 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업: `sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/homevpn-control/control.db').backup(sqlite3.connect('/var/lib/homevpn-control/backup.db'))"` 뒤 서버 밖으로 옮긴다. DB에는 활성 세션 동안 후보 주소가 있다 |
 | 8. 쌍 승인 해제 | 명령이 없다. 지금은 기기 폐기로 끊는다. 제안: `admin unpair CLIENT HOME`. `pairs`에서 지우고, 그 쌍의 활성 세션에 `ended_at`을 적고 후보를 지운다(`revoke_device`와 같은 트랜잭션 모양). 이 PR에서는 만들지 않았다 |
 
 ## 연결 제한
@@ -105,7 +112,7 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 
 ### 인터넷 경유(Target PC의 격리 네임스페이스, `lab/real_control.sh`)
 
-기기 키는 Target PC에서 만들었고 서버에는 CSR만 보냈다. 통과 10·실패 0이었다. 재부팅 전후 각 1회, 리뷰 반영 뒤 새 기기 쌍(`tp2-*`, 위 "기기 등록" 절차대로 등록)으로 1회 돌렸다. 세션 발급은 24~25ms 걸렸다.
+기기 키는 Target PC에서 만들었고 서버에는 CSR만 보냈다. 통과 10·실패 0이었다. 재부팅 전후 각 1회, 리뷰 반영 뒤 새 기기 쌍(위 "기기 등록" 절차대로 등록)으로 1회 돌렸다. 세션 발급은 24~25ms 걸렸다.
 
 - 세션 발급과 상대의 같은 세션, 후보를 그대로 읽음, 집계 조회.
 - `GET /peers/<이름>`이 활성 세션 ID를 돌려주고, 그 뒤 발급 요청도 같은 세션을 받음. 활성 세션이 없을 때 세션을 만들지 않는 것은 확인하지 않았다(세션이 늘 있는 순서라서). 이 동작은 main의 단위 시험이 본다.
@@ -131,29 +138,14 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 
 시작 때 Target PC 1분 부하 평균은 0.05~0.5였다.
 
-### 보류 중인 보안 업데이트(읽기만)
-
-2026-12-22 01:55 KST 무렵 `apt list --upgradable`의 결과는 0개였다(보안 업데이트 0개). `/var/run/reboot-required`는 없었다. `unattended-upgrades`는 enabled이고 `APT::Periodic::Unattended-Upgrade "1"`이다. 설치하거나 설정을 바꾸지 않았다.
-
 ## 알려진 사항
 
 - 서울 출구 터널에 연결된 기기는 이 제어 서버에 닿지 못한다. 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막는다(차단 대역). 출구 연결과 집 직접 연결을 동시에 쓰지 않는 지금 설계에서는 문제가 없지만, 바뀌면 다시 본다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 동시에 몰리는 정상 요청이 많아지면 SYN 재전송이 생길 수 있다(관측하지 않음).
-- 시험 기기 일곱(`test-cli`, `test-home`, `test-revoked`, `tp-cli`, `tp-home`, `tp2-cli`, `tp2-home`)은 모두 폐기했다. 활성 기기는 0이다. DB에는 행이 남아 그 이름은 다시 쓸 수 없다. 개인키는 개발 PC의 임시 폴더와 Target PC의 `~/VPN-app-seoul-services/.control-test`, `.control-test2`에 남아 있다(폐기됐으므로 쓸 수 없다).
+- 시험 기기 7대는 모두 폐기했다. 폐기한 기기의 행은 DB에 남아 그 이름은 다시 쓸 수 없다.
 - 쌍 승인 해제 명령과 DB 자동 백업은 만들지 않았다(위 표).
-- `approve`는 아직 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 서비스가 탈취되면 그 디렉터리에 저널 파일이나 링크를 미리 심어 root의 쓰기를 엉뚱한 곳으로 돌릴 여지가 있다(추정, 재현하지 않음). 다음 PR에서 승인을 서명(서버 밖)과 등록(서버, 서비스 계정)으로 나누면 없어진다.
-- 서버의 `nftables.service`는 disabled·inactive다(읽어서 확인). 누가 켜거나 다시 읽게 하면 `/etc/nftables.conf`의 `flush ruleset`이 모든 표를 지운다. 제어 서버 유닛은 `PartOf`·`ReloadPropagatedFrom`으로 같이 다시 시작하거나 다시 읽어 연결 제한을 되건다. 게이트웨이 유닛은 다시 시작만 따라간다(`PartOf`). 다시 읽기를 따라가지 않으므로, 그때는 `systemctl restart homevpn-gateway`로 되살린다.
-
-## 서버에서 한 변경
-
-```bash
-sudo nft list ruleset | sudo tee /root/seoul-services-backup/ruleset-before-control.nft
-# nft를 바꿀 때마다: systemd-run 10분 자동 되돌림(homevpn-revert3~5) → 새 SSH 확인 → 취소
-sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin homevpn-control
-# 코드·nft·유닛 설치와 init(install-control.sh가 하는 일과 같다), 서비스 enable·start
-# 시험 기기 승인, 쌍 승인, 폐기(위 "알려진 사항")
-# 재부팅 1회(16:55 UTC 무렵)
-```
+- `approve`는 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 서비스가 먼저 탈취된 경우 root 권한의 쓰기에 영향을 줄 여지가 있다(추정, 재현하지 않음). 서명(서버 밖)과 등록(서버, 서비스 계정)을 나눈 절차([ca-offline.md](ca-offline.md))만 쓰면 없어진다. 실서버를 그 절차로 옮기는 일은 끝나지 않았다.
+- `nftables.service`를 켜거나 다시 읽게 하면 `/etc/nftables.conf`의 `flush ruleset`이 모든 표를 지운다. 제어 서버 유닛은 `PartOf`·`ReloadPropagatedFrom`으로 같이 다시 시작하거나 다시 읽어 연결 제한을 되건다. 게이트웨이 유닛은 다시 시작만 따라간다(`PartOf`). 다시 읽기를 따라가지 않으므로, 그때는 `systemctl restart homevpn-gateway`로 되살린다.
 
 ## 되돌리는 방법
 

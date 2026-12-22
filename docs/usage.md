@@ -13,7 +13,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
-| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 코드만 있고 서버에 설치하지 않았다(사용자 승인 대기). 실제 집 PC에도 아직 설치하지 않았다 |
+| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 설치했지만 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다 |
 | Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). systemd 유닛과 설치 스크립트가 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
@@ -60,7 +60,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 }
 ```
 
-`homes.home`의 `reach_check`와 `dns`는 권장안이다(사용자 확정 전). `reach_check`는 서울 서버의 제어 서버 포트(TCP 8443, 이미 열려 있음), `dns`는 공용 DNS다. 집 공유기 DNS는 사설 대역이라 Agent가 막는다.
+`homes.home`의 `reach_check`와 `dns`는 권장안이다(사용자 확정 전). `reach_check`는 서울 서버의 제어 서버 포트(TCP 8443), `dns`는 공용 DNS다. 집 공유기 DNS는 사설 대역이라 Agent가 막는다.
 
 `exits`와 `homes`의 이름은 출구 이름이다(`connect <이름>`). 둘에 같은 이름이 있으면 거부한다. `homes`는 넣지 않아도 된다. 둘 다 비면 거부한다.
 
@@ -92,7 +92,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `reach_check` | **필수.** 전달 확인 대상 | `IPv4:포트`. 기본값은 없다. 권장안(사용자 확정 전): `<서울 서버 공인 IPv4>:8443` |
 | `control_server` | 제어 서버 | `IPv4:포트` |
 | `control_certificate`, `control_key`, `control_ca` | 이 기기의 제어 서버용 인증서·키, 사설 CA 인증서 | PEM 경로 |
-| `stun_server` | STUN 서버 | `IPv4:포트`. 실서버는 `<서울 서버 공인 IPv4>:3478`(STUN 응답기). 응답기는 코드만 있고 서버에 아직 설치하지 않았다(승인 대기). 차단표가 이 주소로 가는 STUN만 허용한다 |
+| `stun_server` | STUN 서버 | `IPv4:포트`. 실서버는 `<서울 서버 공인 IPv4>:3478`(STUN 응답기). 응답기는 서울 서버에서 돌고 있다. 차단표가 이 주소로 가는 STUN만 허용한다 |
 
 - 확인 서버는 `GET /`에 `HTTP/1.0 200` 또는 `HTTP/1.1 200`과 본문에 IPv4 주소 하나를 돌려줘야 한다.
 - 게이트웨이의 **공인** IP를 확인 서버로 쓰면 항상 BLOCKED가 된다. 게이트웨이 공인 주소로 가는 트래픽은 터널 밖으로 나가고 차단표가 막는다. 터널 주소(`10.66.0.1`)는 터널 안으로 가므로 괜찮다.
@@ -169,7 +169,7 @@ homevpn: seoul: CONNECTED
 
 ### `homevpn connect <집 이름> [--path direct]`
 
-설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 서울 서버의 STUN 응답기를 아직 설치하지 않아(사용자 승인 대기) 실제 회선에서는 아직 쓸 수 없다.
+설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 실제 회선에서는 아직 쓸 수 없다. 서울 서버의 STUN 응답기는 설치했고, 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다.
 
 - **연결 프로세스가 앞에서 계속 돈다.** 집 출구는 어댑터(루프백 UDP ↔ ICE 소켓)가 살아 있어야 터널이 흐르기 때문이다. CONNECTED를 출력한 뒤에도 명령이 끝나지 않는다. 다른 터미널에서 `status`를 본다. 서비스로 돌릴 때는 systemd 등이 이 명령을 그대로 띄운다(유닛은 아직 없다).
 - **끝낼 때는 `homevpn disconnect`.** 연결 프로세스에 SIGTERM을 보내고 끝날 때까지(최대 5초, 넘으면 SIGKILL) 기다린 뒤 클라우드 출구와 같은 순서로 정리한다. 연결 프로세스는 종료 코드 0으로 끝난다.
@@ -292,10 +292,10 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, `egress_check` 주소와 포트. 게이트웨이 엔드포인트를 쓰면: 서버에서 `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress`에 `메타데이터 조회 실패`가 있는가(그때 엔드포인트는 503으로 답한다. 기록되는 오류는 `확인 서버 응답 코드가 200이 아님: HTTP/1.0 503 ...` 또는 마감 직전이면 `확인 서버 응답 읽기 실패: ...`), 터널 대역을 바꿨다면 유닛의 `IPAddressAllow`도 바꿨는가 |
 | `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent)과, 대상이 그 포트를 듣는지. 대상이 죽어도 이 오류다 |
 | `ICE 연결성 검사 시간 초과` | 집 출구. 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계가 필요), Agent가 떠 있는지 |
-| `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인 |
+| `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인. 집 PC의 `status.json`에서 `last_cut`의 `reason`이 `집 공인 주소를 확인하지 못함`으로 시작하면 Agent 설정의 `stun_server`와 서버의 STUN 응답기·UDP 3478을 확인한다 |
 | `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 Agent 공개키 |
 | `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
-| `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 집 PC가 STUN 서버에 닿지 않거나, 서로 다른 srflx가 둘(업링크 둘 등)이거나, srflx 없이 공인 host 주소도 하나가 아닐 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 보고, Agent 설정의 `stun_server`와 서버의 STUN 응답기·UDP 3478을 확인한다 |
+| `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 서로 다른 srflx가 둘(업링크 둘 등)일 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 본다 |
 | `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
 | `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 `connect` |
 | `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
@@ -363,7 +363,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
 
 **서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`만 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4.
 
-**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. 지금 실서버의 CA 키는 아직 서버 안에 있고, 서버 밖으로 옮기는 일은 사용자와 함께 할 예정이다. 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
+**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. CA 키를 서버 밖으로 옮기는 일은 아직 끝나지 않았다(서버의 `ca.key`를 지우지 않았다. 그때까지는 서버가 뚫리면 CA 키도 넘어간다). 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
 
 | 명령 | 하는 일 |
 |---|---|
@@ -386,7 +386,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
    openssl pkey -in device.key -pubout -outform DER | sha256sum
    ```
 
-   CSR의 주체는 정확히 `CN=<이름>`이어야 한다. Windows의 Git Bash에서는 `/CN=…`이 경로로 바뀌므로 `MSYS_NO_PATHCONV=1 openssl req …`처럼 앞에 붙인다.
+   CSR의 주체는 정확히 `CN=<이름>`이어야 한다. Windows의 Git Bash에서는 `/CN=…`이 경로로 바뀌므로 `MSYS_NO_PATHCONV=1 openssl req …`처럼 앞에 붙인다. openssl 1.1.1에는 `-noenc`가 없으므로 `-nodes`로 바꾼다.
 
 2. CSR 파일과 기기의 WireGuard 공개키를 CA 키가 있는 곳으로 옮긴다. 지문은 기기 화면에서 읽어 따로 전달한다(CSR과 같은 경로로 받지 않는다).
 3. 승인한다. 지문이 CSR과 다르거나 CSR 주체가 `CN=<이름>`이 아니면 서명하지 않는다.
@@ -396,7 +396,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
      .venv/bin/python -m control.admin --dir <디렉터리> approve <이름> client device.csr <WireGuard 공개키> --expect <지문> --out device.pem
      ```
 
-   - **이전 뒤(CA 키가 관리 PC에 있을 때):** 관리 PC에서 서명하고, 인증서만 서버로 보내 등록한다.
+   - **이전 뒤(CA 키가 서버 밖에 있을 때):** CA 키가 있는 곳에서 서명하고, 인증서만 서버로 보내 등록한다.
 
      ```
      python -m control.admin --dir <CA 보관 폴더> sign <이름> device.csr --expect <지문> --out device.pem
@@ -492,12 +492,13 @@ sudo systemctl restart homevpn-gateway
 - 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
 - 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
 - 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다. Windows에서는 쓸 수 없다.
-- 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
-- 서울 서버의 STUN 응답기를 설치하지 않아 집 출구는 실제 회선에서 아직 쓸 수 없다(코드는 있음, 사용자 승인 대기. 설치 절차는 [porting-manual.md](porting-manual.md) 6.10). 서버 쪽에 남은 준비는 이것 하나다(별도의 송신 IP 확인 서버는 필요 없다).
+- 집 출구는 실제 회선에서 아직 쓸 수 없다. 서울 서버의 제어 서버와 STUN 응답기는 배포했지만([porting-manual.md](porting-manual.md) 6장), 기기 등록과 쌍 승인(6.4), 집 PC의 Agent 설치(7장), 두 회선 시험이 남았다. 별도의 송신 IP 확인 서버는 필요 없다.
+- 집 출구: Agent가 집 공인 주소를 확인하지 못하면(STUN 무응답이고 직접 가진 공인 주소도 하나가 아닐 때) 연결되지 않는다. 그 주소를 막을 수 없어 터널을 열지 않는다.
+- 집 출구: Agent는 연결을 시작할 때 본 집 공인 주소를 터널에서 막는다. 연결 중에 집 공인 주소가 바뀌면 새 주소는 다음 연결부터 막힌다. 업링크가 둘인 집 PC에서는 한쪽 공인 주소를 막지 못할 수 있다(코드로 확인, 시험 안 함).
 - 집 출구: 진단 포트가 답하는 집 주소는 Agent가 STUN으로 본 주소다. 같은 내부 주소를 같은 공인 주소로 묶지 않는 NAT나 업링크가 둘인 집 PC에서는 터널 트래픽의 실제 송신 주소와 다를 수 있다(RFC 근거, 실측 아님).
 - 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
