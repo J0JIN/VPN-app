@@ -516,10 +516,14 @@ mod tests {
             .spawn()
             .unwrap();
         drop(held);
-        let after = running_pid(&config);
+        // 자식은 exec한 뒤에 fd를 닫으므로 잠깐 기다릴 수 있다. 자식은 그보다 오래 산다.
+        let released = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            running_pid(&config).is_none()
+        });
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(after, None);
+        assert!(released, "자식 프로세스가 잠금을 쥔 채 남음");
         fs::remove_file(pid_path(&config)).unwrap();
         fs::remove_dir(&state_dir).unwrap();
     }
