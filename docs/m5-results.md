@@ -11,7 +11,7 @@
 | 터널 | WireGuardNT(`wireguard.dll`)를 직접 쓴다. 공식 WireGuard 앱과 embeddable `tunnel.dll`은 쓰지 않는다 |
 | 차단(누수 방지) | WFP(Windows Filtering Platform) 영구 필터. 프로세스가 죽어도, 재부팅 뒤에도 차단이 남는다. `disconnect`가 앱의 provider에 속한 필터만 지운다 |
 | 차단 예외 | 앱 프로세스가 게이트웨이로 보내는 WireGuard UDP, 루프백, 터널 인터페이스의 IPv4, 터널 DNS(53), DHCPv4·DHCPv6, NDP |
-| 연결 중 내부망 | 차단한다. 집 PC SSH를 포함한 사설 대역은 연결 중에 닿지 않는다 |
+| 연결 중 내부망 | 차단한다. 사설 대역은 연결 중에 닿지 않는다 |
 | 프로세스 구조 | 관리자 권한의 상주 프로세스가 어댑터를 쥐고, CLI는 이름 있는 파이프로 명령한다. Windows 서비스 등록은 W4에서 한다 |
 | 첫 시험 환경 | 이 PC 안의 Oracle VirtualBox 가상 머신. 이 PC의 방화벽·경로·DNS를 바꾸는 실행은 하지 않는다 |
 | 추가 승인 | `windows-sys` 0.101, `wireguard.dll` 1.1(수정 없이 함께 배포), `windows-service` 0.8.1(W4). 이 밖의 추가는 다시 승인받는다 |
@@ -85,12 +85,10 @@
 |---|---|
 | OS | Windows 11 Home 26300, 64비트 |
 | 가상화 | VBS와 메모리 무결성(HVCI)이 동작 중이라 Windows 하이퍼바이저가 켜져 있음. Windows Hypervisor Platform 기능은 꺼져 있음. Hyper-V와 Windows Sandbox는 Home에서 쓸 수 없음 **[확인: Microsoft Learn]** |
-| WSL | 설치돼 있지 않음 |
-| 기존 VPN 어댑터 | 다른 VPN 소프트웨어의 어댑터가 둘 있음. A08(다른 VPN 설정 보존) 시험 대상 |
-| 네트워크 | 유선 DHCP, IPv4만(전역 IPv6 없음) |
-| Rust | rustup으로 stable-x86_64-pc-windows-msvc 설치(사용자 승인). rustc 1.100.1(Target PC와 같음). `~/.rustup` 1,339MB, `~/.cargo` 172MB. rustup-init은 서명이 없어 공식 sha256과 대조한 뒤 실행 |
-| Build Tools | VS Build Tools 2022의 C++ 워크로드(`--includeRecommended`, Windows SDK 10.0.26100 포함) 설치(사용자 승인). BuildTools 3.35GB, Windows Kits 1.69GB, 설치 캐시 1.23GB |
-| 빌드 | `cargo build`, `cargo test` 동작 확인. 빌드 산출물은 `CARGO_TARGET_DIR`로 OneDrive 밖에 둔다(세션 환경 변수) |
+| 시험 조건의 한계 | IPv6 경로가 없어 IPv6 통신은 이 PC에서 확인할 수 없음 |
+| Rust | rustup으로 stable-x86_64-pc-windows-msvc 설치(사용자 승인). rustc 1.100.1(Target PC와 같음). rustup-init은 서명이 없어 공식 sha256과 대조한 뒤 실행 |
+| Build Tools | VS Build Tools 2022의 C++ 워크로드(`--includeRecommended`, Windows SDK 10.0.26100 포함) 설치(사용자 승인). |
+| 빌드 | `cargo build`, `cargo test` 동작 확인. 빌드 산출물은 `CARGO_TARGET_DIR`로 저장소 밖에 둔다 |
 
 ### wireguard-nt 1.1
 

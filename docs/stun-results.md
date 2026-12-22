@@ -19,7 +19,7 @@
 | 응답 조건 | 메시지 유형 0x0001, 매직 쿠키 0x2112A442, 헤더의 길이 필드가 실제 길이와 같고 4의 배수일 때만 답한다. 속성이 붙은 요청에도 답하지만 속성은 읽지도 되돌리지도 않는다. 548바이트보다 긴 요청은 549바이트까지만 읽혀 길이가 맞지 않으므로 버린다(시험) |
 | 응답 | Binding Success, 요청의 트랜잭션 ID, `XOR-MAPPED-ADDRESS`(요청이 온 주소와 포트). 32바이트로, 가장 작은 요청 20바이트의 1.6배다. 요청이 온 주소로만 보낸다 |
 | 전체 상한 | 1초 창마다 응답 200개. 넘으면 응답하지 않는다 |
-| 출발지별 제한 | `scripts/stun-firewall.nft`. 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘는 것은 버리고 센다. 출발지 집합은 65536개까지다. 가득 차면(위조 출발지가 1분 안에 그보다 많으면) 새 출발지는 제한 없이 통과하고 응답기의 전체 상한만 남는다. 게이트웨이 표(`homevpn_gateway`)나 제어 서버 표(`homevpn_control`)와 겹치지 않는다 |
+| 출발지별 제한 | `scripts/stun-firewall.nft`. 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘는 것은 버리고 센다. 출발지 집합은 65536개까지다. 가득 차면 새 출발지는 제한 없이 통과하고 응답기의 전체 상한만 남는다. 게이트웨이 표(`homevpn_gateway`)나 제어 서버 표(`homevpn_control`)와 겹치지 않는다 |
 | 유닛 | `scripts/homevpn-stun.service`. `DynamicUser`, `ExecStartPre=+nft -f`, `PartOf`와 `ReloadPropagatedFrom=nftables.service`(ruleset이 비워지면 다시 건다), `Restart=always`, 샌드박스(제어 서버 유닛과 같은 항목, `RestrictAddressFamilies=AF_INET`, `MemoryMax=64M`, `TasksMax=4`) |
 | 송신 제한 | 응답 상대가 인터넷의 아무 주소라 허용 목록은 쓸 수 없다. `IPAddressDeny=169.254.0.0/16 10.66.0.0/24`로 메타데이터와 게이트웨이 터널 대역만 막는다 |
 | 설치 | `scripts/install-stun.sh`. 코드, nft, 유닛을 넣고 다시 시작한다. 설치와 갱신이 같은 명령이다 |
@@ -46,14 +46,14 @@
 
 ### 실서버 결과(2026-12-22)
 
-`main` 0176fab의 파일을 위 순서로 설치했다. Lightsail의 UDP 3478(모든 IPv4)은 사용자가 열었다. 서버는 Ubuntu 24.04.5, systemd 255, nftables 1.0.9, Python 3.12.3이다.
+`main` 0176fab의 파일을 위 순서로 설치했다. 서버는 Ubuntu 24.04.5, systemd 255, nftables 1.0.9, Python 3.12.3이다.
 
 | 항목 | 결과 |
 |---|---|
 | 설치 | `active`, 재시작 0회. 0.0.0.0:3478에서 듣는다 |
 | 되돌리기 예약 | 설치 전에 걸고, 새 SSH 접속·서비스·nft 표를 확인한 뒤 취소했다. 타이머가 없어진 것을 확인했다. 예약된 되돌리기 자체는 실행해 보지 않았다 |
 | 기존 서비스와 nft 표 | 게이트웨이, 송신 IP 확인, 제어 서버의 시작 시각이 설치 전후로 같다(재시작 없음). `homevpn_gateway`, `homevpn_control` 표가 남아 있다 |
-| 인터넷 경유 Binding | 개발 PC(서울 터널 밖)에서 보낸 요청에 32바이트 응답. 돌아온 주소가 `checkip.amazonaws.com`이 본 공인 IPv4와 같다 |
+| 인터넷 경유 Binding | 서울 터널 밖의 기기에서 보낸 요청에 32바이트 응답. 돌아온 주소가 `checkip.amazonaws.com`이 본 공인 IPv4와 같다 |
 | 출발지별 제한 | 같은 출발지에서 50개를 몰아 보내 10개에 응답(1회). nft counter는 40개 |
 | `systemd-analyze verify` | 경고 없음 |
 | `systemd-analyze security` | 1.5 OK |

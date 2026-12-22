@@ -328,7 +328,7 @@ EOF
   block_gateway add && ip netns exec isp nft add chain ip lab_block_gateway forward '{ type filter hook forward priority 0; ip daddr 203.0.113.10 udp dport 51820 drop; }'
   kill_connect_when kill-during-verify - grep -q homevpn /etc/resolv.conf
 
-  # 손으로 하는 복구(앱 없이). docs/m1-results.md의 "잠겼을 때의 복구 절차"와 같은 명령이다.
+  # 손으로 하는 복구(앱 없이). docs/usage.md의 "네트워크가 잠겼을 때의 복구"와 같은 명령이다.
   hv connect seoul
   check "손 복구 전: CONNECTED" status_is CONNECTED seoul
   in_cli sh -c "

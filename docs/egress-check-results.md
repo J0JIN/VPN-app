@@ -17,7 +17,7 @@
 
 | 방법 | 신뢰 근거 | 버린 이유 / 고른 이유 |
 |---|---|---|
-| 메타데이터(IMDSv2) | 하이퍼바이저가 주는 링크 로컬 응답. 인터넷을 거치지 않아 경로 중간에서 위조할 수 없다. 서버에서 v1(토큰 없음)은 401로 거부되고 v2는 고정 IP(`homevpn-gateway-ip`)를 돌려주는 것을 확인했다 | 고름. 바깥 의존과 전송량이 없다 |
+| 메타데이터(IMDSv2) | 하이퍼바이저가 주는 링크 로컬 응답. 인터넷을 거치지 않아 경로 중간에서 위조할 수 없다. 서버에서 v1(토큰 없음)은 401로 거부되고 v2는 고정 IP를 돌려주는 것을 확인했다 | 고름. 바깥 의존과 전송량이 없다 |
 | 바깥 확인 서비스를 HTTPS로 조회 | 웹 PKI. 실제로 밖에서 보이는 주소를 본다 | 버림. 그 서비스의 가용성과 응답 형식에 다시 묶인다. 이 엔드포인트를 만든 이유가 그 의존을 없애는 것이다 |
 
 - 읽은 값은 60초 동안 쓴다. 다시 읽다가 실패하면 503으로 답한다. 옛 값으로 답하지 않는다. 클라이언트는 200이 아니면 재시도하다 마감에 BLOCKED가 된다.
@@ -73,25 +73,9 @@
 - `make lab-control`: 이 PR은 `control/`과 실험망의 제어 경로를 바꾸지 않는다.
 - 메타데이터가 다른 주소를 돌려주는 경우(고정 IP 교체)의 실서버 시험. 단위 시험에서 다른 값·잘못된 값을 다루고, 클라이언트의 "송신 IP 불일치" 경로는 `lab-exit-blocked`가 본다.
 
-## 서버에서 한 변경
+## 설치 방법
 
-```bash
-# 백업(되돌리기용)
-sudo mkdir -p -m 0700 /root/seoul-services-backup
-sudo cp -a /usr/local/lib/homevpn-gateway/gateway.sh /etc/homevpn-gateway/gateway.conf /root/seoul-services-backup/
-sudo nft list ruleset | sudo tee /root/seoul-services-backup/ruleset-before.nft
-# 10분 뒤 자동 되돌림 예약 → 새 SSH 접속 확인 뒤 취소(systemctl stop homevpn-revert.timer)
-sudo systemd-run --unit=homevpn-revert --on-active=10min /bin/sh -c '...되돌리는 명령과 같음...'
-# 설치
-sudo install -m 0755 gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh
-sudo install -m 0644 egress_check.py /usr/local/lib/homevpn-gateway/egress_check.py
-sudo install -m 0644 homevpn-egress.service /etc/systemd/system/homevpn-egress.service
-echo EGRESS_CHECK_PORT=8080 | sudo tee -a /etc/homevpn-gateway/gateway.conf
-sudo systemctl daemon-reload && sudo systemctl enable homevpn-egress
-sudo systemctl restart homevpn-gateway   # 2026-12-21 15:32:07~08 UTC, 터널 약 1초 끊김
-# 리뷰 반영 재배포: 같은 예약(homevpn-revert2)과 설치 세 줄, 게이트웨이 재시작 15:46:37~38 UTC
-# 검증 중 서버 재부팅 1회(15:37 UTC 무렵, 약 1분)
-```
+기존 `gateway.sh`와 `gateway.conf`를 백업하고, 10분 뒤 자동으로 되돌리는 예약(`systemd-run --on-active=10min`)을 건 뒤 설치했다. 새 SSH 접속을 확인하고 예약을 취소했다. 게이트웨이 재시작 때 터널이 약 1초 끊겼다. 명령은 [porting-manual.md](porting-manual.md) 4.8에 있다.
 
 ## 되돌리는 방법
 
@@ -99,8 +83,8 @@ sudo systemctl restart homevpn-gateway   # 2026-12-21 15:32:07~08 UTC, 터널 �
 sudo systemctl disable --now homevpn-egress
 sudo rm /etc/systemd/system/homevpn-egress.service /usr/local/lib/homevpn-gateway/egress_check.py
 sudo systemctl daemon-reload
-sudo cp /root/seoul-services-backup/gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh
-sudo cp /root/seoul-services-backup/gateway.conf /etc/homevpn-gateway/gateway.conf
+sudo cp <백업 폴더>/gateway.sh /usr/local/lib/homevpn-gateway/gateway.sh
+sudo cp <백업 폴더>/gateway.conf /etc/homevpn-gateway/gateway.conf
 sudo systemctl restart homevpn-gateway
 ```
 
