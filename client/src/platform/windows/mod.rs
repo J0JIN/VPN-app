@@ -1,7 +1,8 @@
 //! Windows에서 시스템에 실제로 적용하는 부분: WFP 차단표, WireGuardNT 터널, 터널 어댑터의 주소·경로·DNS, 상태 파일.
 //! 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 그래서 connect가 CONNECTED 뒤에도 끝나지 않고 터널을 유지하고,
-//! disconnect는 이름 있는 이벤트로 그 프로세스에 끝내라고 알린다. 그 프로세스가 죽으면 터널은 사라지고 차단표는 남는다.
-//! 이벤트는 connect가 시스템을 바꾸기 전에 만들고 프로세스가 끝날 때 닫힌다. 그래서 disconnect는 진행 중인 connect도 기다린다.
+//! disconnect는 이름 있는 이벤트로 그 프로세스에 끝내라고 알린다. 그 프로세스가 죽으면 터널과 터널 허용은 사라지고 차단표는 남는다.
+//! 시스템을 바꾸는 명령(connect, disconnect)은 먼저 private namespace를 만들어 소유권을 얻고 프로세스가 끝날 때 놓는다.
+//! 그래서 둘이 겹치지 않고, disconnect는 진행 중인 connect도 기다린다.
 
 mod ip;
 mod rules;
@@ -18,24 +19,37 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{CreateWellKnownSid, WinBuiltinAdministratorsSid};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW, CreateEventW,
+    CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenEventW, OpenPrivateNamespaceW, SetEvent,
+    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
 };
 
 const ADAPTER_NAME: &str = "HomeVPN";
 /// 고정 GUID. 연결할 때마다 새 네트워크(프로필)로 잡히지 않게 한다.
 const ADAPTER_GUID: GUID = GUID::from_u128(0x189dd6bb_52a1_4bd9_b013_efa1e822bab4);
-/// Global 이름 공간이라 관리자 권한이 있어야 만들 수 있다. 만든 프로세스의 기본 권한을 따른다.
-const DISCONNECT_EVENT: &str = "Global\\HomeVPN-disconnect";
+/// 관리자 SID를 경계로 둔 private namespace. 일반 사용자는 이 이름을 먼저 만들거나 열 수 없다.
+const NAMESPACE: &str = "HomeVPN";
+const DISCONNECT_EVENT: &str = "HomeVPN\\disconnect";
 
-static ADAPTER: Mutex<Option<tunnel::Adapter>> = Mutex::new(None);
-/// 닫지 않는다. 프로세스가 끝날 때 닫혀야 disconnect가 상태 파일 쓰기까지 끝난 것으로 볼 수 있다.
+/// 터널과 그 허용 필터. 필드는 적힌 순서로 놓이므로 허용이 먼저 사라진다.
+struct Tunnel {
+    _permit: wfp::TunnelPermit,
+    adapter: tunnel::Adapter,
+}
+
+static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
+/// 소유권을 얻은 뒤 만든 이벤트. 이것도 네임스페이스도 닫지 않는다. 프로세스가 끝날 때 닫혀야 다음 명령이
+/// 상태 파일 쓰기까지 끝난 것으로 볼 수 있다.
 static DISCONNECT: OnceLock<OwnedHandle> = OnceLock::new();
 
-fn adapter() -> MutexGuard<'static, Option<tunnel::Adapter>> {
-    ADAPTER
+fn tunnel() -> MutexGuard<'static, Option<Tunnel>> {
+    TUNNEL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -45,17 +59,103 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// 이벤트가 없으면 None. 그 밖의 실패(권한 등)는 연결 프로세스가 없다고 단정할 수 없어 오류로 멈춘다.
-fn open_event(access: u32) -> Result<Option<OwnedHandle>, String> {
-    let handle = unsafe { OpenEventW(access, 0, wide(DISCONNECT_EVENT).as_ptr()) };
-    if !handle.is_null() {
-        return Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle) }));
+fn os_error(call: &str, error: std::io::Error) -> String {
+    if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+        return format!("{call} 실패: 관리자 권한 필요");
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-        return Ok(None);
+    format!("{call} 실패: {error}")
+}
+
+fn last_error() -> std::io::Error {
+    std::io::Error::last_os_error()
+}
+
+fn is_code(error: &std::io::Error, codes: &[u32]) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&(code as u32)))
+}
+
+/// 관리자 그룹 SID를 넣은 경계로 네임스페이스를 만들거나 연다. 안쪽 Err는 그 호출의 오류다.
+fn with_boundary(
+    call: impl FnOnce(*const std::ffi::c_void) -> HANDLE,
+) -> Result<Result<HANDLE, std::io::Error>, String> {
+    // SID의 최대 크기는 68바이트(SECURITY_MAX_SID_SIZE)이고 4바이트 정렬이 필요하다.
+    let mut sid = [0u32; 17];
+    let mut size = size_of_val(&sid) as u32;
+    let sid: *mut std::ffi::c_void = sid.as_mut_ptr().cast();
+    unsafe {
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid,
+            &mut size,
+        ) == 0
+        {
+            return Err(os_error("CreateWellKnownSid", last_error()));
+        }
+        let mut boundary = CreateBoundaryDescriptorW(wide(NAMESPACE).as_ptr(), 0);
+        if boundary.is_null() {
+            return Err(os_error("CreateBoundaryDescriptorW", last_error()));
+        }
+        if AddSIDToBoundaryDescriptor(&mut boundary, sid) == 0 {
+            let error = os_error("AddSIDToBoundaryDescriptor", last_error());
+            DeleteBoundaryDescriptor(boundary);
+            return Err(error);
+        }
+        let handle = call(boundary);
+        let error = last_error();
+        DeleteBoundaryDescriptor(boundary);
+        Ok(if handle.is_null() {
+            Err(error)
+        } else {
+            Ok(handle)
+        })
     }
-    Err(format!("disconnect 이벤트 열기 실패: {error}"))
+}
+
+/// 소유권을 얻으면 true, 다른 homevpn이 쥐고 있으면 false.
+fn claim() -> Result<bool, String> {
+    let namespace = with_boundary(|boundary| unsafe {
+        CreatePrivateNamespaceW(std::ptr::null(), boundary, wide(NAMESPACE).as_ptr())
+    })?;
+    // 핸들은 프로세스가 끝날 때 닫힌다.
+    match namespace {
+        Ok(_) => {}
+        Err(error) if is_code(&error, &[ERROR_ALREADY_EXISTS]) => return Ok(false),
+        Err(error) => return Err(os_error("CreatePrivateNamespaceW", error)),
+    }
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(DISCONNECT_EVENT).as_ptr()) };
+    if event.is_null() {
+        return Err(os_error("CreateEventW", last_error()));
+    }
+    DISCONNECT
+        .set(unsafe { OwnedHandle::from_raw_handle(event) })
+        .map_err(|_| "이 프로세스가 이미 소유권을 가지고 있음".to_string())?;
+    Ok(true)
+}
+
+/// 소유한 프로세스가 있으면 그 네임스페이스를 연 채로 work를 부른다. 없으면 None.
+/// 바로 닫는다. 열어 두면 다음 명령이 이미 있는 것으로 볼 수 있다.
+fn with_holder<T>(work: impl FnOnce() -> T) -> Result<Option<T>, String> {
+    let namespace = with_boundary(|boundary| unsafe {
+        OpenPrivateNamespaceW(boundary, wide(NAMESPACE).as_ptr())
+    })?;
+    let namespace = match namespace {
+        Ok(namespace) => namespace,
+        Err(error) if is_code(&error, &[ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]) => {
+            return Ok(None)
+        }
+        Err(error) => return Err(os_error("OpenPrivateNamespaceW", error)),
+    };
+    let result = work();
+    unsafe { ClosePrivateNamespace(namespace, 0) };
+    Ok(Some(result))
+}
+
+/// connect나 disconnect를 하고 있는 프로세스가 없다고 확인했는지. 확인하지 못하면(권한 등) false.
+pub fn holder_missing() -> bool {
+    matches!(with_holder(|| ()), Ok(None))
 }
 
 /// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. std의 rename은 Windows에서 기존 파일을 바꿔 넣는다.
@@ -70,7 +170,7 @@ pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::
 }
 
 pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
-    wfp::apply(&rules::killswitch_rules(exit.endpoint, None))
+    wfp::apply(&rules::killswitch_rules(exit.endpoint))
 }
 
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
@@ -83,27 +183,15 @@ pub fn remove_killswitch() -> Result<(), String> {
     wfp::remove()
 }
 
-/// 이 프로세스가 연결을 맡는다는 표시로 이벤트를 만든다. 다른 connect가 이미 있으면 그 터널과 차단표를 건드리지 않고 거부한다.
+/// 다른 connect가 이미 있으면 그 터널과 차단표를 건드리지 않고 거부한다.
 pub fn claim_connection() -> Result<(), String> {
-    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(DISCONNECT_EVENT).as_ptr()) };
-    if handle.is_null() {
-        return Err(format!(
-            "disconnect 이벤트 만들기 실패: {}",
-            std::io::Error::last_os_error()
-        ));
+    if claim()? {
+        return Ok(());
     }
-    let already_exists =
-        std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
-    let event = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if already_exists {
-        return Err(
-            "다른 homevpn connect 프로세스가 연결 중이거나 터널을 유지하고 있음. homevpn status로 확인하고, 끊으려면 homevpn disconnect"
-                .into(),
-        );
-    }
-    DISCONNECT
-        .set(event)
-        .map_err(|_| "이 프로세스가 이미 연결을 맡고 있음".to_string())
+    Err(
+        "다른 homevpn이 연결 중이거나, 터널을 유지하거나, 해제하고 있음. homevpn status로 확인하고, 끊으려면 homevpn disconnect"
+            .into(),
+    )
 }
 
 /// 연결하는 동안 disconnect가 요청됐는지. 그랬다면 CONNECTED로 기록하지 않고 끝낸다.
@@ -113,28 +201,30 @@ pub fn disconnect_requested() -> bool {
     })
 }
 
-/// 어댑터를 만들고 설정한 뒤, 터널 허용을 더한 차단표로 바꾸고 올린다. 주소, MTU, DNS는 이 어댑터에만 넣는다.
+/// 어댑터를 만들고 설정한 뒤, 터널 허용을 더하고 올린다. 주소, MTU, DNS는 이 어댑터에만 넣는다.
 /// 중간에 실패하면 어댑터가 놓이며 지워진다(그 위의 주소, DNS도 함께).
 pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
     let adapter = tunnel::Adapter::create(ADAPTER_NAME, &ADAPTER_GUID)?;
     adapter.configure(exit, private_key)?;
     let luid = adapter.luid();
-    // 이전 차단표를 지우고 다시 거는 것이 한 트랜잭션이라 그 사이에 빈틈이 없다.
-    wfp::apply(&rules::killswitch_rules(exit.endpoint, Some(luid)))?;
+    let permit = wfp::TunnelPermit::add(luid)?;
     adapter.up()?;
     ip::set_address(luid, exit.tunnel_address, exit.tunnel_prefix)?;
     ip::set_mtu_and_metric(luid)?;
     ip::set_dns(luid, &exit.dns)?;
-    *self::adapter() = Some(adapter);
+    *tunnel() = Some(Tunnel {
+        _permit: permit,
+        adapter,
+    });
     Ok(())
 }
 
 /// 터널 어댑터에 전체 IPv4 경로를 둔다. WireGuardNT가 게이트웨이로 가는 자기 패킷이 터널로 되돌아가지 않게 경로를 고르므로
 /// 게이트웨이 주소의 예외 경로는 두지 않는다.
 pub fn setup_routing(_gateway: Ipv4Addr) -> Result<(), String> {
-    let luid = adapter()
+    let luid = tunnel()
         .as_ref()
-        .map(tunnel::Adapter::luid)
+        .map(|tunnel| tunnel.adapter.luid())
         .ok_or("터널 어댑터가 없음")?;
     ip::add_full_tunnel_routes(luid)
 }
@@ -144,7 +234,7 @@ pub fn remove_routing(_gateway: Option<Ipv4Addr>) {}
 
 /// 이 프로세스가 쥔 터널을 놓는다. 다른 프로세스의 터널은 stop_holder로 끝낸다.
 pub fn remove_tunnel() -> Result<(), String> {
-    adapter().take();
+    tunnel().take();
     Ok(())
 }
 
@@ -152,7 +242,7 @@ pub fn remove_tunnel() -> Result<(), String> {
 pub fn hold_until_disconnect() -> Result<(), String> {
     let event = DISCONNECT.get().ok_or("disconnect 이벤트가 없음")?;
     let result = unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) };
-    adapter().take();
+    tunnel().take();
     if result != WAIT_OBJECT_0 {
         return Err(format!(
             "disconnect 기다리기 실패({result}): {}. 터널을 내렸고 차단표는 남음",
@@ -162,22 +252,20 @@ pub fn hold_until_disconnect() -> Result<(), String> {
     Ok(())
 }
 
-/// 터널을 유지하는 connect 프로세스에 끝내라고 알리고, 그 프로세스가 터널을 놓을 때까지 기다린다.
-/// 그런 프로세스가 없으면 바로 성공한다. 끝나지 않으면 실패해 차단표를 남긴다.
+/// 터널을 유지하는 connect 프로세스에 끝내라고 알리고, 끝나면 소유권을 넘겨받는다. 그 뒤로 이 프로세스가 끝날 때까지
+/// 새 connect는 거부되므로 정리하는 동안 새 차단표를 지우는 일이 없다. 끝나지 않으면 실패해 차단표를 남긴다.
 /// 연결 중인 connect는 검증을 마친 뒤에야 끝나므로 `timeout`은 연결 제한 시간보다 길어야 한다.
 pub fn stop_holder(timeout: Duration) -> Result<(), String> {
-    let Some(event) = open_event(EVENT_MODIFY_STATE)? else {
-        return Ok(());
-    };
-    if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-        return Err(format!(
-            "disconnect 이벤트 알리기 실패: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    drop(event);
     let deadline = Instant::now() + timeout;
-    while open_event(SYNCHRONIZATION_SYNCHRONIZE)?.is_some() {
+    while !claim()? {
+        // 소유자가 아직 이벤트를 만들기 전이거나 막 끝났으면 열리지 않는다. 다음 차례에 다시 본다.
+        with_holder(|| unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide(DISCONNECT_EVENT).as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                drop(OwnedHandle::from_raw_handle(event));
+            }
+        })?;
         if Instant::now() >= deadline {
             return Err("터널을 유지하는 connect 프로세스가 끝나지 않음(차단표는 유지)".into());
         }
@@ -187,9 +275,14 @@ pub fn stop_holder(timeout: Duration) -> Result<(), String> {
 }
 
 /// 이 프로세스가 쥔 터널이 있으면 그것을, 없으면(status) 이름으로 연 어댑터를 본다. 어댑터가 없으면 false.
+/// 연결 프로세스가 없으면 터널도 없으므로 wireguard.dll을 부르지 않는다. 어댑터 열기에는 시간 제한이 없고,
+/// 죽은 프로세스가 남긴 장치를 정리하기도 해서 조회가 시스템을 바꾼다.
 pub fn handshake_done(exit: &Exit) -> Result<bool, String> {
-    if let Some(adapter) = adapter().as_ref() {
-        return adapter.handshake_done(&exit.public_key);
+    if let Some(tunnel) = tunnel().as_ref() {
+        return tunnel.adapter.handshake_done(&exit.public_key);
+    }
+    if holder_missing() {
+        return Ok(false);
     }
     match tunnel::Adapter::open(ADAPTER_NAME)? {
         Some(adapter) => adapter.handshake_done(&exit.public_key),

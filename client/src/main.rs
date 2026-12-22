@@ -51,9 +51,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
+const DEFAULT_CONFIG: &str = "/etc/homevpn/config.json";
+/// 폴더는 관리자만 쓸 수 있게 만들어 둔다(docs/usage.md). ProgramData의 기본 권한으로는 일반 사용자도 새 폴더를 만들 수 있다.
+#[cfg(windows)]
+const DEFAULT_CONFIG: &str = r"C:\ProgramData\HomeVPN\config.json";
+
 fn load_config() -> Result<Config, String> {
-    let path =
-        std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| "/etc/homevpn/config.json".into());
+    let path = std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.into());
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
     config::parse(&text)
@@ -410,11 +415,9 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         }
         tunnel_dead = !alive;
     }
-    // 연결 시도 중에 죽은 집 출구 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    // 연결 시도 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
     if let Some(saved) = saved.as_mut().filter(|saved| {
-        saved.state == State::Connecting
-            && config.homes.contains_key(&saved.exit)
-            && !home_running(config)
+        saved.state == State::Connecting && connection_process_missing(config, &saved.exit)
     }) {
         saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
         saved.error = Some(
@@ -425,13 +428,12 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
         // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.
         saved.state = plan::transition(saved.state, Event::CheckFailed)?;
-        saved.error = Some(
-            if config.homes.contains_key(&saved.exit) && !home_running(config) {
-                "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect".into()
-            } else {
-                "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into()
-            },
-        );
+        saved.error = Some(if connection_process_missing(config, &saved.exit) {
+            "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect"
+                .into()
+        } else {
+            "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into()
+        });
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();
     let report = plan::status(saved.as_ref(), exit, killswitch_active);
@@ -466,14 +468,15 @@ fn home_alive(_config: &Config, _name: &str) -> bool {
     false
 }
 
+/// 터널을 유지해야 할 프로세스가 없는지. Linux의 클라우드 출구는 커널이 유지하므로 해당하지 않는다.
 #[cfg(target_os = "linux")]
-fn home_running(config: &Config) -> bool {
-    home::running_pid(config).is_some()
+fn connection_process_missing(config: &Config, name: &str) -> bool {
+    config.homes.contains_key(name) && home::running_pid(config).is_none()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn home_running(_config: &Config) -> bool {
-    false
+#[cfg(windows)]
+fn connection_process_missing(_config: &Config, _name: &str) -> bool {
+    net::holder_missing()
 }
 
 fn main() -> ExitCode {

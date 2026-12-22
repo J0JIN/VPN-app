@@ -177,7 +177,7 @@ impl Adapter {
             )
         };
         let error = last_error();
-        // 개인키가 스택에 남지 않게 지운다.
+        // 드라이버에 넘긴 사본을 지운다. 파일에서 읽은 원본까지 지우지는 않는다.
         unsafe { std::ptr::write_volatile(&mut configuration.interface.private_key, [0; 32]) };
         if accepted == 0 {
             return Err(format!("WireGuard 설정 실패: {error}"));

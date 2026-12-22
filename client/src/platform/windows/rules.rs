@@ -6,6 +6,12 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 /// 지울 때 시도하는 필터 키 수. 규칙이 이보다 많아지면 키가 남으므로 함께 올린다(복구 스크립트도).
 pub const MAX_FILTERS: usize = 64;
 pub const BLOCK_RULES: usize = 4;
+/// 앞의 이만큼(전체 차단과 루프백 허용)은 부팅용 필터로도 넣는다. BFE가 뜨기 전에는 DHCP도 막는다.
+pub const BOOT_RULES: usize = 8;
+/// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
+pub const BOOT_KEY_START: usize = 32;
+/// 터널 허용의 키 번호.
+pub const TUNNEL_KEY: usize = 63;
 
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
@@ -66,8 +72,7 @@ const DHCPV6_SERVERS: Condition =
 
 /// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP, 게이트웨이로 가는 WireGuard UDP만 허용한다.
 /// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
-/// 터널 어댑터가 생기면(`tunnel`에 LUID) 그 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다.
-pub fn killswitch_rules(gateway: SocketAddrV4, tunnel: Option<u64>) -> Vec<Rule> {
+pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
     use Condition::*;
     use Layer::*;
     let mut rules: Vec<Rule> = [ConnectV4, ConnectV6, AcceptV4, AcceptV6]
@@ -140,13 +145,6 @@ pub fn killswitch_rules(gateway: SocketAddrV4, tunnel: Option<u64>) -> Vec<Rule>
             LINK_LOCAL,
         ],
     ));
-    if let Some(luid) = tunnel {
-        rules.push(permit(
-            "homevpn permit tunnel",
-            ConnectV4,
-            vec![LocalInterface(luid)],
-        ));
-    }
     rules.push(permit(
         "homevpn permit WireGuard to gateway",
         ConnectV4,
@@ -160,37 +158,36 @@ pub fn killswitch_rules(gateway: SocketAddrV4, tunnel: Option<u64>) -> Vec<Rule>
     rules
 }
 
+/// 터널 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다. LUID는 어댑터가 지워진 뒤 다른 어댑터가 받을 수 있으므로
+/// 영구 규칙(killswitch_rules)에 넣지 않는다.
+pub fn tunnel_rule(luid: u64) -> Rule {
+    permit(
+        "homevpn permit tunnel",
+        Layer::ConnectV4,
+        vec![Condition::LocalInterface(luid)],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rules() -> Vec<Rule> {
-        killswitch_rules("203.0.113.10:51820".parse().unwrap(), None)
+        killswitch_rules("203.0.113.10:51820".parse().unwrap())
     }
 
+    /// 영구 규칙에 들어가면 연결이 끝난 뒤에도 남는다.
     #[test]
-    fn tunnel_permit_only_when_adapter_exists() {
-        let tunnel = |rules: &[Rule]| {
-            rules
-                .iter()
-                .filter(|rule| {
-                    rule.conditions
-                        .iter()
-                        .any(|condition| matches!(condition, Condition::LocalInterface(_)))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert!(tunnel(&rules()).is_empty());
-        let with_tunnel = killswitch_rules("203.0.113.10:51820".parse().unwrap(), Some(77));
-        let permits = tunnel(&with_tunnel);
-        assert_eq!(permits.len(), 1);
-        assert_eq!(permits[0].layer, Layer::ConnectV4);
-        assert_eq!(permits[0].conditions, vec![Condition::LocalInterface(77)]);
-        assert!(permits[0].permit);
-        // 차단 규칙의 키 번호는 그대로다.
-        assert!(with_tunnel[..BLOCK_RULES].iter().all(|rule| !rule.permit));
-        assert!(with_tunnel.len() <= MAX_FILTERS);
+    fn tunnel_permit_is_ipv4_out_and_not_in_killswitch() {
+        assert!(!rules()
+            .iter()
+            .flat_map(|rule| &rule.conditions)
+            .any(|condition| matches!(condition, Condition::LocalInterface(_))));
+        let rule = tunnel_rule(77);
+        assert!(rule.permit);
+        assert_eq!(rule.weight, PERMIT_WEIGHT);
+        assert_eq!(rule.layer, Layer::ConnectV4);
+        assert_eq!(rule.conditions, vec![Condition::LocalInterface(77)]);
     }
 
     #[test]
@@ -212,6 +209,18 @@ mod tests {
                 .iter()
                 .any(|rule| rule.layer == layer && rule.conditions.is_empty()));
         }
+    }
+
+    #[test]
+    fn boot_rules_are_blocks_and_loopback_only() {
+        let rules = rules();
+        assert!(rules.len() <= BOOT_KEY_START);
+        const { assert!(BOOT_KEY_START + BOOT_RULES <= TUNNEL_KEY) };
+        const { assert!(TUNNEL_KEY < MAX_FILTERS) };
+        for rule in &rules[BLOCK_RULES..BOOT_RULES] {
+            assert_eq!(rule.conditions, vec![Condition::Loopback]);
+        }
+        assert!(!rules[BOOT_RULES].conditions.contains(&Condition::Loopback));
     }
 
     #[test]

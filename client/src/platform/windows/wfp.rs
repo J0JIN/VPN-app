@@ -1,9 +1,14 @@
 //! WFP(Windows Filtering Platform)에 차단표를 걸고 지운다. 관리자 권한이 필요하다.
 //! provider, sublayer, 필터를 모두 영구 객체로 만든다. 프로세스가 죽어도, 재부팅해도 남아 차단이 유지된다.
-//! 재부팅 때는 BFE가 시작되며 다시 적용되므로, 그 전(TCP/IP 시작~BFE 시작)의 짧은 구간은 막지 못한다.
+//! 영구 필터는 BFE가 시작돼야 적용된다. 그 전(TCP/IP 시작~BFE 시작)은 같은 provider의 부팅용 필터가 막는다.
+//! 한 provider에 두 종류가 다 있으면 부팅용에서 영구 필터로 넘어가는 사이에 빈틈이 없다(Microsoft Learn, WFP Basic Operation).
+//! 터널 허용만 dynamic 세션에 둔다. 연결 프로세스가 끝나거나 죽으면 BFE가 지우므로, 같은 LUID를 받은 다른 어댑터로 새지 않는다.
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
-use super::rules::{Condition, Layer, Rule, BLOCK_RULES, MAX_FILTERS};
+use super::rules::{
+    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_START, BOOT_RULES, MAX_FILTERS,
+    TUNNEL_KEY,
+};
 use super::wide;
 use std::ffi::c_void;
 use std::mem::zeroed;
@@ -44,16 +49,27 @@ fn check_ignoring_missing(call: &str, code: u32, missing: i32) -> Result<(), Str
 
 struct Engine(HANDLE);
 
+// BFE와의 RPC 세션 핸들이라 스레드에 묶이지 않는다. 한 번에 한 스레드만 쓰도록 호출하는 쪽이 Mutex로 감싼다.
+unsafe impl Send for Engine {}
+
 impl Engine {
-    /// 세션 설정 없이(NULL) 연다. dynamic 세션이 아니므로 닫아도 객체가 남는다.
+    /// dynamic 세션이 아니므로 닫아도 객체가 남는다.
     fn open() -> Result<Self, String> {
+        Self::open_session(0)
+    }
+
+    fn open_session(flags: u32) -> Result<Self, String> {
+        let session = FWPM_SESSION0 {
+            flags,
+            ..Default::default()
+        };
         let mut handle: HANDLE = null_mut();
         let code = unsafe {
             FwpmEngineOpen0(
                 null(),
                 RPC_C_AUTHN_DEFAULT as u32,
                 null(),
-                null(),
+                &session,
                 &mut handle,
             )
         };
@@ -217,7 +233,15 @@ fn condition(
     }
 }
 
-fn add_filter(engine: &Engine, index: usize, rule: &Rule, app_id: &AppId) -> Result<(), String> {
+/// `lifetime`은 FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER_FLAG_BOOTTIME, 또는 세션을 따르는 FWPM_FILTER_FLAG_NONE.
+/// 앞의 둘은 한 필터에 함께 줄 수 없다.
+fn add_filter(
+    engine: &Engine,
+    index: usize,
+    rule: &Rule,
+    lifetime: u32,
+    app_id: &AppId,
+) -> Result<(), String> {
     let mut provider = PROVIDER;
     let mut name = wide(rule.name);
     let mut values = ConditionValues::default();
@@ -232,7 +256,7 @@ fn add_filter(engine: &Engine, index: usize, rule: &Rule, app_id: &AppId) -> Res
             name: name.as_mut_ptr(),
             description: null_mut(),
         },
-        flags: FWPM_FILTER_FLAG_PERSISTENT,
+        flags: lifetime,
         providerKey: &mut provider,
         providerData: unsafe { zeroed() },
         layerKey: layer_key(rule.layer),
@@ -327,23 +351,42 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
         remove_all(engine)?;
         add_provider_and_sublayer(engine)?;
         for (index, rule) in rules.iter().enumerate() {
-            add_filter(engine, index, rule, &app_id)?;
+            add_filter(engine, index, rule, FWPM_FILTER_FLAG_PERSISTENT, &app_id)?;
+        }
+        for (index, rule) in rules.iter().take(BOOT_RULES).enumerate() {
+            let key = BOOT_KEY_START + index;
+            add_filter(engine, key, rule, FWPM_FILTER_FLAG_BOOTTIME, &app_id)?;
         }
         Ok(())
     })
+}
+
+/// 터널 어댑터로 나가는 IPv4 허용. 놓으면 세션이 닫히며 지워진다.
+/// 이 필터가 있는 동안은 sublayer를 지울 수 없어, 다른 프로세스가 차단표를 통째로 지우지 못한다.
+pub struct TunnelPermit(#[allow(dead_code)] Engine);
+
+impl TunnelPermit {
+    pub fn add(luid: u64) -> Result<Self, String> {
+        let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+        let app_id = AppId::current()?;
+        let rule = tunnel_rule(luid);
+        add_filter(&engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
+        Ok(TunnelPermit(engine))
+    }
 }
 
 pub fn remove() -> Result<(), String> {
     Engine::open()?.transaction(remove_all)
 }
 
-/// 차단 필터(앞의 BLOCK_RULES개)가 모두 있고 동작이 차단인지.
+/// 차단 필터(앞의 BLOCK_RULES개)가 영구용과 부팅용 모두 있고 동작이 차단인지.
 /// 엔진을 열 수 없으면(관리자 권한 없음, BFE 중지) 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다.
 pub fn present() -> bool {
     let Ok(engine) = Engine::open() else {
         return false;
     };
-    (0..BLOCK_RULES).all(|index| {
+    let boot_blocks = BOOT_KEY_START..BOOT_KEY_START + BLOCK_RULES;
+    (0..BLOCK_RULES).chain(boot_blocks).all(|index| {
         let key = filter_key(index);
         let mut filter: *mut FWPM_FILTER0 = null_mut();
         if unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } != 0 {

@@ -1,5 +1,6 @@
 ﻿# homevpn 없이 HomeVPN의 WFP 차단표를 지운다. 먼저 `homevpn disconnect`를 시도하고, 안 될 때만 관리자 PowerShell에서 실행한다.
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir <설정의 state_dir>]
+# 돌고 있는 homevpn을 먼저 끝낸다. 연결 중에는 그 프로세스의 터널 허용 필터 때문에 sublayer를 지울 수 없다.
 # 지우는 것: homevpn이 만든 필터(키 고정), sublayer, provider. 다른 프로그램의 필터는 건드리지 않는다.
 # 키는 client/src/platform/windows/wfp.rs와 같아야 한다(그 파일의 테스트가 확인한다).
 # StateDir을 주면 상태 파일도 지운다. 주지 않으면 다음 homevpn disconnect가 지운다.
@@ -31,6 +32,13 @@ function Assert-Code([string]$Call, [uint32]$Code, [uint32]$Missing = 0) {
         if ($Code -eq 5) { throw "$Call 실패: 관리자 권한 필요" }
         throw ('{0} 실패: 0x{1:X8}' -f $Call, $Code)
     }
+}
+
+$running = @(Get-Process homevpn -ErrorAction SilentlyContinue)
+if ($running) {
+    $running | Stop-Process -Force
+    $running | Wait-Process -Timeout 10
+    Start-Sleep 1   # 필터 엔진이 끝난 프로세스의 필터를 지울 시간
 }
 
 $engine = [IntPtr]::Zero

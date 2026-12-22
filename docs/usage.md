@@ -310,7 +310,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 `error`가 아래 문구이고 `killswitch_active`가 `false`이면, 상태 파일은 연결을 말하지만 앱의 차단표가 없다.
 
 ```
-차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 nft 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
+차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
 ```
 
 - 원인: 재부팅(nft 표는 재부팅하면 사라지지만 상태 파일과 바뀐 `resolv.conf`는 디스크에 남는다), 다른 프로그램의 `nft flush ruleset`, 또는 `connect` 중 차단표 적용 실패.
