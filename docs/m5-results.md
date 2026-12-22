@@ -7,7 +7,7 @@
 ## 지금 상태와 재개 메모 (2026-12-22 저녁, 재부팅과 VM 생성 뒤)
 
 - 브랜치 `windows-client`에 main(0176fab)을 병합했다. W2(WFP 차단표)와 W3(터널)는 코드와 단위 시험까지만 했다. 가상 머신 실행 검증 전이라 `main`에 병합하지 않았다. 이 PC에서 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`(21개) 통과.
-- VM `homevpn-test`를 ISO 없이 만들었다. 아직 시작한 적이 없다(아래 "VM 생성 결과").
+- VM `homevpn-test`를 만들고 ISO로 부팅했다. Windows 설치는 사용자가 진행한다(아래 "VM 생성 결과").
 - 받아 둔 파일은 `%USERPROFILE%\HomeVPN-tools`(OneDrive 밖)에 있다. sha256은 복사 뒤 다시 대조했다.
 
   | 파일 | sha256 |
@@ -19,7 +19,7 @@
 - 세션 환경 변수: `CARGO_TARGET_DIR=%USERPROFILE%\cargo-target\windows-client`. 저장소 설정에는 넣지 않는다. Git Bash에서는 `export CARGO_TARGET_DIR="$HOME/cargo-target/windows-client"`, 그리고 `PATH`에 `$HOME/.cargo/bin`을 더한다.
 - Target PC 주소와 계정은 저장소에 두지 않는다. 작업 폴더는 `~/VPN-app-windows-client`이다.
 - 다음 일
-  - 일반 Windows 11 ISO를 받으면 아래 "설치 순서"의 6단계(ISO 연결, Windows 설치)부터 진행한다.
+  - 게스트에 Windows 설치가 끝나면 아래 "설치 순서"의 7단계부터 진행한다.
   - 그 뒤 "W2 가상 머신에서 할 실행 검증"(12개)과 "W3 가상 머신에서 할 실행 검증"(9개)을 돌린다.
   - 일괄 실행 스크립트는 VM의 어댑터 이름과 pktmon 출력을 본 뒤 첫 항목을 돌리며 만든다.
 
@@ -86,6 +86,21 @@
 | Target PC | `make test` | 38개 통과 |
 | Target PC | `make lab-exit`, `make lab-exit-blocked` | 53개, 37개 모두 통과. 호스트 기본 경로와 DNS 변경 없음 |
 | Target PC | `make lab-rust` | fixed, control 3회, blocked 모두 합격 |
+
+### main(0176fab) 병합 뒤 회귀 (2026-12-22, Target PC)
+
+시작 전 부하는 0.05(4코어)였고 다른 빌드는 없었다. lab은 작업 폴더 사본 셋에서 동시에 돌렸고, 도는 동안 부하는 0.17~0.84였다. 성능 측정(`lab-measure`, `lab-measure-rust`)은 돌리지 않았다.
+
+| 명령 | 결과 |
+|---|---|
+| `make test`, `make client-check` | 57개, 단위 테스트 25개 통과 |
+| `make lab-fixed`, `lab-direct`(3회), `lab-blocked`, `lab-control`(3회), `lab-rust` | 모두 합격 |
+| `make lab-exit`, `lab-exit-blocked` | 54개, 48개 모두 통과 |
+| `make lab-home`, `lab-home-blocked` | 36개, 30개 모두 통과 |
+| `make lab-agent`(3회) | 매회 59개 모두 통과 |
+| `make lab-stun` | `lab-rust`, `lab-agent`, `lab-home` 모두 통과 |
+
+호스트 기본 경로와 DNS는 바뀌지 않았다.
 
 ## W2: WFP 차단표와 disconnect (코드와 단위 시험까지, 실행 검증 전)
 
@@ -277,7 +292,7 @@ arm64·x86 DLL도 WireGuard LLC 서명이 유효했다.
 |---|---|---|---|
 | 1 | 세션 | VirtualBox 설치 파일을 받아 sha256 대조(끝남, `%USERPROFILE%\HomeVPN-tools`) | 5분 |
 | 2 | 사용자 | 관리자 PowerShell에서 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, 재부팅(끝남) | 10분 |
-| 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기(설치는 끝남, 기능은 꺼지지 않음. 아래 "설치 상태") | 10분 |
+| 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기(끝남. 아래 "설치 상태") | 10분 |
 | 4 | 사용자, 마스터 | 일반 Windows 11 ISO 내려받기, Microsoft 공개 해시와 대조한 뒤 `%USERPROFILE%\HomeVPN-tools`로 옮기기 | 내려받기 |
 | 5 | 세션 | `VBoxManage`로 VM 생성: Windows 11 템플릿, EFI·TPM·보안 부팅, 메모리 8GB, vCPU 4, 디스크 64GB 동적, NAT(끝남, ISO 제외) | 5분 |
 | 6 | 세션, 사용자 | 세션이 ISO를 붙이고 VM을 시작한다. 사용자가 Windows 11 Pro를 설치한다(약관 동의, 계정 입력) | 30~40분 |
@@ -314,17 +329,16 @@ ISO를 받은 뒤(6단계)와 7단계 끝에 실행할 명령:
 ### 설치 상태 (2026-12-22, 읽기로 확인)
 
 - VirtualBox 7.2.24r175303. 확장 팩 없음. `HypervisorPlatform` 켜짐.
-- 빼기로 한 기능이 모두 설치돼 있다. 지우지 않았다.
-  - 브리지: `VBoxNetLwf` 드라이버가 실행 중이고, 유선 어댑터와 다른 VPN 소프트웨어의 어댑터에도 켜진 채 묶여 있다.
-  - 호스트 전용: `VBoxNetAdp` 드라이버와 어댑터 "VirtualBox Host-Only Ethernet Adapter"(192.168.56.1/24)가 있다.
-  - USB: `VBoxUSBMon` 드라이버가 실행 중이다.
-  - Python: `sdk\installer\python` 폴더가 있다.
+- 처음 설치 때는 브리지·호스트 전용·USB·Python이 함께 설치됐다. VM을 켜기 전에 사용자가 변경 설치로 뺐다.
+- 변경 뒤: 브리지 드라이버와 바인딩, USB 드라이버, VirtualBox 네트워크 어댑터가 없다. `VBoxSup`만 실행 중이다.
+- 남은 것: `VBoxNetAdp` 서비스 등록(Stopped)과 `sdk\installer\python` 폴더. 그대로 둔다.
 
 ### VM 생성 결과 (2026-12-22)
 
 - `showvminfo`로 확인: EFI, vCPU 4, 메모리 8GB, 디스크 64GB 동적, NIC 1은 NAT, NIC 2~8은 꺼짐, 소리·클립보드·끌어 놓기 꺼짐, DVD 드라이브는 비어 있음.
-- TPM 2.0과 보안 부팅은 설정 명령이 성공했다. 게스트가 실제로 인식하는지는 확인하지 않았다.
-- VM을 시작하지 않았으므로 Windows Hypervisor Platform 위에서 도는지, 속도, NAT의 UDP 51820 통과도 확인하지 않았다.
+- ISO `Windows11_Client_x64_ko-kr_26300_9457.iso`(8,744,642,560바이트, sha256 `EC4C80AA…308292`, Microsoft 다운로드 페이지의 값과 같음)를 붙이고 시작했다. Windows 설치 화면까지 떴다.
+- VT-x를 직접 쓰지 못해 Windows Hypervisor Platform(NEM)으로 돈다(`VBox.log`로 확인).
+- TPM 2.0과 보안 부팅은 설정했다. 게스트가 실제로 인식하는지, 속도, NAT의 UDP 51820 통과는 아직 확인하지 않았다.
 
 디스크는 약 30GB가 든다(VirtualBox 0.5GB, ISO 6~7GB **[추정]**, VM 20~25GB **[추정]**). 게스트 계정 비밀번호 같은 값은 저장소에 남기지 않는다.
 
