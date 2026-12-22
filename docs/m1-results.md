@@ -287,6 +287,7 @@ MTU: 터널(1420)에서 DF 1420바이트 ICMP가 게이트웨이 터널 주소�
 - 게이트웨이 올라감(`homevpn-gateway.service` enabled, active). 열린 포트: UDP 51820(WireGuard, Lightsail이 모든 IPv4에 허용), TCP 22(sshd, Lightsail이 관리 주소에만 허용).
 - nft: `table inet homevpn_gateway` 하나(input, forward, postrouting). ip_forward 1. IPv6 전달은 꺼져 있다.
 - 피어: 시험용 클라이언트 키 1개(10.66.0.2/32). 개인키는 Target PC의 작업 폴더에만 있다(아래 남은 일).
+- 피어 추가(2026-12-22, 사용자 승인): Windows 시험용 가상 머신의 공개키를 10.66.0.3/32로 더했다. `gateway.conf`를 서버의 root 전용 폴더에 백업하고 5분 뒤 되돌리는 예약을 건 뒤 `homevpn-gateway`를 다시 시작했다. 피어 두 개, nft 규칙과 `ip_forward=1`이 그대로인 것, 새 SSH 접속, 송신 IP 확인 서비스의 수신, 인터넷을 거친 제어 서버와 STUN 응답을 확인한 뒤 예약을 취소했다. 가상 머신에서의 실제 연결과 되돌리기 실행은 확인하지 않았다.
 
 ### 서버에서 한 변경과 되돌리는 명령
 
