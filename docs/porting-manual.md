@@ -490,7 +490,7 @@ Windows용은 개발 중이다(설계와 진행: [m5-results.md](m5-results.md))
 | 코드 | `/opt/homevpn-control/control/*.py`(root 소유, 0644). 서버의 시스템 `python3`으로 돈다(표준 라이브러리만 쓴다. 가상환경 없음). `admin`은 `openssl` 3.0 이상이 필요하다 |
 | 데이터 | `/var/lib/homevpn-control`(서비스 계정, 0700). `server.key`·`server.pem`·`ca.pem`·`control.db`는 서비스 계정 0600. `ca.key`는 root 0600(서버 밖으로 옮기기 전까지) |
 | 유닛 | `scripts/homevpn-control.service`. `ExecStart=/usr/bin/python3 -m control.server --dir /var/lib/homevpn-control --port 8443`, `Restart=always`. 샌드박스: `ProtectSystem=strict`, 쓰기는 데이터 디렉터리만(`ReadWritePaths`), `InaccessiblePaths=-…/ca.key`, `CapabilityBoundingSet=` 비움, `SystemCallFilter=@system-service`, `MemoryMax=256M`, `TasksMax=128` |
-| 앞단 방화벽 | `scripts/control-firewall.nft`(별도 표 `inet homevpn_control`). TCP 8443의 새 연결을 출발지별로 분당 120개(몰아서 20개)까지만 받고 넘치면 버린다(카운터). 출발지 집합은 65536개까지다(PR #24). 가득 차면 새 출발지는 제한 없이 통과한다(인증과 서버의 기기별 제한은 그대로). **이 크기 제한은 서버에는 아직 반영하지 않았다.** CA 키 이전 때 코드 갱신(6.3)과 함께 반영한다. 유닛의 `ExecStartPre=+`와 `ExecReload=+`가 root로 건다 |
+| 앞단 방화벽 | `scripts/control-firewall.nft`(별도 표 `inet homevpn_control`). TCP 8443의 새 연결을 출발지별로 분당 120개(몰아서 20개)까지만 받고 넘치면 버린다(카운터). 출발지 집합은 65536개까지다(PR #24). 가득 차면 새 출발지는 제한 없이 통과한다(인증과 서버의 기기별 제한은 그대로). 이 크기 제한은 2026-12-22에 서버에 반영했다(6.3). 유닛의 `ExecStartPre=+`와 `ExecReload=+`가 root로 건다 |
 | nftables와의 관계 | `PartOf=nftables.service`, `ReloadPropagatedFrom=nftables.service`. `nftables.service`가 다시 시작하거나 다시 읽어 ruleset을 비우면 연결 제한을 다시 건다 |
 | 설정 | 별도 설정 파일이 없다. 유닛의 `ExecStart` 인자가 설정이다. 세션 만료는 기본 600초 |
 | 포트 | Lightsail 방화벽에서 TCP 8443을 모든 IPv4에 연다(2장) |
@@ -523,8 +523,9 @@ nft를 바꾸기 전에는 4.6처럼 `systemd-run` 자동 되돌림을 걸고 �
 6.2의 명령에서 `--init <…>`만 뺀다. 코드, nft 파일, 유닛을 바꾸고 서비스를 다시 시작한다. 데이터 디렉터리는 건드리지 않는다(4회 실행해 소유자와 권한이 그대로인 것을 확인).
 
 - DB 스키마가 바뀌는 갱신은 이 방법만으로는 안 된다. `CREATE TABLE IF NOT EXISTS`는 기존 표에 열을 더하지 않으므로, 그때는 이전 명령을 따로 만든다. 지금까지의 갱신(`fresh`, `GET /peers`)은 스키마를 바꾸지 않았다.
-- Home Agent가 붙으려면 PR #15 이후의 `control/`이어야 한다(7.6). 서울 서버는 `d8dd849` 코드로 갱신했다.
+- Home Agent가 붙으려면 PR #15 이후의 `control/`이어야 한다(7.6). 서울 서버는 2026-12-22에 `main` 60d5785의 코드로 갱신했다(`sign`·`register`·`sign-server`, 연결 제한의 집합 크기 65536).
 - 연결 제한만 다시 걸 때: `sudo systemctl reload homevpn-control`.
+- nft가 바뀌는 갱신은 먼저 `/opt/homevpn-control`과 유닛을 root 전용 폴더에 백업하고, 그 백업을 복원한 뒤 서비스를 다시 시작하는 스크립트를 `systemd-run --on-active=5min`으로 예약한다. 데이터 디렉터리는 백업에 넣지 않는다(`ca.key`가 있다). 새 SSH 접속, 서비스, nft 표, 데이터 디렉터리의 권한, 등록 기기 수를 확인한 뒤 예약을 취소한다.
 
 ### 6.4 기기 등록
 
@@ -643,7 +644,6 @@ HV_CONTROL=<제어 서버 공인 IPv4> HV_CONTROL_DIR=<디렉터리> bash lab/re
 ### 6.8 남은 일
 
 - 실서버 CA 키의 서버 밖 이전(코드는 병합됨, 이전은 사용자와 함께 예정). 이전 뒤 6.4의 "이전 뒤" 절차와 9장의 서버 인증서 갱신을 실서버에서 확인한다.
-- `scripts/control-firewall.nft`의 출발지 집합 크기 65536이 실서버에 반영되지 않았다(2026-12-22 확인. 서버 파일에는 크기 지정이 없고, 적용된 표에는 65535로 보인다). 반영은 사용자 승인 뒤 6.3으로 한다.
 - 집 직접 연결에 쓸 기기 등록과 쌍 승인(6.4). STUN 응답기는 설치했다(6.10).
 - 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업, 쌍 승인 해제 명령(제안: `admin unpair CLIENT HOME`). 지금은 9장의 수동 절차를 쓴다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 정상 요청이 한꺼번에 몰리면 SYN 재전송이 생길 수 있다(관측하지 않음).
@@ -748,7 +748,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 | STUN 서버 | srflx 후보(집 공인 주소)를 얻는 UDP STUN 서버. 실험망은 `lab/server.py`(또는 `make lab-stun`에서는 응답기)를 쓴다. 실서버는 `scripts/stun_responder.py`이고 서울 서버에 설치했다(6.10) |
 | 확인 서버 | 필요 없다. 진단 포트는 STUN으로 얻은 집 주소를 답한다(7.4. PR #28에서 Agent의 `egress_check`를 없앴다) |
 
-Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 배포했다(6.2, 6.10). 서버 쪽에 남은 일은 **기기 두 대의 등록과 쌍 승인**(6.4)이다. 이와 별개로 CA 키의 서버 밖 이전과 `control-firewall.nft` 반영도 남아 있다(6.8). 실제 회선의 집 출구 연결은 아직 확인하지 않았다.
+Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 배포했다(6.2, 6.10). 서버 쪽에 남은 일은 **기기 두 대의 등록과 쌍 승인**(6.4)이다. 이와 별개로 CA 키의 서버 밖 이전도 남아 있다(6.8). 실제 회선의 집 출구 연결은 아직 확인하지 않았다.
 | 집 공유기 | 포트를 열 필요가 없다 |
 
 ### 7.3 설정 파일 **[코드로 확인, 실험망에서 사용]**
