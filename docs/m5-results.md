@@ -16,7 +16,7 @@ W2(차단)와 W3(터널)의 실행 검증을 가상 머신에서 마쳤다. `con
 | 차단(누수 방지) | WFP(Windows Filtering Platform) 영구 필터. 프로세스가 죽어도, 재부팅 뒤에도 차단이 남는다. `disconnect`가 앱의 provider에 속한 필터만 지운다 |
 | 차단 예외 | 앱 프로세스가 게이트웨이로 보내는 WireGuard UDP, 루프백, 터널 인터페이스의 IPv4, 터널 DNS(53), DHCPv4·DHCPv6, NDP |
 | 연결 중 내부망 | 차단한다. 사설 대역은 연결 중에 닿지 않는다 |
-| 프로세스 구조 | 관리자 권한의 상주 프로세스가 어댑터를 쥐고, CLI는 이름 있는 파이프로 명령한다. Windows 서비스 등록은 W4에서 한다 |
+| 프로세스 구조 | 관리자 권한의 상주 프로세스가 어댑터를 쥐고, CLI가 명령한다. 처음 결정은 이름 있는 파이프였으나, 전할 명령이 해제 하나뿐이라 W3에서는 관리자만 여는 이벤트로 구현했다. Windows 서비스 등록은 W4에서 한다 |
 | 첫 시험 환경 | 이 PC 안의 Oracle VirtualBox 가상 머신. 이 PC의 방화벽·경로·DNS를 바꾸는 실행은 하지 않는다 |
 | 추가 승인 | `windows-sys` 0.101, `wireguard.dll` 1.1(수정 없이 함께 배포), `windows-service` 0.8.1(W4). 이 밖의 추가는 다시 승인받는다 |
 
@@ -115,7 +115,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 
 ### 알려진 사항
 
-- 차단한 채 부팅하면 부팅용 필터가 IPv6 라우터 요청도 막는다. 그래서 IPv6 주소는 다음 주기적 라우터 광고 때(시험한 NAT에서는 6~7분 간격) 돌아온다. 연결 중에는 IPv6를 모두 막으므로 `disconnect` 뒤에만 드러난다.
+- 차단한 채 부팅하면 부팅용 필터가 IPv6 라우터 요청도 막는다. 그래서 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소, 경로, DNS는 다음 주기적 라우터 광고 때 돌아온다. 누수는 아니다. 시험한 NAT의 광고 간격은 6~7분이었고, 실제 공유기의 간격은 다를 수 있다. IPv6만 있는 망에서는 그때까지 인터넷이 안 될 수 있다. 그런 망은 시험하지 않았다. 바로 되돌리려면 관리자 PowerShell에서 바깥 어댑터를 껐다 켠다(`Restart-NetAdapter -Name <어댑터 이름>`). 가상 머신에서 두 번 확인했고 2~4초 만에 IPv6까지 기준과 같아졌다(`lab/windows/ipv6.ps1`).
+- 연결 중에 BFE가 재시작되면 dynamic 세션의 터널 허용이 사라지고, 앱은 다시 넣지 않는다. 차단은 남아 막히는 쪽으로 실패할 것으로 본다 **[추정: 코드로 봄, 시험 안 함]**. `disconnect` 뒤 다시 `connect`한다.
 - **WSL2와 Hyper-V 게스트(Windows Sandbox 등), 인터넷 연결 공유로 거쳐 가는 트래픽은 보호를 확인하지 못했다.** 앱의 필터는 이 PC의 연결(ALE 계층)만 보므로 이런 트래픽은 막지 못할 수 있다.
 - `status`는 상태 파일이 있을 때만 차단표를 확인한다. 상태 파일이 없는데 필터가 남은 경우(복구 스크립트에 `-StateDir`만 준 경우 등)에는 DISCONNECTED로 보이지만 네트워크는 막혀 있다. `disconnect`가 지운다.
 - 차단표 확인은 엔진을 열 수 없으면(관리자 권한 없음) 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다.
@@ -125,8 +126,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 
 1. 연결 전 기준을 기록한다: `netsh wfp show filters`의 HomeVPN 항목 수(0), 기본 경로, DNS, 바깥으로의 HTTP·DNS·ping.
 2. 일반 권한으로 `connect`: 종료 코드 2, 보호되지 않음, 필터 없음.
-3. 관리자 권한으로 `connect seoul`: 종료 코드 1, BLOCKED. 필터 15개. HTTP, DNS, ping, IPv6가 막힘. pktmon으로 바깥 NIC에서 게이트웨이 UDP·DHCP·NDP 말고 나가는 것이 없음. 게이트웨이 UDP는 이 단계에서 보낼 주체가 없으므로, 허용 규칙은 W3에서 확인한다.
-4. `connect`를 다시: 필터 15개 그대로(겹치지 않음).
+3. 관리자 권한으로 `connect seoul`: 종료 코드 1, BLOCKED. 조회되는 필터 19개(넣는 것은 부팅용을 더해 23개). HTTP, DNS, ping, IPv6가 막힘. pktmon으로 바깥 NIC에서 게이트웨이 UDP·DHCP·NDP 말고 나가는 것이 없음. 게이트웨이 UDP는 이 단계에서 보낼 주체가 없으므로, 허용 규칙은 W3에서 확인한다.
+4. `connect`를 다시: 필터 19개 그대로(겹치지 않음).
 5. `connect` 도중 강제 종료, 재부팅: 차단 유지(`status`의 `killswitch_active`가 true, 평문 막힘).
 6. `disconnect`: 필터 0개, 기준과 같음. 다시 `disconnect`: 종료 코드 0.
 7. 다른 프로그램의 필터를 하나 만든 뒤 `disconnect`·복구 스크립트: 그 필터는 남음.
@@ -216,36 +217,39 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 - Windows 11 Home 26300 가상 머신(VirtualBox 7.2.24, EFI, TPM 2.0, 보안 부팅, NAT). 게스트에 HomeVPN 말고 다른 VPN은 없다. 화면 끄기와 절전은 껐다. 출구는 실제 서울 게이트웨이다.
 - 스크립트는 `lab/windows/`에 있다. 게스트의 SYSTEM 예약 작업 `HomeVPN-Test-Runner`가 읽기 전용 공유 폴더의 스크립트를 차례로 돌린다. 재부팅을 거치는 시험도 로그인 없이 이어진다. 시험이 모두 끝나면 지운다.
 - 누수는 두 곳에서 본다. 게스트의 pktmon은 필요한 구간만, 호스트의 VirtualBox nictrace는 전원을 켠 순간부터 바깥 NIC를 지나는 모든 패킷을 담는다. `judge_capture.py`가 분류하며, 나간 패킷이 하나도 없는 캡처는 통과가 아니라 판정 불가로 센다.
-- 최종 빌드의 시험은 모두 가상 CPU 1개로 했다(아래 "한계").
+- 최종 빌드(커밋 `9e35a6e`, 실행 파일 sha256 앞 16자리 `7a0353ce3500a3c4`)의 시험은 모두 가상 CPU 1개로 했다(아래 "한계"). 리뷰를 반영할 때마다 새 빌드로 부팅, W2, W3을 처음부터 다시 했고, 아래 수치는 따로 적지 않으면 최종 빌드의 것이다.
+- 캡처의 판정 모드: 차단만 건 캡처는 `--no-tunnel`(WireGuard도 누수로 셈), 터널을 쓴 캡처는 `--tunnel`(WireGuard가 있어야 함). 게이트웨이 UDP를 막은 캡처와 호스트 캡처는 모드 없이 판정했다.
 
 ### 부팅 초기 누수 (High, 수정함)
 
-- **증상**: 영구 필터만 있던 빌드에서, 차단한 채 재부팅하면 네트워크가 올라온 뒤 약 1~4초 동안 DNS, HTTP(응답까지 받음), LLMNR, NetBIOS, IGMP, MLD가 평문으로 나갔다. CPU 4개에서 2회, 1개에서 2회, 확인한 부팅마다 나왔다. 게스트 안의 캡처는 시작이 늦어 이것을 보지 못했고, 호스트 캡처로 찾았다.
+- **증상**: 영구 필터만 있던 빌드에서, 차단한 채 재부팅하면 네트워크가 올라온 뒤 약 1~5초 동안 DNS, HTTP(응답까지 받음), LLMNR, NetBIOS, IGMP, MLD가 평문으로 나갔다. CPU 4개에서 2회, 1개에서 3회, 확인한 부팅마다 나왔다. 게스트 안의 캡처는 시작이 늦어 이것을 보지 못했고, 호스트 캡처로 찾았다.
 - **원인**: 영구 필터는 BFE가 초기화를 마쳐야 적용된다. BFE 프로세스가 23:37:08.746에 시작했고 마지막 누수는 23:37:09.895였다. 그 뒤로는 없었다.
 - **근거** **[확인: Microsoft Learn]**
   - `FWPM_FILTER0`: `PERSISTENT`와 `BOOTTIME`은 한 필터에 함께 줄 수 없다. 그래서 두 벌을 넣는다.
   - `FwpmFilterAdd0`, Object Management: 부팅용 필터는 TCP/IP 드라이버가 시작할 때 들어가고 BFE 초기화가 끝나면 빠진다.
   - Basic Operation: 한 provider에 부팅용과 영구 필터가 다 있으면 넘어가는 사이에 둘 다 없는 순간이 없다.
   - 부팅용 필터에 쓸 수 있는 계층이나 조건의 제한은 문서에서 찾지 못했다. 그래서 조건이 없는 차단과 루프백 허용만 넣었다.
-- **수정 뒤**: 차단을 유지한 부팅 5회(재시작 2회, 종료 뒤 켜기 3회)에서 첫 패킷부터 나간 것은 ARP, DHCPv4, DHCPv6뿐이다. 부팅용에서 영구 필터로 넘어가는 순간도 들어 있다. 5회 모두 차단 중에 DHCP로 주소를 받았다. 첫 수정 빌드와 최종 빌드로 각각 5회 했고 결과가 같다.
+- **수정 뒤**: 차단을 유지한 부팅 5회(재시작 2회, 종료 뒤 켜기 3회)에서 첫 패킷부터 나간 것은 ARP, DHCPv4, DHCPv6뿐이다. 부팅용에서 영구 필터로 넘어가는 순간도 들어 있다. 5회 모두 차단 중에 DHCP로 주소를 받았다. 수정한 뒤의 빌드 세 개로 각각 5회 했고 결과가 같다.
 - **삭제**: `disconnect`나 복구 스크립트 뒤에는 BFE에 저장된 필터가 영구용, 부팅용 모두 0개다. `disconnect` 뒤 재부팅하면 BFE가 뜨기 전부터 평소처럼 패킷이 나가고 HTTP, DNS, ping이 된다.
 - 필터 수: 넣는 것은 영구 15개와 부팅용 8개다. `netsh wfp show filters`에는 19개가 보인다(부팅용 차단 4개가 나오지 않는다. 이유는 미확인). 연결 중에는 터널 허용이 더해져 20개다.
 
 ### W2 (위 12개 항목)
 
-최종 빌드에서 1~12번 모두 통과했다. "기준과 같음" 비교에서 난 차이는 라우터 광고로 생기는 IPv6 주소, 경로, DNS뿐이다(W2 "알려진 사항"의 첫 항목).
+최종 빌드에서 1~12번 모두 통과했다(확인 항목 실패 0).
 
-- 3번: 차단 중 바깥 NIC로 나간 것은 DHCP 1개뿐이다. 차단하지 않은 대조 캡처에는 TCP, DNS, ping, IPv6 TCP, 67번 포트 패킷이 모두 잡혔다(12번).
+"기준과 같음" 비교는 라우터 광고로 생기는 IPv6 주소, 경로, DNS의 차이만 참고로 두고, IPv4 차이나 HomeVPN이 남긴 것은 실패로 센다. 재부팅 뒤 이 IPv6 차이가 5개 있었고, 314초 뒤 라우터 광고를 받자 IPv6까지 기준과 완전히 같아졌다. 일부러 남긴 IPv4 경로를 이 비교가 실패로 잡는 것도 확인했다. 그 전 빌드에서는 이 차이까지 실패로 세어 비교 7건이 실패했다.
+
+- 3번: 차단 중 바깥 NIC로 나간 것은 DHCP 1개와 NDP 4개뿐이다. 차단하지 않은 대조 캡처에는 TCP, DNS, ping, IPv6 TCP, 67번 포트 패킷이 모두 잡혔다(12번).
 - 5번: `connect` 도중 강제 종료와 재부팅 뒤에도 차단 유지.
-- 9번: 차단 중 `ipconfig /renew` 6초, 임대 시각이 바뀜.
+- 9번: 차단 중 `ipconfig /renew`가 되고 임대 시각이 바뀜.
 - 10번: 막혀도 보내기 호출은 성공으로 끝난다. 이유는 미확인이고, 막혔는지는 캡처로 판정했다.
 - IPv6: 게스트에 IPv6 인터넷이 없어 응답 여부로는 판정할 수 없다. 대조에서는 IPv6 TCP가 바깥 NIC로 나갔고, 차단 중에는 나가지 않았다.
 
 ### W3 (위 9개 항목)
 
-최종 빌드에서 1~9번 모두 통과했다("기준과 같음"은 W2와 같은 IPv6 차이만 있음).
+최종 빌드에서 1~9번 모두 통과했다(확인 항목 실패 0, "기준과 같음"은 차이 없음).
 
-- 1, 7번: 연결 중 바깥 NIC로 나간 것은 게이트웨이의 WireGuard UDP 50개뿐이다. 바깥 서버가 본 출발지는 서버의 송신 IP다. 앱 ID 조건은 WireGuardNT의 패킷에도 맞는다.
+- 1, 7번: 연결 중 바깥 NIC로 나간 것은 게이트웨이의 WireGuard UDP 63개뿐이다. 바깥 서버가 본 출발지는 서버의 송신 IP다. 앱 ID 조건은 WireGuardNT의 패킷에도 맞는다.
 - 2, 3, 8번: 틀린 키, 틀린 송신 IP, 막힌 UDP, 닿지 않는 `reach_check`가 각각 그 이유로 BLOCKED가 됐다. 어댑터와 터널 허용은 사라지고 차단은 남았다.
 - 6번: 보내는 중에 연결 프로세스를 강제로 끝내도 바깥 NIC로 나간 평문이 없다. 어댑터와 터널 허용은 사라지고 차단은 남았다.
 - 9번: 연결한 채 재부팅한 뒤 터널과 터널 허용은 없고 차단은 유지됐다. `status`는 "연결 프로세스 없음"으로 알렸다.
@@ -257,14 +261,16 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 
 | 시험 | 이전 빌드(대조) | 최종 빌드 |
 |---|---|---|
-| `disconnect`를 여러 시점에 멈춰 세우고 그동안 `connect`(100회) | 상태 파일은 없는데 차단은 남은 경우 9회 | 0회. 40회는 `connect`를 거부 |
+| `disconnect`를 여러 시점에 멈춰 세우고 그동안 `connect`(100회) | 상태 파일은 없는데 차단은 남은 경우 9회(앞선 실행), 1회(최종 실행) | 두 실행 모두 0회. `connect` 거부는 40회, 37회 |
 | 일반 권한 프로세스가 이벤트 이름을 먼저 만들어 쥠 | `connect`가 거부됨 | `connect`, `disconnect` 모두 정상. 관리자 경계의 이름은 만들지 못함(접근 거부) |
+
+이전 빌드의 어긋남도 드물게 나오므로, 새 빌드의 0회는 경합이 없다는 증명이 아니라 소유권 구조를 뒷받침하는 결과로 본다. 해제 요청용 이벤트의 권한은 SYSTEM과 관리자만, 모두 전체 권한인 것을 읽어 확인했다.
 
 경합 시험은 네 번 고쳐서야 대조가 재현됐다. 처음 60회에서 최종 빌드도 38회 어긋난 것으로 나왔는데, BFE가 레지스트리에 몇 초 늦게 쓰는 것을 필터가 없는 것으로 잘못 센 것이다. 필터 엔진에 묻는 방식으로 바꿔 확인했다.
 
-### Linux 회귀 (2026-12-23, main 4c2215f 병합 뒤, Target PC)
+### Linux 회귀 (2026-12-23, 커밋 `9e35a6e`, main 4c2215f 포함, Target PC)
 
-시작 전 부하 0.07(4코어), 다른 빌드 없음. `make test` 57개, `make client-check` 단위 테스트 26개, `lab-fixed`, `lab-direct`, `lab-blocked`, `lab-control`, `lab-rust`, `lab-exit`(54), `lab-exit-blocked`(48), `lab-home`(36), `lab-home-blocked`(30), `lab-agent`(회마다 70), `lab-stun` 모두 통과. 호스트 기본 경로와 DNS는 바뀌지 않았다. 성능 측정(`lab-measure`, `lab-measure-rust`)은 돌리지 않았다.
+시작 전 부하 0.01(4코어), 다른 빌드 없음. `make test` 57개, `make client-check` 단위 테스트 26개, `lab-fixed`, `lab-direct`, `lab-blocked`, `lab-control`, `lab-rust`, `lab-exit`(54), `lab-exit-blocked`(48), `lab-home`(36), `lab-home-blocked`(30), `lab-agent`(회마다 70), `lab-stun` 모두 통과. 호스트 기본 경로와 DNS는 바뀌지 않았다. 성능 측정(`lab-measure`, `lab-measure-rust`)은 돌리지 않았다.
 
 ### 처음 실패한 것과 고친 이유
 
@@ -277,8 +283,11 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 ### 한계
 
 - **CPU 2개 이상에서는 최종 빌드를 확인하지 못했다.** CPU 4개와 2개로 돌리는 동안 가상 머신이 6회 멈췄다(4개에서 4회, 2개에서 2회). 재시작 중이나 부팅 직후였고, 2개일 때는 두 번 모두 가상 머신의 펌웨어 단계였다. 이전 빌드에서도 멈췄다. 원인은 확인하지 못했다. 1개에서는 멈추지 않았다.
-- 연결한 채 종료하고 켠 뒤 `status`가 2분 넘게 끝나지 않은 일이 한 번 있었다. 같은 순서를 5회 되풀이했지만 이전 빌드(0.6~2.2초)와 최종 빌드(0.2초) 모두 재현되지 않았다. 원인은 미확정이다. 연결 프로세스가 없으면 시간 제한 없는 `wireguard.dll` 호출을 하지 않게 했지만, 그것이 원인이었다고는 말할 수 없다.
-- 로그인한 실제 사용자의 일반 권한 시험은 아직 하지 않았다. 일반 권한 시험은 `LOCAL SERVICE` 계정으로 했다.
+- 연결한 채 종료하고 켠 뒤 `status`가 2분 넘게 끝나지 않은 일이 한 번 있었다. 같은 순서를 5회 되풀이했지만 이전 빌드(0.6~2.2초)와 최종 직전 빌드(0.2초) 모두 재현되지 않았다. 원인은 미확정이다. 연결 프로세스가 없으면 시간 제한 없는 `wireguard.dll` 호출을 하지 않게 했지만, 그것이 원인이었다고는 말할 수 없다.
+- **실행하지 못한 것(게스트 로그인이 필요함)**: 가상 머신 시험은 모두 SYSTEM 예약 작업으로 했다.
+  - 관리자 PowerShell에서 직접 `connect`, `status`, `disconnect`. [usage.md](usage.md#windows-클라이언트)가 안내하는 방법이다.
+  - SYSTEM이 띄운 연결을 관리자 창에서 해제하는 것과 그 반대. 이벤트의 권한만 읽어 확인했다.
+  - 로그인한 사용자의 일반 권한 시험(`lab/windows/user.ps1`). 일반 권한은 `LOCAL SERVICE` 계정으로만 시험했다.
 - 실제 Windows PC, Wi-Fi, 다른 VPN이 함께 있는 환경, IPv6 인터넷이 있는 환경은 시험하지 않았다.
 - 앱은 설정 폴더의 권한을 검사하지 않는다. 만드는 방법은 [usage.md](usage.md#windows-클라이언트)에 적었다.
 - `status`가 상태를 다시 쓰는 순간 `disconnect`가 상태 파일을 지우면 파일이 되살아날 수 있다(Linux에도 있던 경합). 다시 `disconnect`하면 지워진다.
@@ -289,7 +298,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 |---|---|---|---|
 | W1 | 플랫폼 분리. 동작 변화 없음 | Target PC에서 `make client-check`, `make test`, `make lab-exit`, `make lab-exit-blocked`, `make lab-rust`. 이 PC에서 `cargo fmt --check`, `cargo clippy`, `cargo test` | Target PC, 이 PC(빌드만) |
 | W2 | WFP 차단표와 `disconnect`(빈 허용 목록) | 차단·해제·반복·강제 종료 뒤 차단 유지, 앱 필터만 삭제 | 가상 머신 |
-| W3 | 터널·경로·DNS·검증, 상주 프로세스와 파이프 | `connect`, `status --json`, BLOCKED 처리, 송신 IP 검증 | 가상 머신 |
+| W3 | 터널·경로·DNS·검증, 상주 프로세스와 해제 이벤트 | `connect`, `status --json`, BLOCKED 처리, 송신 IP 검증 | 가상 머신 |
 | W4 | 서비스 등록·해제, 재부팅 복구, 손 복구 스크립트, pktmon 누수 시험 | 재부팅·비정상 종료 뒤 복구, 바깥 NIC 캡처에서 누수 없음 | 가상 머신 |
 
 ## 확인한 것 (2026-12-22)

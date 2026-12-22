@@ -377,7 +377,7 @@ nft delete table inet homevpn
 
 - **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
 - 시험은 SYSTEM 계정의 예약 작업으로 했다. 사용자가 관리자 창에서 직접 실행하는 것은 아직 확인하지 못했다.
-- 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
+- 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 관리자 PowerShell에서 `Restart-NetAdapter -Name <어댑터 이름>`으로 바깥 어댑터를 껐다 켜면 돌아온다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
 - CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
 ## 집 PC의 Home Agent
