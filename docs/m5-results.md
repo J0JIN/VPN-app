@@ -4,9 +4,10 @@
 
 표기: **[확인]** 공식 문서·소스·실행으로 확인함, **[추정]** 확인하지 않음.
 
-## 지금 상태와 재개 메모 (2026-12-22 저녁, 재부팅 전)
+## 지금 상태와 재개 메모 (2026-12-22 저녁, 재부팅과 VM 생성 뒤)
 
-- 브랜치 `windows-client`는 5ab46cd까지 push됐다. W2(WFP 차단표)와 W3(터널)는 코드와 단위 시험까지만 했다. 가상 머신 실행 검증 전이라 병합하지 않았다. main(cf3767e)까지 반영돼 있다.
+- 브랜치 `windows-client`에 main(0176fab)을 병합했다. W2(WFP 차단표)와 W3(터널)는 코드와 단위 시험까지만 했다. 가상 머신 실행 검증 전이라 `main`에 병합하지 않았다. 이 PC에서 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`(21개) 통과.
+- VM `homevpn-test`를 ISO 없이 만들었다. 아직 시작한 적이 없다(아래 "VM 생성 결과").
 - 받아 둔 파일은 `%USERPROFILE%\HomeVPN-tools`(OneDrive 밖)에 있다. sha256은 복사 뒤 다시 대조했다.
 
   | 파일 | sha256 |
@@ -18,7 +19,7 @@
 - 세션 환경 변수: `CARGO_TARGET_DIR=%USERPROFILE%\cargo-target\windows-client`. 저장소 설정에는 넣지 않는다. Git Bash에서는 `export CARGO_TARGET_DIR="$HOME/cargo-target/windows-client"`, 그리고 `PATH`에 `$HOME/.cargo/bin`을 더한다.
 - Target PC 주소와 계정은 저장소에 두지 않는다. 작업 폴더는 `~/VPN-app-windows-client`이다.
 - 다음 일
-  - 아래 "설치 순서"의 2단계(하이퍼바이저 플랫폼, 재부팅)부터 진행한다.
+  - 일반 Windows 11 ISO를 받으면 아래 "설치 순서"의 6단계(ISO 연결, Windows 설치)부터 진행한다.
   - 그 뒤 "W2 가상 머신에서 할 실행 검증"(12개)과 "W3 가상 머신에서 할 실행 검증"(9개)을 돌린다.
   - 일괄 실행 스크립트는 VM의 어댑터 이름과 pktmon 출력을 본 뒤 첫 항목을 돌리며 만든다.
 
@@ -237,7 +238,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 | 항목 | 결과 |
 |---|---|
 | OS | Windows 11 Home 26300, 64비트 |
-| 가상화 | VBS와 메모리 무결성(HVCI)이 동작 중이라 Windows 하이퍼바이저가 켜져 있음. Windows Hypervisor Platform 기능은 꺼져 있음. Hyper-V와 Windows Sandbox는 Home에서 쓸 수 없음 **[확인: Microsoft Learn]** |
+| 가상화 | VBS와 메모리 무결성(HVCI)이 동작 중이라 Windows 하이퍼바이저가 켜져 있음. Windows Hypervisor Platform 기능은 조사 때 꺼져 있었고, 그 뒤 켬. Hyper-V와 Windows Sandbox는 Home에서 쓸 수 없음 **[확인: Microsoft Learn]** |
 | WSL | 설치돼 있지 않음 |
 | 기존 VPN 어댑터 | 다른 VPN 소프트웨어의 어댑터가 둘 있음. A08(다른 VPN 설정 보존) 시험 대상 |
 | 네트워크 | 유선 DHCP, IPv4만(전역 IPv6 없음) |
@@ -261,46 +262,69 @@ arm64·x86 DLL도 WireGuard LLC 서명이 유효했다.
 ### 조사 결과
 
 - VirtualBox 7.2.24(2026-12-15). 설치 파일 `VirtualBox-7.2.24-175303-Win.exe` 178,092,640바이트, 공식 `SHA256SUMS`의 값은 `689ce8e01977ebbc083ff2b7ba330f827d96e4a2d571738ef7882edf2a454bb5` **[확인]**. 기본 패키지는 GPLv3. 확장 팩(PUEL)은 쓰지 않는다.
-- 하이퍼바이저가 켜진 호스트에서는 Windows Hypervisor Platform 위에서 돌고, 성능이 크게 떨어질 수 있다 **[확인: VirtualBox 매뉴얼]**. 이 PC는 그 기능이 꺼져 있어 켜고 재부팅해야 한다. 메모리 무결성을 끄는 방법은 보안을 낮추므로 쓰지 않는다.
+- 하이퍼바이저가 켜진 호스트에서는 Windows Hypervisor Platform 위에서 돌고, 성능이 크게 떨어질 수 있다 **[확인: VirtualBox 매뉴얼]**. 이 PC는 그 기능을 켜고 재부팅했다. 메모리 무결성을 끄는 방법은 보안을 낮추므로 쓰지 않는다.
 - 설치 기능 중 브리지(VBoxNetworkFlt), 호스트 전용(VBoxNetworkAdp), USB, Python은 고를 수 있다 **[확인]**. NAT만 쓰므로 빼서 이 PC의 네트워크 스택에 붙는 드라이버를 줄인다.
 - NAT는 TCP·UDP를 통과시킨다 **[확인]**. UDP 51820이 실제로 나가는지는 설치 직후 확인한다.
 - Windows 11 게스트: EFI, TPM, 보안 부팅 설정이 있다 **[확인]**. 템플릿이 TPM 2.0을 켜는지는 **[추정]**.
 - 파일 옮기기: 공유 폴더(Guest Additions 필요) **[확인]**. 빌드 폴더를 읽기 전용으로 공유한다.
 - 스냅샷: `VBoxManage snapshot <vm> take <이름>`, `restore <이름>` **[확인]**.
 - pktmon: VM 게스트에 대한 제한은 문서에 없다 **[확인]**. 권한 요건, WFP가 버린 패킷이 캡처에 보이는지는 문서에 없다. 일부러 누수를 낸 대조 시험으로 판정 방법부터 확인한다.
-- 평가판 ISO: Windows 11 Enterprise 26H2, 90일, 제품 키 불필요, 등록 양식 제출과 Microsoft 계정 로그인 필요 **[확인]**. 크기는 문서에 없다.
+- 게스트 ISO: Enterprise 평가판 대신 일반 Windows 11 26H2 한국어 x64 다중 버전 ISO를 쓴다(사용자 결정, 2026-12-22). 에디션은 Pro. 정품 인증 없이 시험용으로만 쓰며, 계속 쓰려면 라이선스가 필요하다.
 
 ### 설치 순서
 
 | 순서 | 담당 | 내용 | 예상 시간 |
 |---|---|---|---|
 | 1 | 세션 | VirtualBox 설치 파일을 받아 sha256 대조(끝남, `%USERPROFILE%\HomeVPN-tools`) | 5분 |
-| 2 | 사용자 | 관리자 PowerShell에서 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, 재부팅(모든 세션이 끊긴다) | 10분 |
-| 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기 | 10분 |
-| 4 | 사용자 | 평가 센터 등록 양식 제출, ISO 내려받기 | 10분 + 내려받기 |
-| 5 | 세션 | `VBoxManage`로 VM 생성: Windows 11 템플릿, EFI·TPM·보안 부팅, 메모리 8GB, vCPU 4, 디스크 64GB 동적, NAT | 5분 |
-| 6 | 사용자 | 게스트에 Windows 설치(계정 입력 등) | 30~40분 |
+| 2 | 사용자 | 관리자 PowerShell에서 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, 재부팅(끝남) | 10분 |
+| 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기(설치는 끝남, 기능은 꺼지지 않음. 아래 "설치 상태") | 10분 |
+| 4 | 사용자, 마스터 | 일반 Windows 11 ISO 내려받기, Microsoft 공개 해시와 대조한 뒤 `%USERPROFILE%\HomeVPN-tools`로 옮기기 | 내려받기 |
+| 5 | 세션 | `VBoxManage`로 VM 생성: Windows 11 템플릿, EFI·TPM·보안 부팅, 메모리 8GB, vCPU 4, 디스크 64GB 동적, NAT(끝남, ISO 제외) | 5분 |
+| 6 | 세션, 사용자 | 세션이 ISO를 붙이고 VM을 시작한다. 사용자가 Windows 11 Pro를 설치한다(약관 동의, 계정 입력) | 30~40분 |
 | 7 | 세션 | Guest Additions, 읽기 전용 공유 폴더, 게스트에서 UDP 51820과 pktmon 확인, 스냅샷 `clean` | 15분 |
 
-VM 생성 명령 초안(5단계, 일반 권한 PowerShell). 옵션 이름은 설치 뒤 `VBoxManage modifyvm --help`로 확인하고 고친다 **[추정]**:
+VM 생성 명령(5단계, 일반 권한 PowerShell). 7.2.24의 `VBoxManage help`와 대조해 고친 뒤 실행했다 **[확인]**. 초안에서 빠졌던 것은 필수 옵션 `--platform-architecture x86`과 vCPU 여러 개에 필요한 `--ioapic on`이다.
 
 ```powershell
 $VBox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
 $Name = "homevpn-test"
 $Disk = "$env:USERPROFILE\VirtualBox VMs\$Name\$Name.vdi"
-& $VBox createvm --name $Name --ostype Windows11_64 --register
-& $VBox modifyvm $Name --memory 8192 --cpus 4 --firmware efi --tpm-type 2.0 --nic1 nat --graphicscontroller vboxsvga --vram 128
-& $VBox createmedium disk --filename $Disk --size 65536 --variant Standard
-& $VBox storagectl $Name --name SATA --add sata --controller IntelAhci
+& $VBox createvm --name $Name --platform-architecture x86 --ostype Windows11_64 --register
+& $VBox modifyvm $Name --memory 8192 --cpus 4 --ioapic on --firmware efi --tpm-type 2.0 --graphicscontroller vboxsvga --vram 128
+& $VBox modifyvm $Name --nic1 nat --nic-type1 82540EM --mouse usbtablet --usb-xhci on --audio-enabled off --clipboard-mode disabled --drag-and-drop disabled
+& $VBox createmedium disk --filename $Disk --size 65536 --format VDI --variant Standard
+& $VBox storagectl $Name --name SATA --add sata --controller IntelAhci --portcount 2
 & $VBox storageattach $Name --storagectl SATA --port 0 --device 0 --type hdd --medium $Disk
-& $VBox storageattach $Name --storagectl SATA --port 1 --device 0 --type dvddrive --medium "<ISO 전체 경로>"
+& $VBox storageattach $Name --storagectl SATA --port 1 --device 0 --type dvddrive --medium emptydrive
 # 보안 부팅: UEFI 변수 저장소를 만들고 Microsoft 키를 등록한다
 & $VBox modifynvram $Name inituefivarstore
 & $VBox modifynvram $Name enrollmssignatures
 & $VBox modifynvram $Name enrollorclpk
 & $VBox modifynvram $Name secureboot --enable
+```
+
+ISO를 받은 뒤(6단계)와 7단계 끝에 실행할 명령:
+
+```powershell
+& $VBox storageattach $Name --storagectl SATA --port 1 --device 0 --type dvddrive --medium "<ISO 전체 경로>"
+& $VBox startvm $Name --type gui
 & $VBox snapshot $Name take clean   # 7단계 끝에
 ```
+
+### 설치 상태 (2026-12-22, 읽기로 확인)
+
+- VirtualBox 7.2.24r175303. 확장 팩 없음. `HypervisorPlatform` 켜짐.
+- 빼기로 한 기능이 모두 설치돼 있다. 지우지 않았다.
+  - 브리지: `VBoxNetLwf` 드라이버가 실행 중이고, 유선 어댑터와 다른 VPN 소프트웨어의 어댑터에도 켜진 채 묶여 있다.
+  - 호스트 전용: `VBoxNetAdp` 드라이버와 어댑터 "VirtualBox Host-Only Ethernet Adapter"(192.168.56.1/24)가 있다.
+  - USB: `VBoxUSBMon` 드라이버가 실행 중이다.
+  - Python: `sdk\installer\python` 폴더가 있다.
+
+### VM 생성 결과 (2026-12-22)
+
+- `showvminfo`로 확인: EFI, vCPU 4, 메모리 8GB, 디스크 64GB 동적, NIC 1은 NAT, NIC 2~8은 꺼짐, 소리·클립보드·끌어 놓기 꺼짐, DVD 드라이브는 비어 있음.
+- TPM 2.0과 보안 부팅은 설정 명령이 성공했다. 게스트가 실제로 인식하는지는 확인하지 않았다.
+- VM을 시작하지 않았으므로 Windows Hypervisor Platform 위에서 도는지, 속도, NAT의 UDP 51820 통과도 확인하지 않았다.
 
 디스크는 약 30GB가 든다(VirtualBox 0.5GB, ISO 6~7GB **[추정]**, VM 20~25GB **[추정]**). 게스트 계정 비밀번호 같은 값은 저장소에 남기지 않는다.
 
@@ -315,5 +339,4 @@ $Disk = "$env:USERPROFILE\VirtualBox VMs\$Name\$Name.vdi"
 - Hyper-V, Windows Sandbox: Microsoft Learn "Install Hyper-V", "Windows Sandbox"
 - pktmon: Microsoft Learn "Packet Monitor (Pktmon)", "pktmon syntax", "pktmon pcapng support"
 - VirtualBox: `virtualbox.org/wiki/Downloads`, `wiki/Changelog`, `download.virtualbox.org/virtualbox/7.2.24/SHA256SUMS`, 매뉴얼 7.2(installation, networkingdetails, AdvancedTopics, guestadditions, create-vm)
-- 평가판: `microsoft.com/evalcenter/evaluate-windows-11-enterprise`
 - 크레이트: crates.io API(`wireguard-nt`, `windows-sys`, `windows-service`)
