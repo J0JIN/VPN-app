@@ -294,18 +294,34 @@ sudo bash scripts/install-agent.sh --remove
 
 `connect home`은 Linux에서만 된다. Windows판은 서울 출구까지의 코드만 있고 가상 머신 검증 전이며, 집 연결은 범위에 없다. 집 LAN 안의 기기로는 시험이 되지 않는다(사설 주소 후보를 거르고, 집 공인 주소로 돌아오는 경로는 공유기에 달렸다).
 
-사용자의 Windows PC는 데스크톱이고 Wi-Fi 어댑터가 없다(확인함). 휴대폰 회선은 USB 테더링으로만 붙일 수 있는데, 지금은 테더링되는 휴대폰이 없다.
+사용자의 Windows PC는 데스크톱이고 Wi-Fi 어댑터가 없다(확인함). 휴대폰 회선은 USB 테더링으로만 붙일 수 있다. 따로 Windows 노트북과 휴대폰 핫스팟이 있고, 이 둘로 집 PC와의 UDP 직접 연결을 한 번 확인했다([m2-home-results.md](m2-home-results.md) ⑥).
 
 | 선택지 | 필요한 것 | 장점 | 문제 |
 |---|---|---|---|
-| A. Windows PC의 VirtualBox에 작은 Linux 가상 머신 + 휴대폰 USB 테더링 | Debian 12 이상 ISO와 VM 하나, 테더링 되는 휴대폰, `nftables`·`iproute2`·`openssl` | 새 기기와 비용이 없다. 차단표와 DNS 변경이 VM 안에만 머문다. VirtualBox는 이미 설치됨 | **테더링되는 휴대폰이 없어 지금은 쓸 수 없다.** VirtualBox NAT가 한 겹 더 있어 직접 연결이 실패할 수 있다(미확인). 실패하면 집 공유기 탓인지 가려지지 않는다. 시험 동안 PC가 테더링으로 나가야 한다 |
-| B. 노트북 + Linux 라이브 USB + 휴대폰 핫스팟 | 노트북, USB 메모리 | 실제 사용과 가장 가깝다. NAT가 덜 겹친다 | 노트북이 있는지 모른다. `/etc/resolv.conf`가 심볼릭 링크인 배포판(Ubuntu 등)은 연결을 거부한다. 차단표가 DHCP 갱신을 막아 오래 쓰지 못한다 |
-| **C. 임시 EC2 Linux 서버, 시험 뒤 삭제 (권장)** | 비용 승인, 네임스페이스용 스크립트 | 회선이 확실히 다르다. 집 PC와의 UDP 직접 연결은 Agent 없이 이미 확인했다([m2-home-results.md](m2-home-results.md) ⑥) | 1:1 NAT라 **이동통신망의 NAT는 확인하지 못한다**. 기본 경로를 바꾸면 SSH가 끊기므로 `connect`를 격리 네임스페이스에서 돌려야 한다(스크립트는 아직 없다) |
+| A. Windows PC의 VirtualBox에 작은 Linux 가상 머신 + 휴대폰 USB 테더링 | Debian 12 이상 ISO와 VM 하나, 테더링 되는 휴대폰, `nftables`·`iproute2`·`openssl` | 새 기기와 비용이 없다. 차단표와 DNS 변경이 VM 안에만 머문다. VirtualBox는 이미 설치됨 | USB 테더링이 되는지는 확인하지 않았다. VirtualBox NAT가 한 겹 더 있어 직접 연결이 실패할 수 있다(미확인). 실패하면 집 공유기 탓인지 가려지지 않는다. 시험 동안 PC가 테더링으로 나가야 한다 |
+| **B. 노트북 + Linux 라이브 USB + 휴대폰 핫스팟 (두 번째)** | USB 메모리(노트북과 핫스팟은 있다) | 실제 사용과 가장 가깝다. 이 회선에서 UDP 직접 연결을 한 번 확인했다 | 노트북을 USB로 부팅해야 한다. 다른 기기이므로 이름과 키를 새로 등록하고 Agent의 `peer`를 바꿔야 한다. `/etc/resolv.conf`가 심볼릭 링크인 배포판(Ubuntu 등)은 연결을 거부한다. 차단표가 DHCP 갱신을 막아 오래 쓰지 못한다 |
+| **C. 임시 EC2 Linux 서버, 시험 뒤 삭제 (먼저)** | 비용 승인. 아래 "C를 쓸 때" | 회선이 확실히 다르다. 집 PC와의 UDP 직접 연결은 Agent 없이 이미 확인했다([m2-home-results.md](m2-home-results.md) ⑥) | 1:1 NAT라 **이동통신망의 NAT는 확인하지 못한다**. 기본 경로를 바꾸면 SSH가 끊기므로 `connect`를 격리 네임스페이스에서 돌린다(`lab/real_home.sh`. 실험망에서만 확인했다) |
 | D. Windows판의 집 연결을 기다림 | 개발 | 최종 사용 형태 | 아직 시작하지 않았다 |
 
-- 권장 순서: C로 집 출구를 먼저 확인한다. 이동통신망 NAT는 미확인으로 남기고, 테더링되는 휴대폰이나 노트북이 생기면 A나 B로 확인한다. 거기서 ICE 연결성 검사가 실패하면 M3(중계)로 넘긴다.
-- C는 서버를 지우면 키도 사라진다. 시험이 끝나면 제어 서버에서 `ec2-test-1`을 `revoke`한다. Agent는 외부 기기를 하나만 받으므로, 다음 기기를 쓸 때 `agent.json`의 `peer`와 `peer_public_key`를 바꾸고 4단계를 다시 한다.
+- 순서: C에서 `lab/real_home.sh`로 집 출구와 누수를 자동 판정하고, 그다음 B로 짧게 연결만 확인한다. 이동통신망은 한 회선에서 UDP 직접 연결을 1회 확인했고, WireGuard와 Agent를 거친 연결은 미확인이다. B에서 ICE 연결성 검사가 실패하면 M3(중계)로 넘긴다.
+- C는 서버를 지우면 키도 사라진다. 폐기는 아래 "C를 쓸 때"의 3번에서 한다. Agent는 외부 기기를 하나만 받으므로, 다음 기기를 쓸 때 `agent.json`의 `peer`와 `peer_public_key`를 바꾸고 4단계를 다시 한다.
 - 빌드한 바이너리는 glibc 2.34 이상이 필요하다(확인함). Debian 12는 2.36이라 맞을 것으로 본다(실행하지 않음).
+
+### C를 쓸 때: `lab/real_home.sh` 실행 순서
+
+실제 EC2에서는 아직 돌리지 않았다. 실험망의 예행은 `make lab-real-home`이다.
+
+1. 준비. 인스턴스는 Nitro 계열(t3 등)로 한다. 스크립트가 EC2인지 확인하는데, Xen 계열(t2 등)은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). SSH는 22번 포트로 붙는다. 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
+2. 기본 시험. 저장소와 빌드한 바이너리(`client/target/release/homevpn`)가 있는 폴더에서 실행한다.
+
+   ```bash
+   sudo HV_CONFIG=<클라이언트 설정 JSON> HV_HOME_IP=<집 공인 IP> HV_HOME_BLOCKED="<공유기 IP>:80 <집 PC LAN IP>:22" \
+     bash lab/real_home.sh --disposable-host <임시 EC2의 hostname>
+   ```
+
+   hostname은 `hostname`으로 본 값을 직접 적는다. `$(hostname)`으로 쓰면 다른 서버에서도 항상 맞아 확인이 되지 않는다. 끝나면 집 PC의 `/var/lib/homevpn-agent/status.json`에서 `pair`의 `remote`가 EC2의 공인 주소인지 본다.
+3. 폐기 시험. **기본 시험이 끝난 뒤에 한다.** 폐기한 이름은 다시 쓸 수 없다. 같은 명령에 `--wait-revoke`를 더해 실행하고, `폐기 대기`가 나오면 제어 서버에서 `ec2-test-1`을 `revoke`한다.
+4. 스크립트가 강제로 죽었으면 같은 명령에 `--cleanup`을 더해 호스트를 되돌린다.
 
 ### A를 쓸 때: 테더링으로 나가는지 확인하는 순서
 
