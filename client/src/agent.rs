@@ -590,7 +590,8 @@ impl Attempt<'_> {
         // 집의 공인 주소를 모르면 그 주소를 막을 수 없다(공유기 관리 화면, 포트포워딩). 터널을 열지 않는다.
         if address.is_none() && public_addresses.is_empty() {
             return (
-                "집 공인 주소를 확인하지 못함(STUN 무응답)".into(),
+                "집 공인 주소를 확인하지 못함(STUN 무응답 또는 직접 가진 공인 주소가 여러 개)"
+                    .into(),
                 false,
             );
         }
