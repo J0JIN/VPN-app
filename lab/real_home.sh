@@ -282,8 +282,6 @@ connect_home() { # connect_home <캡처 이름>: 연결하고 ICE가 고른 상�
   start=$(date +%s%N)
   env HOMEVPN_CONFIG=$WORK/config.json "$BIN" connect "$EXIT" --path direct 2>> $WORK/cli.log &
   connect_pid=$!
-  # status는 잠금을 잠깐 쥐어 연결 프로세스를 확인한다. connect가 잠그기 전에 물으면 connect가 거부될 수 있다.
-  wait_for 5 test -s $WORK/cli.log
   wait_for $((TIMEOUT + 5)) status_is CONNECTED "$EXIT"; rc=$?
   note "$1: 결과까지 $((($(date +%s%N) - start) / 1000000))ms"
   capture_stop $1
