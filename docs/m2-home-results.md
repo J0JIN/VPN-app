@@ -179,14 +179,9 @@ PR②에서 볼 것(리뷰 참고 사항): 제어 서버가 세션 TTL 안에서
 - `homevpn status`의 텍스트 출력이 상태를 `Connected`처럼 쓰던 것을 JSON과 같은 `CONNECTED`로 맞췄다.
 - `control.admin`의 `pair`(역할 불일치)와 `revoke`(없는 기기, 이미 폐기)가 traceback 대신 한 줄 메시지와 0이 아닌 종료 코드로 끝난다. `make test`에 시험을 더했다.
 
-### 사용법과 설치에 들어갈 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`는 다른 작업이 고친다. 이 PR에서 그 문서에 들어갈 내용은 다음과 같다.
-
-- `homevpn peer`는 실험망 전용이다. 실제 설치에서 쓰는 명령은 PR②(`homevpn agent`)와 PR③(`homevpn connect home --path direct`)에서 생긴다.
-- 빌드에 필요한 것: Rust(검증 1.100.1), C 컴파일러(ring 빌드). `cargo build --release --locked`.
-- 실험망 명령: `make lab-rust`(판정), `make lab-measure-rust`(비용, 회차당 약 3분).
-- 제어 서버의 기기 인증서·키(`openssl req -newkey ec ... -noenc`가 만드는 PKCS#8 PEM)와 CA 인증서를 Rust 쪽이 그대로 읽는다.
+`homevpn peer`가 실험망 전용이라는 점, 빌드 요구 사항(Rust, C 컴파일러), `make lab-rust`·`make lab-measure-rust`, 기기 인증서·키 형식은 [porting-manual.md](porting-manual.md) 2·3장과 6.4로, `homevpn peer`의 제약은 [usage.md](usage.md)의 "알려진 제약"으로 옮겼다.
 
 ### 되돌리는 방법
 
@@ -332,16 +327,9 @@ push 전에 분리된 맥락의 리뷰 에이전트로 브랜치 범위(`origin/
 
 판단: Critical은 없다. High 1건은 반영했다.
 
-### 매뉴얼에 넣을 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`에 들어갈 내용이다(그 문서는 docs-manual 작업이 고친다).
-
-- 제어 서버 API 변경 두 가지(위 표). 실서버 제어 서버를 이 버전으로 올려야 Home Agent가 동작한다.
-- Home Agent 실행: `HOMEVPN_AGENT_CONFIG=/etc/homevpn/agent.json homevpn agent`(root 필요: nft, 인터페이스, `ip_forward`). SIGTERM으로 끝내면 만든 것을 되돌린다. 상태는 `status_file`의 JSON.
-- 설정 항목: `peer`(클라이언트 기기 이름), `peer_public_key`(관리자가 확인한 클라이언트 WireGuard 공개키), `peer_tunnel_address`, `private_key_file`, `interface`(Agent가 새로 만들 이름. 이미 있는 이름은 거부), `tunnel_address`(주소/길이, 피어 주소가 그 대역 안), `listen_port`, `wan_interface`, `blocked_destinations`(늘 막는 대역에 더할 것. 집 LAN이 사설 대역이 아니면 여기에 적는다), `control_server`, `control_certificate`, `control_key`, `control_ca`, `stun_server`, `egress_check`, `diagnostic_port`, `status_file`, 선택 항목 `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60).
-- 기기 등록: home 역할로 등록하고(`control.admin approve <이름> home ...`), 클라이언트와 쌍을 승인한다(`pair`). 클라이언트를 폐기하면 2초 안팎에 터널이 끊긴다.
-- 막힌 시도 보기: `nft list table inet homevpn_agent`의 카운터.
-- 손으로 정리(Agent가 SIGKILL로 죽은 뒤): `nft delete table inet homevpn_agent`, `ip link del <interface>`, `sysctl -w net.ipv4.ip_forward=<상태 디렉터리의 ip_forward.original 값>`, 표시 파일 두 개(`ip_forward.original`, `interface.created`) 삭제.
+제어 서버 API 변경, Agent 실행·설정 항목·기기 등록·막힌 시도 보기·손 정리는 [porting-manual.md](porting-manual.md) 7장(7.3~7.7)과 [home-agent-install.md](home-agent-install.md)로 옮겼다. 사용법은 [usage.md](usage.md)의 "집 PC의 Home Agent".
 
 ### 되돌리는 방법
 
@@ -505,39 +493,9 @@ push 전에 분리된 맥락의 리뷰 에이전트로 이 PR의 변경(`d8dd849
 
 판단: Critical은 없다. Middle 4건과 Low 3건을 반영했다. 그 뒤 실서버 제어 서버의 연결 제한에 맞춰 상대 후보 조회 간격을 0.5초로 늘렸다(리뷰 범위 밖, 병합한 main의 배포 문서를 보고 고침).
 
-### 매뉴얼에 넣을 내용
+### 매뉴얼
 
-`docs/usage.md`와 `docs/porting-manual.md`에 들어갈 내용이다.
-
-- 명령: `homevpn connect <집 이름> [--path direct]`. 앞에서 계속 돈다(끝내려면 `homevpn disconnect`). `--path`는 지금 `direct`만 받는다. 클라우드 출구에도 `--path direct`를 붙일 수 있다(같은 동작).
-- 설정 `homes.<이름>`(선택 섹션. `exits`와 이름이 겹치면 거부. 둘 다 비면 거부):
-
-| 항목 | 뜻 |
-|---|---|
-| `peer` | 제어 서버에 등록된 Home Agent의 기기 이름 |
-| `public_key` | Home Agent의 WireGuard 공개키(관리자가 확인한 값). 제어 서버가 다른 값을 주면 연결하지 않는다 |
-| `tunnel_address` | 이 기기의 터널 주소(`IPv4/길이`). Agent 설정의 `peer_tunnel_address`와 같은 주소 |
-| `tunnel_check_ip` | Agent의 터널 주소. ping과 진단 포트에 쓴다 |
-| `diagnostic_port` | Agent의 진단 포트(Agent 설정과 같게) |
-| `dns` | 연결 중 쓸 DNS(IPv4 1개 이상). 집 LAN과 사설 대역은 Agent가 막으므로 공용 DNS |
-| `reach_check` | 필수. 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(`IPv4:포트`) |
-| `control_server`, `control_certificate`, `control_key`, `control_ca` | 제어 서버 주소와 이 기기의 인증서·키, 사설 CA |
-| `stun_server` | STUN 서버(`IPv4:포트`) |
-
-- 클라우드 출구 설정 `exits.<이름>.reach_check`(선택): 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상. 게이트웨이의 터널 안 엔드포인트(`10.66.0.1:8080`)를 쓸 때 넣기를 권한다. 엔드포인트는 게이트웨이 자신이 답해 전달 고장을 잡지 못한다. 확인 범위: 연결 때 한 번, TCP 연결 성립만. 대상이 막혀 있으면 BLOCKED가 된다.
-- 오류 문구와 확인할 것:
-
-| 오류 | 볼 것 |
-|---|---|
-| `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent), 대상이 그 포트를 듣는지 |
-| `ICE 연결성 검사 시간 초과` | 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계 필요), Agent가 떠 있는지 |
-| `Home Agent 응답 없음(후보 교환 시간 초과)` | Agent가 떠 있고 WAITING인지, 쌍 승인 |
-| `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 값 |
-| `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지 |
-| `경로 단절(ICE 동의 확인 실패)` | 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 connect |
-| status의 `연결 프로세스 없음` | 연결 프로세스가 죽음. 다시 connect하거나 disconnect |
-
-- 손으로 정리(연결 프로세스와 함께 앱이 없을 때): 클라우드 출구의 손 복구 명령에서 게이트웨이 주소 자리에 `state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 상태 디렉터리의 `connect.pid`도 지운다.
+`connect <집 이름> [--path direct]`, `homes`·`reach_check` 설정, 오류 문구, 손 정리는 [usage.md](usage.md)의 "설정 파일", "명령", "문제 해결"로, 클라이언트 설치와 Agent 설정의 짝은 [porting-manual.md](porting-manual.md) 5장으로 옮겼다.
 
 ### 되돌리는 방법
 
@@ -545,3 +503,157 @@ push 전에 분리된 맥락의 리뷰 에이전트로 이 PR의 변경(`d8dd849
 
 - 코드: 병합 커밋을 `git revert -m 1 <병합 커밋>`. 설정의 `homes`와 `reach_check`를 지운다(되돌린 코드는 모르는 항목을 거부한다).
 - 연결 중인 기기: `homevpn disconnect`. 앱이 없으면 위 "손으로 정리".
+
+## ④ 실제 집 PC 설치 준비
+
+### 결론
+
+- Home Agent의 systemd 유닛, 설정 예시, 한 명령 설치·제거 스크립트, 설치 문서([home-agent-install.md](home-agent-install.md))를 만들었다. 설치(sudo)는 사용자와 함께 하므로 이번에는 실행하지 않았다.
+- 집 PC는 원격 관리(SSH)로 쓰는 기기다. 그래서 다음을 보였다.
+  - Agent의 nft 표는 정책이 accept이고, 규칙이 터널 인터페이스와 WireGuard 포트에만 걸린다(단위 시험).
+  - 실험망에서 연결 중, Agent가 죽은 뒤, 정리 뒤 모두 집 LAN에서 집 PC 관리 포트로의 접속과 집 PC의 인터넷이 그대로였다. 집 PC의 기본 경로, 정책 규칙, DNS도 바뀌지 않았다(`make lab-agent`, 판정 58개).
+  - 설치 스크립트는 10분 뒤 자동 되돌림을 예약한다.
+- 정리 없이 죽은 경우(SIGKILL, 전원)를 다루려고 `homevpn agent cleanup`을 더했다. 유닛의 ExecStopPost가 부른다. 설정 확인용 `homevpn agent check`도 더했다. 설치 스크립트가 서비스를 켜기 전에 부른다.
+
+### 구성
+
+| 파일 | 역할 |
+|---|---|
+| `scripts/homevpn-agent.service` | root, 권한은 CAP_NET_ADMIN만. `Restart=always`(5초), `ExecStopPost=homevpn agent cleanup`, `SystemCallErrorNumber=EPERM`, 상태 디렉터리 `/var/lib/homevpn-agent`(0700), `PartOf=nftables.service`(ruleset이 비면 함께 다시 시작해 표를 다시 건다) |
+| `scripts/install-agent.sh` | 설치·갱신(시작만, 10분 뒤 자동 되돌림), `--confirm`(되돌림 취소와 자동 시작), `--remove`. `scripts/install-control.sh`와 같은 방식(저장소 사본 최상위에서 root로) |
+| `scripts/agent.json.example` | 설정 예시. 주소는 문서용 대역, 키·이름은 채울 자리. 채우기 전에는 `agent check`에서 거부된다 |
+| `docs/home-agent-install.md` | 바꾸는 것, 준비(키, 인증서, 설치 전 확인), 설치, 설치 직후 확인 목록, 제거, 손 정리 |
+
+- 남은 상태 처리:
+  - Agent가 정리 없이 죽으면 다음 시작 때 표를 한 번에 바꿔 걸고, 표시 파일이 있는 인터페이스를 이어 쓰고, `ip_forward.original`을 덮지 않는다(②의 동작, 이번에 실험망 판정으로 확인).
+  - 유닛에서는 그 전에 ExecStopPost가 정리하므로 매번 깨끗한 상태에서 시작한다.
+- 대상 집 PC(Target PC)는 Rocky Linux 9.5, systemd 252, firewalld가 켜져 있다(sudo 없이 확인). firewalld가 터널에서 오는 진단 포트 연결과 전달을 거부할 것으로 보고(추정), 설치 스크립트가 터널 인터페이스를 `trusted` 영역에 넣는다. 범위 제한은 Agent의 표가 그대로 한다.
+
+### `make lab-agent`에 더한 판정
+
+main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고, 호스트의 기본 경로와 DNS는 매번 같았다.
+
+| 판정 | 결과 |
+|---|---|
+| `agent check`: 실험망 설정 통과, 인터페이스 이름 출력, 시스템 무변경 | 통과 |
+| `agent check`: 이미 있는 인터페이스(wg0), 남은 hvagent0와 다른 설정 이름, 채우지 않은 예시는 거부 | 통과 |
+| 남은 표시 파일이 hvagent0인데 설정이 wg0일 때 `agent cleanup`이 wg0를 건드리지 않음 | 통과 |
+| 연결 중, SIGKILL 직후: 집 LAN에서 집 PC 관리 포트(22)와 집 PC의 인터넷이 그대로 | 통과 |
+| 연결 중, cleanup 뒤, 종료 뒤: 집 PC의 기본 경로, 정책 규칙, DNS 무변경 | 통과 |
+| SIGKILL 직후 표·인터페이스·ip_forward=1이 남고, 다시 시작한 Agent가 이어 써서 클라이언트가 다시 연결, ip_forward 원래 값 유지 | 통과 |
+| `agent cleanup`(ExecStopPost)이 모두 되돌리고, 반복해도 종료 코드 0, 그 뒤 다시 시작 | 통과 |
+| 다른 프로그램이 표를 지우면 Agent가 정리하고 실패로 끝남(표 삭제 → 종료 1.45초), 다시 시작하면 WAITING | 통과 |
+
+
+### 실행하지 않은 것
+
+- 유닛 실행, 설치 스크립트 실행, firewalld 연동, 자동 되돌림, 재부팅 뒤 자동 시작(sudo 필요). sudo 없이는 `bash -n`과 `systemd-analyze verify`만 했다. verify는 바이너리가 아직 없다는 것 말고 지적이 없었다.
+- 설치 문서의 "설치 직후 확인 목록"이 사용자와 함께 할 검증이다.
+
+### 실제 회선 시험(8항)에 필요한 것
+
+| 항목 | 상태 | 할 일 |
+|---|---|---|
+| 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
+| 실서버 STUN | 응답기 코드는 있음(`scripts/stun_responder.py`, [stun-results.md](stun-results.md)). 서버 설치와 UDP 3478 개방은 승인 대기 | 승인 뒤 설치(포팅 매뉴얼 6.10). 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
+| 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
+| 외부 기기의 `reach_check` | 정해지지 않음 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. 권장: 애니캐스트로 운영되는 큰 공용 서비스의 443(사용자 결정) |
+| 외부 기기의 `dns` | 정해지지 않음 | 공용 DNS(집 LAN과 사설 대역은 Agent가 막는다) |
+| 집 PC 설정 값 | - | `wan_interface`(기본 경로의 dev), `interface`와 `listen_port`(겹치지 않게), `tunnel_address`. 이름·주소는 저장소에 적지 않는다 |
+| 외부 기기 | - | Linux 클라이언트(`homes.<이름>`), 집 밖 회선(휴대폰 핫스팟 등) |
+
+시험 순서:
+
+1. STUN 배포, 기기 두 대 등록과 쌍 승인.
+2. 집 PC에 Agent 설치([home-agent-install.md](home-agent-install.md)), 설치 직후 확인 목록, `WAITING`.
+3. 외부 기기를 집 밖 회선에 붙이고 `homevpn connect home --path direct`.
+4. 확인:
+   - `status --json`이 CONNECTED, path direct.
+   - 집 밖의 확인 서비스가 본 송신 IP가 집 공인 IP.
+   - 공유기 관리 화면과 집 LAN 기기에 닿지 않음.
+   - 연결 중 외부 기기의 바깥 인터페이스에서 선택된 상대 말고 나가는 것이 없음(가능하면 캡처).
+   - 중계를 쓰지 않음(TURN이 아직 없어 경로가 direct뿐이다. AWS 쪽 사용량은 제어 서버·STUN의 소량뿐인지 본다).
+5. `homevpn disconnect` 뒤 원래 상태. 선택 시험: 제어 서버에서 외부 기기 폐기 → 끊기까지의 시간.
+6. 집 공유기의 NAT 방식 때문에 직접 연결이 안 되면 BLOCKED(ICE 연결성 검사 시간 초과)로 기록하고 M3(중계)로 넘긴다.
+
+### 리뷰
+
+분리된 맥락의 리뷰 에이전트로 3회 봤다. 등급은 리뷰어 제안이고, 지적마다 코드로 사실인지 확인했다.
+
+| 회 | 제안 등급 | 반영 |
+|---|---|---|
+| 1 | Critical 0, High 1, Middle 6, Low 8 | High: firewalld `--reload`가 영구 설정에 없는 실행 중 규칙(다른 포트의 SSH 등)까지 지움 → reload 없이 실행 중·영구 설정에 각각 넣고 뺀다. Middle: nftables 다시 읽기로 표가 사라짐 → Agent가 2초마다 확인하고 정리 뒤 실패. 설정의 인터페이스가 기존 랜카드일 때 trusted에 들어감 → `agent check`가 거부. 확인 전 자동 시작과 재부팅 때 사라지는 되돌림 타이머 → 시작만 하고 `--confirm`에서 자동 시작. 파일 소유자 → `/etc/homevpn`을 root로. `SystemCallErrorNumber=EPERM`, SELinux 확인. podman과 ip_forward는 문서에. Low: 실행 비트, 정리가 끝나지 않으면 제거 중단, JSON을 sed로 읽지 않음, nft 규칙 시험 강화 등 |
+| 2 | Critical 0, High 1, Middle 2, Low 6 | High: 표시 파일에 이름이 없어, 남은 표시 파일이 있으면 바뀐 설정의 인터페이스(다른 VPN, 랜카드)가 검사를 건너뜀 → 표시 파일에 만든 이름을 적고, 다르면 거부, 정리는 적힌 이름만 지운다(실험망 판정 추가). Middle: firewalld 실패를 삼킴 → 멈춤. firewalld가 꺼져 있을 때 기록을 잃음 → `firewall-offline-cmd`. Low: 문서(표가 없는 최대 2초, 다시 시작 한도, ProtectHome, 임시 키 파일 권한), `$BIN.new` 정리, 실패 때 안내 |
+| 3 | Critical 0, High 0, Middle 0, Low 5 | 4건 반영(실험망 판정 보강, firewalld가 꺼져 있을 때의 영역 조회, 부분 추가 되돌리기, 오류 문구). 남은 1건: 이전 빌드가 남긴 빈 표시 파일은 알아보지 못한다. 이전 빌드는 실험망 밖에 설치된 적이 없어 고치지 않았다 |
+
+알려진 사항: ip_forward를 시작 때 값으로 되돌리는 것(podman과 겹침, 문서에 대처), 정전 뒤 남는 표시 파일, listen_port 겹침은 `agent check`가 거르지 못함, 표가 사라진 뒤 알아차리기까지 최대 2초, 다시 시작 한도를 넘으면 유닛이 failed로 멈춤(닫힌 쪽), firewalld 종료 코드와 유닛 샌드박스는 실제 집 PC에서 처음 확인한다.
+
+### 되돌리는 방법
+
+위험한 변경(배포 스크립트, 호스트의 전달·방화벽)에 해당한다. 아직 어디에도 설치하지 않았다.
+
+- 코드: 병합 커밋을 `git revert -m 1 <병합 커밋>`.
+- 설치한 뒤: `sudo bash scripts/install-agent.sh --remove`. 스크립트 없이 하려면 [home-agent-install.md](home-agent-install.md)의 "손으로 정리"를 한다.
+
+## ⑤ 진단 포트가 STUN으로 얻은 집 주소를 돌려줌(Agent의 `egress_check` 삭제)
+
+### 결론
+
+- Agent의 진단 포트는 이제 별도의 평문 HTTP 확인 서버에 묻지 않는다. 이번 연결 시도에서 STUN으로 얻은 집의 공인 주소(srflx)를 돌려준다.
+- 그래서 Agent 설정의 `egress_check`를 없앴다. 실제 회선 시험에 서울 서버의 새 엔드포인트나 TCP 포트 개방이 필요 없다.
+- 클라이언트는 바꾸지 않았다. 지금처럼 연결 확인 때 진단 포트를 한 번 읽어 집 송신 IP로 기록한다.
+
+### 동작
+
+| 경우 | 진단 포트 응답 |
+|---|---|
+| 서로 다른 srflx가 하나 | 그 주소 |
+| srflx 없음(STUN 무응답, 집 PC가 공인 IP를 직접 가짐) | host 주소 가운데 막힌 대역(늘 막는 대역과 설정의 `blocked_destinations`), 터널 대역, 링크 로컬, 루프백, 예약 대역(0/8, 192.0.0.0/24, 198.18/15, 240/4)을 뺀 것이 하나면 그 주소 |
+| 그 밖(없음, 여러 개) | 502. 클라이언트는 "진단 포트 확인 실패"로 BLOCKED |
+
+- 주소는 시도마다 정하고, 시도가 끝나면 비운다. 상태 파일의 `home_address`로도 볼 수 있다.
+- 선택된 후보 쌍의 내 쪽은 쓰지 않는다. ICE가 srflx를 base(host)로 바꿔 보고해서, 실험망에서도 `host 10.2.0.2`로 나온다.
+
+### 검토(마스터 요청 4항목)
+
+1. **STUN 주소와 전달 트래픽의 송신 주소가 다를 수 있는가**
+   - 두 방식 모두 집 PC 자신이 보낸 흐름 하나를 관찰한다. 이전 방식은 TCP로 확인 서버에, 지금 방식은 UDP로 STUN 서버에 보낸다.
+   - 터널 트래픽의 masquerade도 같은 집 PC 주소에서 나간다. 단, srflx를 만든 ICE 소켓이 `wan_interface`에 있을 때의 이야기다. 업링크가 둘이면(유선과 무선이 다른 공유기) srflx가 WAN이 아닌 쪽에서 올 수 있다. 서로 다르면 502가 되고, 하나만 나오면 그것을 답한다.
+   - 공유기나 CGN이 같은 내부 주소를 같은 공인 주소로 묶으면 셋은 같다. RFC 4787의 paired 풀링이 권장 동작이고, CGN에는 RFC 6888이 이를 요구한다.
+   - 묶지 않는 NAT라면 어느 방식도 특정 전달 흐름의 송신 IP를 보장하지 않는다. srflx는 터널이 쓰는 바로 그 소켓이 STUN 서버 쪽으로 받은 매핑이다(주소 의존 매핑과 묶지 않는 풀링을 함께 쓰는 NAT라면 상대가 보는 주소와 다를 수 있다).
+   - 이 판단은 RFC 지식이고, 실제 회선에서는 측정하지 않았다.
+2. **srflx가 없을 때**: 위 표대로다. STUN이 답하지 않으면 ICE는 host 후보만으로 진행한다(`ice.rs`, 코드 확인).
+3. **연결 중 집 IP가 바뀌면**
+   - 진단 포트는 클라이언트의 연결 확인 때 한 번만 쓰인다. status는 핸드셰이크와 연결 프로세스만 본다(코드 확인).
+   - IP가 바뀌면 UDP 매핑이 깨져 ICE 동의 확인 실패로 끊긴다. 다시 연결하면 새 srflx를 얻는다. 이전 방식도 연결 때 한 번이라 차이가 없다.
+4. **크기**
+   - `agent.rs`에서 설정 항목과 HTTP 조회를 지우고, 주소 고르기 함수와 공유 상태를 더했다.
+   - 클라이언트와 의존성은 그대로다.
+   - 잃는 것은 집 PC 자신의 TCP 외부 연결 확인이다. 전달 경로의 TCP는 `reach_check`가 확인한다.
+
+### 검증
+
+- 단위 시험 `home_address_prefers_single_reflexive_then_single_public_host`: srflx 하나, 서로 다른 srflx 둘(거부), STUN 무응답에 공인 host 하나, 사설만, 공인 host 둘(거부).
+- `make lab-agent`:
+  - 진단 포트가 돌려준 주소(srflx 203.0.113.20)가, 클라이언트가 터널을 거쳐 확인 서버에서 본 송신 IP와 같다.
+  - 상태의 `home_address`가 진단 포트 응답과 같다.
+- 실행하지 않음: 502 경로의 실험망 판정.
+  - 이 실험망의 NAT(Linux masquerade)는 목적지마다 들어오는 것을 거른다. 그래서 Agent의 STUN을 막으면 ICE가 먼저 실패하고, 진단 포트까지 가지 않는다.
+  - 고르는 규칙은 단위 시험으로만 확인했다.
+
+### 매뉴얼
+
+설정 예시·항목 표에서 `egress_check` 삭제, 진단 포트의 새 동작과 한계, 확인 서버 행 정정은 [porting-manual.md](porting-manual.md) 7.2~7.4와 8장, [usage.md](usage.md)의 "설정 파일"·"문제 해결"·"알려진 제약"에 반영했다.
+
+### 리뷰
+
+분리된 맥락의 리뷰 1회: Critical 0, High 0, Middle 2, Low 2(제안 등급). 모두 코드로 확인했다.
+
+- 반영: host 대안이 설정의 집 LAN 대역과 예약 대역을 거르지 않아, STUN 무응답 때 LAN 주소를 집 송신 IP로 기록할 수 있었다(Middle). 상태 파일의 `home_address`가 다음 시도의 이른 실패 때 남았다(Low). 이 절의 두 문장이 단정적이었다(Low).
+- 남김(Middle): `porting-manual.md`의 Agent 설정 예시(771행)에 `egress_check`가 남아 있다. 그대로 복사하면 Agent가 모르는 항목으로 거부한다. 매뉴얼 본문은 매뉴얼 작업이 고치므로 위 "매뉴얼"에 적은 대로 반영했다.
+
+### 되돌리는 방법
+
+- 병합 커밋을 `git revert -m 1 <병합 커밋>`.
+- 되돌린 Agent는 `egress_check`가 필수다. 설치한 집 PC의 `agent.json`에 확인 서버 주소를 다시 넣는다.
+

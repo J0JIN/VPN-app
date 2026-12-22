@@ -144,6 +144,8 @@ cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevp
 
 ## 부록: 서울 서버에 STUN 두기(권장안, 설치와 포트 개방은 승인 뒤)
 
+구현과 실험망 검증은 `docs/stun-results.md`에 있다.
+
 Home Agent와 클라이언트가 바깥 주소(srflx)를 알려면 실서버용 STUN이 필요하다. 지금은 실험망의 `lab/server.py`(aioice 사용)만 있다.
 
 ### 클라이언트가 요구하는 것(코드로 확인, `client/src/ice.rs`)

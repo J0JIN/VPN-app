@@ -67,6 +67,11 @@ lab-measure-rust: .venv client/target/release/homevpn
 	  echo "== lab-measure-rust $$i/3 =="; HV_PEER=rust bash lab/lab.sh measure || exit 1; \
 	done
 
+# 서울 서버용 STUN 응답기(scripts/stun_responder.py)와 그 nft 규칙으로 STUN만 바꿔 lab-rust, lab-agent, lab-home을 돌린다.
+.PHONY: lab-stun
+lab-stun: .venv client/target/release/homevpn
+	@HV_STUN=responder $(MAKE) --no-print-directory lab-rust lab-agent lab-home
+
 # M2 집 직접 연결 ②: home에 Home Agent(homevpn agent)를 띄우고 전달·NAT, 집 LAN·관리 포트 차단, 재연결,
 # 제어 서버 불통 유예, 폐기 뒤 끊기까지의 시간을 본다. 3회.
 .PHONY: lab-agent

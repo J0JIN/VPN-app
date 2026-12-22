@@ -491,6 +491,12 @@ fn main() -> ExitCode {
             // 집 PC의 Home Agent. 설정은 HOMEVPN_AGENT_CONFIG(기본 /etc/homevpn/agent.json).
             #[cfg(target_os = "linux")]
             ["agent"] => agent::run(),
+            // Agent가 정리 없이 죽은 뒤 남은 nft 표, 인터페이스, ip_forward를 되돌린다(systemd ExecStopPost).
+            #[cfg(target_os = "linux")]
+            ["agent", "cleanup"] => agent::cleanup(),
+            // 설정, 개인키, 인증서를 읽어 보기만 한다(설치 스크립트가 서비스를 켜기 전에).
+            #[cfg(target_os = "linux")]
+            ["agent", "check"] => agent::check(),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),

@@ -353,6 +353,11 @@ pub fn nft_delete_table(table: &str) -> Result<(), String> {
     run("nft", &["-f", "-"], Some(&text)).map(drop)
 }
 
+/// 조회가 실패해도 없는 것으로 본다(멈추는 쪽이 안전하다).
+pub fn nft_table_exists(table: &str) -> bool {
+    run("nft", &["list", "table", "inet", table], None).is_ok()
+}
+
 /// 이미 걸린 표의 blocked_destinations 집합(auto-merge)에 넣는다.
 pub fn nft_add_blocked(table: &str, addresses: &[Ipv4Addr]) -> Result<(), String> {
     if addresses.is_empty() {
