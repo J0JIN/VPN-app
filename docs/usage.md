@@ -60,7 +60,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 }
 ```
 
-`homes.home`의 `reach_check`와 `dns`는 권장안이다(사용자 확정 전). `reach_check`는 서울 서버의 제어 서버 포트(TCP 8443, 이미 열려 있음), `dns`는 공용 DNS다. 집 공유기 DNS는 사설 대역이라 Agent가 막는다.
+`homes.home`의 `reach_check`와 `dns`는 권장안이다(사용자 확정 전). `reach_check`는 서울 서버의 제어 서버 포트(TCP 8443), `dns`는 공용 DNS다. 집 공유기 DNS는 사설 대역이라 Agent가 막는다.
 
 `exits`와 `homes`의 이름은 출구 이름이다(`connect <이름>`). 둘에 같은 이름이 있으면 거부한다. `homes`는 넣지 않아도 된다. 둘 다 비면 거부한다.
 
@@ -363,7 +363,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
 
 **서울 서버에서는** `cd /opt/homevpn-control` 뒤 시스템 `python3`으로 부른다. `approve`만 root(`sudo PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`), 나머지는 서비스 계정(`sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir /var/lib/homevpn-control ...`)으로 한다. 이유와 전체 절차는 [porting-manual.md](porting-manual.md) 6.4.
 
-**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. CA 키는 2026-12-22에 개발 PC로 복사했고, 서버의 `ca.key`는 아직 지우지 않았다(삭제는 사용자 승인 대기). 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
+**CA 키와 승인 절차.** 코드는 승인을 서명(`sign`, CA 키가 있는 곳)과 등록(`register`, 서버)으로 나눴다. CA 키를 서버 밖으로 옮기는 일은 아직 끝나지 않았다(서버의 `ca.key`를 지우지 않았다. 그때까지는 서버가 뚫리면 CA 키도 넘어간다). 그래서 아래 "기기 승인"은 이전 전과 이전 뒤를 나눠 적는다.
 
 | 명령 | 하는 일 |
 |---|---|
@@ -396,7 +396,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
      .venv/bin/python -m control.admin --dir <디렉터리> approve <이름> client device.csr <WireGuard 공개키> --expect <지문> --out device.pem
      ```
 
-   - **이전 뒤(CA 키가 관리 PC에 있을 때):** 관리 PC에서 서명하고, 인증서만 서버로 보내 등록한다.
+   - **이전 뒤(CA 키가 서버 밖에 있을 때):** CA 키가 있는 곳에서 서명하고, 인증서만 서버로 보내 등록한다.
 
      ```
      python -m control.admin --dir <CA 보관 폴더> sign <이름> device.csr --expect <지문> --out device.pem
@@ -492,7 +492,6 @@ sudo systemctl restart homevpn-gateway
 - 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
 - 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
 - 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다. Windows에서는 쓸 수 없다.
-- 서울 서버에 시험용 클라이언트 피어 하나가 등록돼 있다. 실제 기기를 쓸 때 그 기기의 키로 바꾼다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.

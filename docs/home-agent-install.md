@@ -2,12 +2,12 @@
 
 집 PC에 Home Agent(`homevpn agent`)를 systemd 서비스로 설치하는 절차다. 설치는 sudo가 필요해 사용자와 함께 한다. 이 문서의 절차와 유닛은 실험망에서 유닛 없이 확인할 수 있는 부분만 확인했다(아래 "확인한 것과 하지 않은 것").
 
-사용자가 칠 명령만 순서대로 모은 것은 [home-agent-runbook.md](home-agent-runbook.md)에 있다.
-
 집 PC는 원격 관리(SSH)로 쓰는 기기다. 설치 중 접속을 잃지 않게 다음 두 가지를 지킨다.
 
 - 설치 스크립트는 Agent를 시작만 하고 자동 시작은 켜지 않는다. 그리고 10분 뒤 자동 되돌림(Agent 멈춤)을 예약한다. 확인을 마치기 전에 접속을 잃어도 10분 뒤, 또는 재부팅하면 Agent가 멈춰 있다. Agent가 멈추면 nft 표, 터널 인터페이스, `ip_forward`가 설치 전으로 돌아간다. firewalld의 `trusted` 영역과 모듈 설정(`/etc/modules-load.d/homevpn.conf`)은 되돌림이 건드리지 않는다(제거 때 지운다). 확인을 마치면 `--confirm`으로 되돌림을 취소하고 자동 시작을 켠다.
-- 설치하는 SSH 세션과 별도로, 설치 직후 새 SSH 접속을 하나 더 열어 본다.
+- 설치하는 SSH 세션과 별도로 손대지 않는 예비 세션을 하나 열어 두고, 설치 직후 새 SSH 접속이 되는지 본다. 집 PC에 모니터와 키보드를 연결할 수 있는지도 미리 확인한다.
+
+접속을 잃으면 12분 기다린 뒤 다시 접속한다(되돌림 10분에 타이머 오차가 최대 1분이다). 그동안 `systemctl daemon-reload`나 패키지 설치를 하지 않는다. 10분을 처음부터 다시 셀 수 있다. 콘솔에서는 `sudo systemctl stop homevpn-agent` → `install-agent.sh --remove` → 6장 순서로 시도한다. 재부팅은 마지막 수단이다. `--confirm` 전이면 재부팅 뒤 Agent는 뜨지 않지만, 컨테이너 같은 다른 서비스가 저절로 다시 뜨는지는 미리 확인해 둔다.
 
 ## 1. Agent가 호스트에서 바꾸는 것
 
@@ -44,6 +44,8 @@ sudo openssl pkey -in /etc/homevpn/agent-control.key -pubout -outform DER | sha2
 
 관리자는 `docs/ca-offline.md`대로 CA 키가 있는 곳에서 `sign`하고, 제어 서버에서 `register <이름> home <인증서> <WireGuard 공개키>`와 `pair <외부 기기 이름> <집 PC 이름>`을 한다. 받은 인증서는 `/etc/homevpn/agent-control.pem`, CA 인증서는 `/etc/homevpn/ca.pem`에 둔다.
 
+설치는 외부 기기의 키가 정해진 뒤에 한다. 가짜 키를 넣어도 `agent check`는 통과하지만, 쌍이 승인되지 않아 `BLOCKED`(`pair_not_approved`)에 머문다. 등록한 이름과 공개키는 고칠 수 없고 폐기한 이름은 다시 쓸 수 없으므로, 등록한 뒤에는 키를 다시 만들지 않는다.
+
 ### 바이너리
 
 사용자 계정의 rustup으로 저장소 사본에서 빌드한다: `(cd client && cargo build --release --locked)`.
@@ -57,7 +59,7 @@ ss -ulpn | grep ':51821 '             # listen_port가 비어 있는지(아무�
 ss -tlpn | grep ':8080 '              # diagnostic_port(예시 값 8080)가 비어 있는지(아무것도 안 나와야 한다)
 sysctl net.ipv4.ip_forward            # 1장의 ip_forward 설명
 grep -rs ip_forward /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d   # /run에만 있으면 재부팅 때 사라진다
-systemctl is-enabled podman-restart   # disabled면 재부팅 뒤 컨테이너가 저절로 뜨지 않을 수 있다
+systemctl is-enabled podman-restart   # podman을 쓸 때: disabled면 재부팅 뒤 컨테이너가 저절로 뜨지 않을 수 있다
 getenforce                            # Enforcing이면 설치 뒤 확인 2번에서 SELinux 거부도 본다
 ls -l /usr/local/bin/homevpn          # 없어야 한다(제거 때 지운다)
 systemctl is-active firewalld nftables docker podman
@@ -100,13 +102,19 @@ sudo bash scripts/install-agent.sh
 4. firewalld가 있으면 터널 인터페이스를 `trusted`에 넣는다.
 5. 10분 뒤 자동 되돌림을 예약하고 서비스를 시작한다. 자동 시작은 켜지 않는다.
 
+10분이 지나 Agent가 멈췄으면 `systemctl start`로 켜지 말고 설치 명령을 다시 실행한다. `start`로 켜면 되돌림 예약이 없다.
+
 갱신도 같은 명령이다. 갱신 때도 자동 시작을 끄고 되돌림을 예약하므로, 확인 뒤 다시 `--confirm`을 한다.
 
 ## 4. 설치 직후 확인 목록 (사용자와 함께, 10분 안에)
 
 1. 새 터미널에서 집 PC로 SSH 새 접속이 된다. 설치에 쓴 세션도 살아 있다.
 2. `systemctl is-active homevpn-agent`가 active, `journalctl -u homevpn-agent -n 30`에 오류가 없다.
-3. `sudo cat /var/lib/homevpn-agent/status.json`의 `state`가 `WAITING`이고 `last_check_unix`가 최근이다(제어 서버에 닿음).
+3. `sudo cat /var/lib/homevpn-agent/status.json`의 `state`가 `WAITING`이고 `last_check_unix`가 최근이다(제어 서버에 닿음). 시작 뒤 60초까지는 닿지 않아도 `WAITING`이므로, `last_check_unix`가 `null`이면 아직 닿지 않은 것이다. `BLOCKED`면 `reason`을 본다:
+   - `pair_not_approved`: 쌍 승인이 없다.
+   - `unregistered_device`: 집 PC가 등록되지 않았다.
+   - `상대 공개키가 등록값과 다름`: 설정의 `peer_public_key`를 고친다.
+   - `제어 서버 확인 실패`: `control_server` 주소와 인증서를 본다.
 4. `ip route show default`, `ip -4 rule`, `/etc/resolv.conf`(`diff /tmp/before-resolv.conf /etc/resolv.conf`)가 설치 전과 같다.
 5. `sudo nft list table inet homevpn_agent`의 두 filter 체인이 `policy accept`이다. `sysctl net.ipv4.ip_forward`가 1, `ip_forward.original`이 설치 전 값이다.
 6. 집 PC의 다른 서비스(podman 컨테이너 등)와 집 LAN의 다른 기기에서 집 PC로의 접속이 그대로 된다.
@@ -114,8 +122,8 @@ sudo bash scripts/install-agent.sh
    - `sudo systemctl kill -s KILL homevpn-agent` → 5초 뒤 다시 active, `WAITING`. 그 사이 ExecStopPost가 정리하고 다시 시작한다.
    - `sudo systemctl stop homevpn-agent` → `nft list table inet homevpn_agent`가 없음, 터널 인터페이스 없음, `ip_forward`가 원래 값. `sudo systemctl start homevpn-agent`로 다시 켠다.
    - `systemd-analyze security homevpn-agent`의 노출 점수를 기록한다.
-8. `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
-9. 외부 기기에서 연결 시험([m2-home-results.md](m2-home-results.md)의 "실제 회선 시험").
+8. `systemctl list-timers homevpn-agent-revert.timer`로 남은 시간을 본다. 2분 아래거나 이미 멈췄으면 설치 명령을 다시 실행해 10분을 새로 얻는다. 그다음 `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 끝난 뒤 `systemctl is-active homevpn-agent`가 `inactive`면 확정과 되돌림이 겹친 것이니 설치부터 다시 한다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
+9. 외부 기기에서 연결 시험(7장).
 
 2번에서 함께 본다: SELinux가 Enforcing이면 `sudo ausearch -m avc -ts recent | grep -i homevpn`에 거부가 없다. 시스템 호출 필터에 걸린 호출은 `EPERM`으로 실패하므로 로그의 "Operation not permitted"도 본다.
 
@@ -139,6 +147,26 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 ```
 
 `homevpn agent cleanup`이 같은 일을 한다(Agent가 돌고 있지 않을 때만 쓴다).
+
+## 7. 실제 회선 시험
+
+집 밖 회선에 있는 Linux 기기에서 한다. 집 LAN 안의 기기로는 시험이 되지 않는다(사설 주소 후보를 거르고, 집 공인 주소로 돌아오는 경로는 공유기에 달렸다). **아직 실제 회선에서 실행하지 않았다.** 실험망의 예행은 `make lab-real-home`이다.
+
+먼저 시험 뒤 지울 임시 EC2에서 `lab/real_home.sh`로 자동 판정한다. 기본 경로를 바꾸면 SSH가 끊기므로 스크립트는 `connect`를 격리 네임스페이스에서 돌린다. EC2는 1:1 NAT라 이동통신망의 NAT는 확인하지 못한다. 그래서 다음으로 휴대폰 핫스팟에 붙인 Linux 노트북에서 연결을 확인한다. Agent는 외부 기기를 하나만 받으므로, 기기를 바꿀 때 `peer`와 `peer_public_key`를 바꾸고 다시 설치한다.
+
+1. 준비. 인스턴스는 Nitro 계열로 한다. 스크립트가 EC2인지 확인하는데 Xen 계열은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
+2. 기본 시험. 저장소와 빌드한 바이너리(`client/target/release/homevpn`)가 있는 폴더에서 실행한다.
+
+   ```bash
+   sudo HV_CONFIG=<클라이언트 설정 JSON> HV_HOME_IP=<집 공인 IP> HV_HOME_BLOCKED="<공유기 IP>:80 <집 PC LAN IP>:22" \
+     bash lab/real_home.sh --disposable-host <임시 EC2의 hostname>
+   ```
+
+   hostname은 직접 적는다. `$(hostname)`으로 쓰면 다른 서버에서도 항상 맞아 확인이 되지 않는다. 끝나면 집 PC의 `status.json`에서 `pair`의 `remote`가 EC2의 공인 주소인지 본다.
+3. 폐기 시험은 기본 시험이 끝난 뒤에 한다. 같은 명령에 `--wait-revoke`를 더해 실행하고, `폐기 대기`가 나오면 제어 서버에서 그 기기를 `revoke`한다.
+4. 스크립트가 강제로 죽었으면 같은 명령에 `--cleanup`을 더해 호스트를 되돌린다.
+
+노트북으로 시험할 때 공인 IP가 집과 다르다는 것만으로는 부족하다. 다른 VPN이 켜져 있어도 다르게 보인다. 다른 VPN을 끄고 유선과 집 Wi-Fi를 뺀 뒤, 제어 서버와 집 공인 주소로 가는 경로가 핫스팟 인터페이스인지 본다. 연결 뒤에는 집 PC의 `pair`의 `remote`가 통신사 주소인지 확인한다.
 
 ## 확인한 것과 하지 않은 것
 

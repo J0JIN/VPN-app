@@ -46,14 +46,14 @@
 
 ### 실서버 결과(2026-12-22)
 
-`main` 0176fab의 파일을 위 순서로 설치했다. Lightsail의 UDP 3478(모든 IPv4)은 사용자가 열었다. 서버는 Ubuntu 24.04.5, systemd 255, nftables 1.0.9, Python 3.12.3이다.
+`main` 0176fab의 파일을 위 순서로 설치했다. 서버는 Ubuntu 24.04.5, systemd 255, nftables 1.0.9, Python 3.12.3이다.
 
 | 항목 | 결과 |
 |---|---|
 | 설치 | `active`, 재시작 0회. 0.0.0.0:3478에서 듣는다 |
 | 되돌리기 예약 | 설치 전에 걸고, 새 SSH 접속·서비스·nft 표를 확인한 뒤 취소했다. 타이머가 없어진 것을 확인했다. 예약된 되돌리기 자체는 실행해 보지 않았다 |
 | 기존 서비스와 nft 표 | 게이트웨이, 송신 IP 확인, 제어 서버의 시작 시각이 설치 전후로 같다(재시작 없음). `homevpn_gateway`, `homevpn_control` 표가 남아 있다 |
-| 인터넷 경유 Binding | 개발 PC(서울 터널 밖)에서 보낸 요청에 32바이트 응답. 돌아온 주소가 `checkip.amazonaws.com`이 본 공인 IPv4와 같다 |
+| 인터넷 경유 Binding | 서울 터널 밖의 기기에서 보낸 요청에 32바이트 응답. 돌아온 주소가 `checkip.amazonaws.com`이 본 공인 IPv4와 같다 |
 | 출발지별 제한 | 같은 출발지에서 50개를 몰아 보내 10개에 응답(1회). nft counter는 40개 |
 | `systemd-analyze verify` | 경고 없음 |
 | `systemd-analyze security` | 1.5 OK |
