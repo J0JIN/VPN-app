@@ -36,15 +36,32 @@ fn pid_path(config: &Config) -> PathBuf {
 /// 연결 프로세스는 pid 파일에 배타 잠금을 쥔 채 돈다. 잠금은 프로세스가 끝나면 커널이 푼다.
 /// 그래서 pid 번호 재사용이나 실행 파일 교체(업그레이드)와 상관없이 살아 있는지 알 수 있다.
 fn try_lock(file: &File) -> bool {
-    // SAFETY: fd는 file이 가진 열린 파일이다.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    lock_command(file, libc::F_OFD_SETLK).is_ok()
+}
+
+/// 다른 프로세스가 잠금을 쥐고 있는지 본다. 묻기만 하고 쥐지 않으므로, 그 순간에 시작한 connect가 거부되지 않는다.
+/// 조회가 실패하면 쥐고 있는 것으로 본다.
+fn is_locked(file: &File) -> bool {
+    !matches!(lock_command(file, libc::F_OFD_GETLK), Ok(libc::F_UNLCK))
+}
+
+/// 파일 전체의 배타 잠금에 대한 fcntl 명령. 커널이 채운 l_type을 돌려준다.
+fn lock_command(file: &File, command: libc::c_int) -> std::io::Result<libc::c_int> {
+    // SAFETY: flock은 정수뿐인 C 구조체라 0이 유효하다. OFD 명령은 l_pid가 0이어야 한다.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: fd는 file이 가진 열린 파일이고, lock은 호출 동안 살아 있다.
+    if unsafe { libc::fcntl(file.as_raw_fd(), command, &mut lock) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(lock.l_type.into())
 }
 
 /// 살아 있는 연결 프로세스(pid 파일의 잠금을 쥔 프로세스)의 pid.
 pub fn running_pid(config: &Config) -> Option<u32> {
     let mut file = File::open(pid_path(config)).ok()?;
-    // 잠금을 얻으면 쥔 프로세스가 없다는 뜻이다. file이 닫히며 바로 풀린다.
-    if try_lock(&file) {
+    if !is_locked(&file) {
         return None;
     }
     let mut text = String::new();
@@ -459,6 +476,53 @@ pub fn connect(config: &Config, name: &str, home: &Home) -> Result<ExitCode, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_does_not_block_connect_but_a_running_connection_does() {
+        let state_dir =
+            std::env::temp_dir().join(format!("homevpn-pid-lock-{}", std::process::id()));
+        fs::create_dir_all(&state_dir).unwrap();
+        let config = Config {
+            private_key_file: PathBuf::new(),
+            state_dir: state_dir.clone(),
+            connect_timeout_seconds: 1,
+            exits: Default::default(),
+            homes: Default::default(),
+        };
+        drop(hold_pid_file(&config).unwrap());
+        let finished = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !finished.load(Ordering::Relaxed) {
+                        running_pid(&config);
+                    }
+                });
+            }
+            let refused = (0..5000)
+                .filter(|_| hold_pid_file(&config).is_err())
+                .count();
+            finished.store(true, Ordering::Relaxed);
+            refused
+        });
+        assert_eq!(refused, 0, "status를 부르는 동안 connect가 거부됨");
+
+        let held = hold_pid_file(&config).unwrap();
+        assert_eq!(running_pid(&config), Some(std::process::id()));
+        assert!(hold_pid_file(&config).is_err());
+        // 연결 프로세스가 띄운 자식이 더 오래 살아도 잠금은 남지 않는다.
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        drop(held);
+        let after = running_pid(&config);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(after, None);
+        fs::remove_file(pid_path(&config)).unwrap();
+        fs::remove_dir(&state_dir).unwrap();
+    }
 
     #[test]
     fn candidate_addresses_are_unique_ipv4() {
