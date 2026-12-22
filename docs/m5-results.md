@@ -4,6 +4,24 @@
 
 표기: **[확인]** 공식 문서·소스·실행으로 확인함, **[추정]** 확인하지 않음.
 
+## 지금 상태와 재개 메모 (2026-12-22 저녁, 재부팅 전)
+
+- 브랜치 `windows-client`는 5ab46cd까지 push됐다. W2(WFP 차단표)와 W3(터널)는 코드와 단위 시험까지만 했다. 가상 머신 실행 검증 전이라 병합하지 않았다. main(cf3767e)까지 반영돼 있다.
+- 받아 둔 파일은 `%USERPROFILE%\HomeVPN-tools`(OneDrive 밖)에 있다. sha256은 복사 뒤 다시 대조했다.
+
+  | 파일 | sha256 |
+  |---|---|
+  | `VirtualBox-7.2.24-175303-Win.exe` | `689ce8e0…454bb5` |
+  | `wireguard-nt-1.1.zip` | `DCEB30A9…38DACE` |
+  | `wireguard-nt\wireguard.dll`(amd64)와 `LICENSE.txt` | DLL `B1B85E07…6461D3` |
+
+- 세션 환경 변수: `CARGO_TARGET_DIR=%USERPROFILE%\cargo-target\windows-client`. 저장소 설정에는 넣지 않는다. Git Bash에서는 `export CARGO_TARGET_DIR="$HOME/cargo-target/windows-client"`, 그리고 `PATH`에 `$HOME/.cargo/bin`을 더한다.
+- Target PC 주소와 계정은 저장소에 두지 않는다. 작업 폴더는 `~/VPN-app-windows-client`이다.
+- 다음 일
+  - 아래 "설치 순서"의 2단계(하이퍼바이저 플랫폼, 재부팅)부터 진행한다.
+  - 그 뒤 "W2 가상 머신에서 할 실행 검증"(12개)과 "W3 가상 머신에서 할 실행 검증"(9개)을 돌린다.
+  - 일괄 실행 스크립트는 VM의 어댑터 이름과 pktmon 출력을 본 뒤 첫 항목을 돌리며 만든다.
+
 ## 확정된 결정 (사용자, 2026-12-22)
 
 | 항목 | 결정 |
@@ -256,13 +274,33 @@ arm64·x86 DLL도 WireGuard LLC 서명이 유효했다.
 
 | 순서 | 담당 | 내용 | 예상 시간 |
 |---|---|---|---|
-| 1 | 세션 | VirtualBox 설치 파일을 받아 sha256 대조 | 5분 |
+| 1 | 세션 | VirtualBox 설치 파일을 받아 sha256 대조(끝남, `%USERPROFILE%\HomeVPN-tools`) | 5분 |
 | 2 | 사용자 | 관리자 PowerShell에서 `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, 재부팅(모든 세션이 끊긴다) | 10분 |
 | 3 | 사용자 | VirtualBox 설치(관리자 승인). 브리지·호스트 전용·USB·Python 기능 끄기 | 10분 |
 | 4 | 사용자 | 평가 센터 등록 양식 제출, ISO 내려받기 | 10분 + 내려받기 |
 | 5 | 세션 | `VBoxManage`로 VM 생성: Windows 11 템플릿, EFI·TPM·보안 부팅, 메모리 8GB, vCPU 4, 디스크 64GB 동적, NAT | 5분 |
 | 6 | 사용자 | 게스트에 Windows 설치(계정 입력 등) | 30~40분 |
 | 7 | 세션 | Guest Additions, 읽기 전용 공유 폴더, 게스트에서 UDP 51820과 pktmon 확인, 스냅샷 `clean` | 15분 |
+
+VM 생성 명령 초안(5단계, 일반 권한 PowerShell). 옵션 이름은 설치 뒤 `VBoxManage modifyvm --help`로 확인하고 고친다 **[추정]**:
+
+```powershell
+$VBox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+$Name = "homevpn-test"
+$Disk = "$env:USERPROFILE\VirtualBox VMs\$Name\$Name.vdi"
+& $VBox createvm --name $Name --ostype Windows11_64 --register
+& $VBox modifyvm $Name --memory 8192 --cpus 4 --firmware efi --tpm-type 2.0 --nic1 nat --graphicscontroller vboxsvga --vram 128
+& $VBox createmedium disk --filename $Disk --size 65536 --variant Standard
+& $VBox storagectl $Name --name SATA --add sata --controller IntelAhci
+& $VBox storageattach $Name --storagectl SATA --port 0 --device 0 --type hdd --medium $Disk
+& $VBox storageattach $Name --storagectl SATA --port 1 --device 0 --type dvddrive --medium "<ISO 전체 경로>"
+# 보안 부팅: UEFI 변수 저장소를 만들고 Microsoft 키를 등록한다
+& $VBox modifynvram $Name inituefivarstore
+& $VBox modifynvram $Name enrollmssignatures
+& $VBox modifynvram $Name enrollorclpk
+& $VBox modifynvram $Name secureboot --enable
+& $VBox snapshot $Name take clean   # 7단계 끝에
+```
 
 디스크는 약 30GB가 든다(VirtualBox 0.5GB, ISO 6~7GB **[추정]**, VM 20~25GB **[추정]**). 게스트 계정 비밀번호 같은 값은 저장소에 남기지 않는다.
 
