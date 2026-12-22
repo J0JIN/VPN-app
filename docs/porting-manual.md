@@ -2,14 +2,14 @@
 
 기준: `main` `e6c3665`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
-**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`), Home Agent(`make lab-agent`), 집 출구 연결(`make lab-home`, `make lab-home-blocked`), STUN 응답기(`make lab-stun`). 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 실제 집 PC의 Home Agent 설치, 실제 회선의 집 출구 연결, 서버의 STUN 응답기 설치(코드는 있음, 승인 대기). 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
+**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`), Home Agent(`make lab-agent`), 집 출구 연결(`make lab-home`, `make lab-home-blocked`), STUN 응답기(`make lab-stun`), 서울 서버의 STUN 응답기 설치와 인터넷 경유 응답. 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 실제 집 PC의 Home Agent 설치, 실제 회선의 집 출구 연결. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
 ## 1. 구성
 
 ```mermaid
 flowchart LR
   laptop["외부 클라이언트<br/>노트북, homevpn CLI"]
-  seoul["서울 서버<br/>AWS 서울 리전<br/>게이트웨이(gateway.sh)<br/>제어 서버(control.server)<br/>STUN 응답기(미설치)"]
+  seoul["서울 서버<br/>AWS 서울 리전<br/>게이트웨이(gateway.sh)<br/>제어 서버(control.server)<br/>STUN 응답기(stun_responder.py)"]
   home["집 PC<br/>Home Agent(homevpn agent)<br/>실제 설치 전"]
   internet(("인터넷"))
   laptop -- "WireGuard UDP 51820<br/>(서울 출구)" --> seoul
@@ -28,7 +28,7 @@ flowchart LR
 | Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중. 빌드는 되지만 모든 명령이 "아직 지원하지 않음"(5.1, [m5-results.md](m5-results.md)) |
 | 개발 PC | 저장소 편집. Linux 전용 검증은 SSH로 Linux 기기에서 한다 | - |
 
-서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 서울 서버에 배포되어 있고(6장), 집 직접 연결의 후보 교환과 Home Agent의 승인 조회에 쓰인다. 클라이언트의 `homevpn connect <집 이름> --path direct`는 실험망에서만 확인했다. 실제 회선에는 서울 서버의 STUN 응답기가 필요하다. 코드는 있지만 서버에 아직 설치하지 않았다(6.10, 사용자 승인 대기).
+서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 서울 서버에 배포되어 있고(6장), 집 직접 연결의 후보 교환과 Home Agent의 승인 조회에 쓰인다. 클라이언트의 `homevpn connect <집 이름> --path direct`는 실험망에서만 확인했다. 실제 회선에 필요한 STUN 응답기는 서울 서버에 설치했다(6.10). 남은 것은 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이다.
 
 ## 2. 기기별 요구 사항
 
@@ -77,11 +77,11 @@ flowchart LR
 | 서울 서버 | 인바운드 | UDP `LISTEN_PORT`(51820) | WireGuard(서울 출구). 모든 IPv4에 연다 |
 | 서울 서버 | 인바운드 | TCP 22 | 관리 SSH. 관리 PC의 공인 IP만 |
 | 서울 서버 | 인바운드 | TCP 8443(`control.server --port`의 기본값) | 제어 서버(6장). 모든 IPv4. 출발지별 새 연결은 nft가 분당 120개로 제한한다 |
-| 서울 서버 | 인바운드 | UDP 3478 | STUN 응답기(6.10). **승인 뒤 열 예정, 지금은 닫힘.** 열 때는 모든 IPv4. 출발지마다 초당 5개로 nft가 제한한다 |
+| 서울 서버 | 인바운드 | UDP 3478 | STUN 응답기(6.10). 모든 IPv4에 연다. 출발지마다 초당 5개로 nft가 제한한다 |
 | 서울 서버 | 터널 안에서만 | TCP `EGRESS_CHECK_PORT`(8080) | 송신 IP 확인 엔드포인트(4.8). 터널 주소에만 바인드하고 nft가 터널에서 온 것만 받는다. Lightsail 방화벽에는 열지 않는다 |
 | 외부 클라이언트, 집 PC | 인바운드 | 없음 | 집 공유기 포트를 열지 않는 것이 목표다(계획서 2장) |
 
-지금 서울 서버(Lightsail 방화벽)에 열린 것은 UDP 51820, TCP 8443(모든 IPv4), TCP 22(관리 PC만)다. 8080은 터널 안에서만 닿는다. UDP 3478(STUN)은 응답기를 설치하지 않아 닫혀 있다(사용자 승인 대기). TURN은 M3.
+지금 서울 서버(Lightsail 방화벽)에 열린 것은 UDP 51820, UDP 3478, TCP 8443(모든 IPv4), TCP 22(관리 PC만)다. 8080은 터널 안에서만 닿는다. UDP 3478(STUN)은 2026-12-22에 열었다. TURN은 M3.
 
 ## 3. 개발 환경 준비와 빌드 **[실행 확인]**
 
@@ -452,7 +452,7 @@ sudo apt-get remove -y python3-pyroute2
 
 문제가 생기면 [usage.md](usage.md#문제-해결)의 확인 순서와 잠겼을 때의 복구 절차를 따른다.
 
-**집 출구를 더할 때(Linux, 실험망에서만 확인).** 실제 회선에서는 서버에 STUN 응답기를 설치한 뒤에 쓸 수 있다(6.10).
+**집 출구를 더할 때(Linux, 실험망에서만 확인).** 실제 회선에서는 아직 확인하지 않았다. 서버의 STUN 응답기는 설치했고(6.10), 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다.
 
 1. 이 기기를 제어 서버에 client 역할로 등록하고 Home Agent와 쌍을 승인한다(6.4, 7.5). 제어 서버용 키·인증서·`ca.pem`을 root 0600으로 둔다(예: `/etc/homevpn/control/`).
 2. 설정에 `homes.<이름>`을 더한다(항목은 usage.md의 "설정 파일"). 값은 Home Agent 설정과 짝을 맞춘다:
@@ -643,7 +643,8 @@ HV_CONTROL=<제어 서버 공인 IPv4> HV_CONTROL_DIR=<디렉터리> bash lab/re
 ### 6.8 남은 일
 
 - 실서버 CA 키의 서버 밖 이전(코드는 병합됨, 이전은 사용자와 함께 예정). 이전 뒤 6.4의 "이전 뒤" 절차와 9장의 서버 인증서 갱신을 실서버에서 확인한다.
-- STUN 응답기 서버 설치: 코드는 있다(6.10). 서버 설치와 UDP 3478 개방은 사용자 승인 대기. 집 직접 연결을 실서버에서 쓰려면 필요하다.
+- `scripts/control-firewall.nft`의 출발지 집합 크기 65536이 실서버에 반영되지 않았다(2026-12-22 확인. 서버 파일에는 크기 지정이 없고, 적용된 표에는 65535로 보인다). 반영은 사용자 승인 뒤 6.3으로 한다.
+- 집 직접 연결에 쓸 기기 등록과 쌍 승인(6.4). STUN 응답기는 설치했다(6.10).
 - 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업, 쌍 승인 해제 명령(제안: `admin unpair CLIENT HOME`). 지금은 9장의 수동 절차를 쓴다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 정상 요청이 한꺼번에 몰리면 SYN 재전송이 생길 수 있다(관측하지 않음).
 
@@ -660,9 +661,9 @@ sudo userdel homevpn-control
 
 이어서 Lightsail 방화벽에서 TCP 8443 규칙을 지운다.
 
-### 6.10 STUN 응답기 **[코드는 있음, 서버 미설치. 설치 절차는 코드로만 확인]**
+### 6.10 STUN 응답기 **[실서버 실행 확인. 되돌리기는 미실행]**
 
-집 직접 연결에서 클라이언트와 Home Agent가 자기 바깥 주소(srflx 후보)를 알려면 STUN 서버가 필요하다. 제어 서버와 같은 서울 서버에 두는 별도 서비스다. **코드는 `main`에 있지만(PR #23) 서버에는 아직 설치하지 않았고 Lightsail UDP 3478도 닫혀 있다(사용자 승인 대기).** 그래서 지금은 실제 회선에서 집 출구를 쓸 수 없다. 결과: [stun-results.md](stun-results.md), 권장 근거: [ca-offline.md](ca-offline.md)의 부록.
+집 직접 연결에서 클라이언트와 Home Agent가 자기 바깥 주소(srflx 후보)를 알려면 STUN 서버가 필요하다. 제어 서버와 같은 서울 서버에 두는 별도 서비스다. **2026-12-22에 서버에 설치하고 Lightsail UDP 3478을 열었다.** 인터넷을 거쳐 응답과 출발지별 제한을 확인했다. 이 STUN을 쓰는 집 출구는 실제 회선에서 아직 확인하지 않았다. 결과: [stun-results.md](stun-results.md), 권장 근거: [ca-offline.md](ca-offline.md)의 부록.
 
 | 항목 | 값(스크립트·유닛과 대조) |
 |---|---|
@@ -672,7 +673,7 @@ sudo userdel homevpn-control
 | 앞단 방화벽 | `scripts/stun-firewall.nft`, 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘으면 버리고 센다. 출발지 집합은 65536개까지 |
 | 유닛 | `scripts/homevpn-stun.service`. `DynamicUser`, `ExecStartPre=+`·`ExecReload=+`로 nft 파일을 건다, `PartOf`·`ReloadPropagatedFrom=nftables.service`, `Restart=always`, 샌드박스(제어 서버 유닛과 같은 항목, `RestrictAddressFamilies=AF_INET`, `MemoryMax=64M`, `TasksMax=4`), `IPAddressDeny=169.254.0.0/16 10.66.0.0/24`(메타데이터와 게이트웨이 터널 대역) |
 | 설치 위치 | `/opt/homevpn-stun/`(코드와 nft 파일), `/etc/systemd/system/homevpn-stun.service`. 데이터는 남기지 않는다 |
-| 포트 | Lightsail 방화벽에서 UDP 3478을 모든 IPv4에 연다(승인 뒤). 외부 기기는 이동망·공용 Wi-Fi에서 묻는다 |
+| 포트 | Lightsail 방화벽에서 UDP 3478을 모든 IPv4에 연다(2026-12-22에 열었다). 외부 기기는 이동망·공용 Wi-Fi에서 묻는다 |
 
 **반사(증폭) 공격 방지.** 출발지를 속인 요청에서 "출발지"는 피해자다.
 
@@ -682,7 +683,7 @@ sudo userdel homevpn-control
 - 여러 피해자로 나눠 쏘면 응답기의 전체 상한(초당 200개, 약 6.4KB/s)이 최대다. 출발지 집합이 가득 차면 새 출발지는 nft 제한 없이 통과하고 이 전체 상한만 남는다.
 - 정상 클라이언트는 연결 시도마다 소켓당 요청을 3개 이하로 보낸다(0.5초씩 3회).
 
-**설치와 갱신(승인 뒤).** 제어 서버와 같은 방식으로, 개발 PC의 저장소 최상위에서 실행한다. 설치와 갱신이 같은 명령이다.
+**설치와 갱신.** 제어 서버와 같은 방식으로, 개발 PC의 저장소 최상위에서 실행한다. 설치와 갱신이 같은 명령이다.
 
 1. nft 되돌리기 예약을 건다.
 
@@ -697,10 +698,10 @@ sudo userdel homevpn-control
      ssh <서버> 'source=$(mktemp -d) && tar xf - -C "$source" && (cd "$source" && sudo bash scripts/install-stun.sh); status=$?; rm -rf "$source"; exit $status'
    ```
 
-3. 새 SSH 접속이 되는지와 `systemctl is-active homevpn-stun`을 확인한 뒤 예약을 취소한다: `ssh <서버> 'sudo systemctl stop homevpn-stun-revert.timer'`.
+3. 새 SSH 접속이 되는지, `systemctl is-active homevpn-stun`이 active인지, `sudo nft list table inet homevpn_stun`에 표가 있는지, 기존 서비스와 nft 표가 그대로인지 확인한 뒤 예약을 취소한다. 하나라도 이상하면 취소하지 않고 되돌아가게 둔다. 예약된 되돌리기는 서비스와 nft 표만 없앤다. 파일까지 지우려면 아래 "되돌리기"를 실행한다. 취소: `ssh <서버> 'sudo systemctl stop homevpn-stun-revert.timer'`.
 4. 사용자가 Lightsail 방화벽에서 UDP 3478(모든 IPv4)을 연다.
 5. 확인: 터널 밖의 기기에서 Binding 요청을 보내 자기 공인 주소가 돌아오는지 본다. 같은 출발지에서 몰아서 보낸 요청은 10개까지만 응답해야 한다. 서울 출구 터널에 연결된 기기는 이 서버의 공인 IP에 닿지 못한다.
-6. 설치 뒤 `systemd-analyze security homevpn-stun`을 본다(Ubuntu 24.04에서는 아직 확인하지 않았다).
+6. 설치 뒤 `systemd-analyze security homevpn-stun`을 본다(2026-12-22 실서버: 1.5 OK).
 
 **점검.**
 
@@ -725,7 +726,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 
 ## 7. 집 PC(Home Agent) **[실험망 실행 확인 / 설치 스크립트·유닛 있음, 실제 설치 미실행]**
 
-`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). systemd 유닛, 설치·제거 스크립트, 설정 예시, 설치 문서([home-agent-install.md](home-agent-install.md))가 있다(PR #26). **실제 집 PC 설치는 아직 하지 않았다.** sudo가 필요해 사용자와 함께 할 예정이다. 클라이언트 쪽 `homevpn connect <집 이름> --path direct`와 함께 실험망에서 확인했다(`make lab-home`, `make lab-home-blocked`). 실제 기기 사이에서는 서버에 STUN 응답기를 설치하기 전까지 쓸 수 없다(6.10, 사용자 승인 대기).
+`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). systemd 유닛, 설치·제거 스크립트, 설정 예시, 설치 문서([home-agent-install.md](home-agent-install.md))가 있다(PR #26). **실제 집 PC 설치는 아직 하지 않았다.** sudo가 필요해 사용자와 함께 할 예정이다. 클라이언트 쪽 `homevpn connect <집 이름> --path direct`와 함께 실험망에서 확인했다(`make lab-home`, `make lab-home-blocked`). 실제 기기 사이에서는 아직 확인하지 않았다. 서버의 STUN 응답기는 설치했고(6.10), 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다.
 
 ### 7.1 동작 **[실험망 실행 확인]**
 
@@ -744,10 +745,10 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 | 명령 | `nft`, `ip`(코드가 부른다) |
 | 빌드 | 클라이언트와 같은 실행 파일. 집 PC의 사용자 계정 rustup으로 `(cd client && cargo build --release --locked)`. 설치 스크립트가 `/usr/local/bin/homevpn`으로 넣는다. `agent`는 Linux에서만 빌드되는 하위 명령이다 |
 | 제어 서버 | PR #15 이후의 `control/`(아래 7.6). 서울 서버의 제어 서버는 이 버전으로 배포되어 있다(6장) |
-| STUN 서버 | srflx 후보(집 공인 주소)를 얻는 UDP STUN 서버. 실험망은 `lab/server.py`(또는 `make lab-stun`에서는 응답기)를 쓴다. 실서버는 `scripts/stun_responder.py`(6.10). 코드는 있고 서버 미설치 |
+| STUN 서버 | srflx 후보(집 공인 주소)를 얻는 UDP STUN 서버. 실험망은 `lab/server.py`(또는 `make lab-stun`에서는 응답기)를 쓴다. 실서버는 `scripts/stun_responder.py`이고 서울 서버에 설치했다(6.10) |
 | 확인 서버 | 필요 없다. 진단 포트는 STUN으로 얻은 집 주소를 답한다(7.4. PR #28에서 Agent의 `egress_check`를 없앴다) |
 
-실제 회선에서 Agent를 쓰려고 서버 쪽에서 더 할 일은 **STUN 응답기 설치와 Lightsail UDP 3478 개방** 하나다(6.10, 사용자 승인 대기). 제어 서버는 이미 배포되어 있다.
+Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 배포했다(6.2, 6.10). 서버 쪽에 남은 일은 **기기 두 대의 등록과 쌍 승인**(6.4)이다. 이와 별개로 CA 키의 서버 밖 이전과 `control-firewall.nft` 반영도 남아 있다(6.8). 실제 회선의 집 출구 연결은 아직 확인하지 않았다.
 | 집 공유기 | 포트를 열 필요가 없다 |
 
 ### 7.3 설정 파일 **[코드로 확인, 실험망에서 사용]**
@@ -923,7 +924,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 | 제어 서버 포트와 디렉터리 | `8443`, `/var/lib/homevpn-control` | 유닛 `ExecStart`의 `--port`, `--dir`(6.1) |
 | 제어 서버 공인 주소 | 서버의 고정 공인 IPv4 | `install-control.sh --init`의 인자(서버 인증서 IP SAN), 기기의 `control_server` |
 | 연결 제한 | 분당 120개, 몰아서 20개 | `scripts/control-firewall.nft` |
-| STUN 서버 | `<서울 서버 공인 IPv4>:3478`(설치 뒤) | Agent·클라이언트 `homes`의 `stun_server`. 출발지별 제한 초당 5개(몰아서 10개)는 `scripts/stun-firewall.nft`, 전체 상한 200개는 `--per-second` |
+| STUN 서버 | `<서울 서버 공인 IPv4>:3478` | Agent·클라이언트 `homes`의 `stun_server`. 출발지별 제한 초당 5개(몰아서 10개)는 `scripts/stun-firewall.nft`, 전체 상한 200개는 `--per-second` |
 | 연결 제한 시간 | `10` | 클라이언트 `connect_timeout_seconds` |
 | Agent 터널 인터페이스와 대역 | 예: `hvagent0`, Agent `10.99.0.2/24`, 클라이언트 `10.99.0.1` | Agent `interface`, `tunnel_address`, `peer_tunnel_address`(7.3) |
 | Agent 인터넷 방향 인터페이스 | 집 PC마다 다름 | Agent `wan_interface` |
@@ -955,13 +956,13 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 
 ### 열어 둔 포트
 
-- [ ] 서울 서버 인바운드는 UDP 51820(모든 IPv4), TCP 8443(모든 IPv4), 관리 PC 공인 IP로 제한한 TCP 22. STUN 응답기를 설치한 뒤에는 UDP 3478(모든 IPv4)
+- [ ] 서울 서버 인바운드는 UDP 51820(모든 IPv4), TCP 8443(모든 IPv4), UDP 3478(모든 IPv4), 관리 PC 공인 IP로 제한한 TCP 22
 - [ ] 게이트웨이 nft가 터널에서 게이트웨이 자신으로는 ICMP echo와 확인 엔드포인트 포트(`EGRESS_CHECK_PORT`)만 받고, 다른 인터페이스에서 터널 주소로 오는 것은 막는지(`sudo nft list table inet homevpn_gateway`)
 - [ ] Lightsail 방화벽에 8080을 열지 않았는지. `homevpn-egress.service`의 `IPAddressAllow`가 지금 터널 대역과 맞는지
 - [ ] `homevpn-gateway` 유닛이 enabled이고 active인지. 손으로 `nft flush ruleset`을 했다면 바로 `sudo systemctl restart homevpn-gateway`(4.9)
 - [ ] `BLOCKED_DESTINATIONS`에 게이트웨이 공인 IPv4(/32)가 있는지
 - [ ] `homevpn-control` 유닛이 enabled이고 active인지. 연결 제한 표가 있는지: `sudo nft list table inet homevpn_control`. `counter packets N`은 제한에 걸려 버린 새 연결 수다. 표가 없으면 `sudo systemctl reload homevpn-control`
-- [ ] (STUN 응답기 설치 뒤) `homevpn-stun` 유닛이 active이고 `sudo nft list table inet homevpn_stun`이 있는지. 표가 없으면 `sudo systemctl reload homevpn-stun`(6.10)
+- [ ] `homevpn-stun` 유닛이 enabled이고 active이며 `sudo nft list table inet homevpn_stun`이 있는지. 표가 없으면 `sudo systemctl reload homevpn-stun`(6.10)
 
 ### 제어 서버 운영 **[실서버 실행 확인. 인증서 갱신 절차는 실서버 미실행]**
 
