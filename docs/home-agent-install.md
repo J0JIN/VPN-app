@@ -2,6 +2,8 @@
 
 집 PC에 Home Agent(`homevpn agent`)를 systemd 서비스로 설치하는 절차다. 설치는 sudo가 필요해 사용자와 함께 한다. 이 문서의 절차와 유닛은 실험망에서 유닛 없이 확인할 수 있는 부분만 확인했다(아래 "확인한 것과 하지 않은 것").
 
+사용자가 칠 명령만 순서대로 모은 것은 [home-agent-runbook.md](home-agent-runbook.md)에 있다.
+
 집 PC는 원격 관리(SSH)로 쓰는 기기다. 설치 중 접속을 잃지 않게 다음 두 가지를 지킨다.
 
 - 설치 스크립트는 Agent를 시작만 하고 자동 시작은 켜지 않는다. 그리고 10분 뒤 자동 되돌림(Agent 멈춤)을 예약한다. 확인을 마치기 전에 접속을 잃어도 10분 뒤, 또는 재부팅하면 Agent가 멈춰 있다. Agent가 멈추면 nft 표, 터널 인터페이스, `ip_forward`가 설치 전으로 돌아간다. firewalld의 `trusted` 영역과 모듈 설정(`/etc/modules-load.d/homevpn.conf`)은 되돌림이 건드리지 않는다(제거 때 지운다). 확인을 마치면 `--confirm`으로 되돌림을 취소하고 자동 시작을 켠다.
@@ -17,7 +19,7 @@
 | firewalld(있을 때) | 터널 인터페이스를 `trusted` 영역에 넣는다(설치 스크립트, 실행 중과 영구 설정 둘 다). `--reload`는 쓰지 않는다. 영구 설정에 없는 실행 중 규칙까지 지우기 때문이다 | `--remove` |
 | 기본 경로, 정책 규칙, `/etc/resolv.conf` | 바꾸지 않는다(실험망 판정) | - |
 
-- `ip_forward`는 전역 설정이다. Agent가 켜 있는 동안 집 PC는 다른 인터페이스 사이의 전달도 한다. 종료 때는 시작 때 값으로 되돌리므로, 그 사이 다른 프로그램(rootful podman, Docker)이 켰다면 그것까지 끈다. 유닛에서는 자동 재시작, 되돌림, 제거 때마다 이 일이 생긴다. 설치 전에 `sysctl net.ipv4.ip_forward`를 보고, 컨테이너가 전달을 쓰는데 값이 0이면 먼저 `/etc/sysctl.d`로 1을 고정한다(그러면 Agent의 원래 값도 1이다).
+- `ip_forward`는 전역 설정이다. Agent가 켜 있는 동안 집 PC는 다른 인터페이스 사이의 전달도 한다. 종료 때는 시작 때 값으로 되돌리므로, 그 사이 다른 프로그램(rootful podman, Docker)이 켰다면 그것까지 끈다. 유닛에서는 자동 재시작, 되돌림, 제거 때마다 이 일이 생긴다. 설치 전에 `sysctl net.ipv4.ip_forward`를 보고, 컨테이너가 전달을 쓰는데 값이 0이거나, 1이어도 `/run/sysctl.d`에서 온 것(podman의 netavark)이면 먼저 `/etc/sysctl.d`로 1을 고정한다(그러면 Agent의 원래 값도 1이다). `/run`의 값은 재부팅하면 사라져, Agent가 컨테이너보다 먼저 뜨면 원래 값을 0으로 남긴다.
 - 다른 프로그램이 Agent의 표를 지우면(`systemctl reload nftables`, `nft flush ruleset`) Agent가 2초 안에 알아차리고 정리한 뒤 실패로 끝난다. 유닛이 5초 뒤 다시 시작해 표를 다시 건다(실험망 판정). 알아차리기까지의 최대 2초 동안은 표가 없고 터널 인터페이스는 `trusted`이므로, 연결 중인 승인된 피어가 집 PC와 집 LAN에 닿을 수 있다.
 - 표가 계속 지워지거나 `nft` 실행이 계속 실패하면 60초에 5번 다시 시작한 뒤 유닛이 `failed`로 멈춘다(닫힌 쪽으로 실패). 원인을 고친 뒤 `sudo systemctl reset-failed homevpn-agent && sudo systemctl start homevpn-agent`.
 - firewalld: 꺼 두면 firewalld가 터널에서 오는 진단 포트 연결과 전달을 거부할 것으로 본다(추정, 기본 영역 설정 기준). 패킷은 모든 nft 표가 받아야 지나가므로 `trusted`에 넣어도 범위 제한은 Agent의 표가 그대로 한다.
@@ -52,7 +54,10 @@ sudo openssl pkey -in /etc/homevpn/agent-control.key -pubout -outform DER | sha2
 ip route show default; ip -4 rule; cat /etc/resolv.conf > /tmp/before-resolv.conf   # 설치 뒤와 비교
 ip -o link show                       # interface에 쓸 이름이 없는지
 ss -ulpn | grep ':51821 '             # listen_port가 비어 있는지(아무것도 안 나와야 한다)
+ss -tlpn | grep ':8080 '              # diagnostic_port(예시 값 8080)가 비어 있는지(아무것도 안 나와야 한다)
 sysctl net.ipv4.ip_forward            # 1장의 ip_forward 설명
+grep -rs ip_forward /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d   # /run에만 있으면 재부팅 때 사라진다
+systemctl is-enabled podman-restart   # disabled면 재부팅 뒤 컨테이너가 저절로 뜨지 않을 수 있다
 getenforce                            # Enforcing이면 설치 뒤 확인 2번에서 SELinux 거부도 본다
 ls -l /usr/local/bin/homevpn          # 없어야 한다(제거 때 지운다)
 systemctl is-active firewalld nftables docker podman
@@ -76,7 +81,7 @@ sudo nft list ruleset | grep -B2 -A6 'hook forward'   # 다른 표의 forward �
 | `wan_interface` | 집 PC가 공유기로 나가는 인터페이스(`ip route show default`의 dev). 기본 경로가 다른 인터페이스(와이파이 등)로 바뀌면 전달이 끊긴다 |
 | `blocked_destinations` | 늘 막는 대역(사설, 링크 로컬, CGNAT, 멀티캐스트)에 더할 것. 집 LAN이 사설 대역이면 비워 둔다 |
 | `control_*`, `stun_server` | 실서버 제어 서버와 STUN |
-| `diagnostic_port` | 외부 기기 설정의 `diagnostic_port`와 같게 |
+| `diagnostic_port` | 외부 기기 설정의 `diagnostic_port`와 같게. 집 PC에서 비어 있는 TCP 포트. 다른 프로그램이 모든 주소(`0.0.0.0`)에서 듣는 포트면 터널 주소에도 바인드하지 못해 Agent가 시작에 실패한다. `agent check`는 거르지 않는다 |
 | `status_file` | `/var/lib/homevpn-agent/status.json`. 유닛에서 쓸 수 있는 곳은 이 상태 디렉터리뿐이다(`ProtectSystem=strict`). `agent check`는 이것을 확인하지 않는다 |
 | 선택 | `connect_timeout_seconds`(15), `revocation_check_seconds`(2), `control_unreachable_grace_seconds`(60) |
 
