@@ -17,12 +17,12 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). systemd 유닛과 설치 스크립트가 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
-| Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 지금은 빌드만 되고 모든 명령이 "아직 지원하지 않음"(종료 코드 2)이다. 진행: [m5-results.md](m5-results.md) |
+| Windows 클라이언트(서울 출구) | 가상 머신에서 동작 | CPU 1개짜리 Windows 11 가상 머신에서 연결, 해제, 강제 종료, 재부팅 뒤 차단을 확인했다. 실제 Windows PC에서는 아직 실행하지 않았다. 서비스와 화면은 없고 관리자 창에서 명령으로 쓴다. 아래 "Windows 클라이언트", 결과는 [m5-results.md](m5-results.md) |
 | 실제 노트북 적용(DHCP 예외, NetworkManager·systemd-resolved 연동) | 준비 중 | 실제 기기 적용 작업이 병합되면 채운다 |
 
 ## 설정 파일
 
-`homevpn`은 환경 변수 `HOMEVPN_CONFIG`가 가리키는 JSON 파일을 읽는다. 없으면 `/etc/homevpn/config.json`이다. 모르는 항목이 있으면 거부한다(오타 방지).
+`homevpn`은 환경 변수 `HOMEVPN_CONFIG`가 가리키는 JSON 파일을 읽는다. 없으면 `/etc/homevpn/config.json`이다(Windows는 `C:\ProgramData\HomeVPN\config.json`). 모르는 항목이 있으면 거부한다(오타 방지).
 
 ```json
 {
@@ -336,6 +336,35 @@ nft delete table inet homevpn
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
 - **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). `<게이트웨이>` 자리에는 `<state_dir>/state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
+
+## Windows 클라이언트
+
+가상 머신에서만 확인한 시험판이다. 클라우드 출구만 되고 집 출구는 아직 안 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
+
+**준비(관리자 PowerShell).** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻을 수 있다. `C:\ProgramData` 아래에는 일반 사용자도 폴더를 만들 수 있으므로, `HomeVPN` 폴더가 이미 있으면 누가 만들었는지 먼저 확인한다. 앱은 폴더 권한을 검사하지 않는다.
+
+```
+cd client; cargo build --release --locked    # client 폴더에서 해야 C 런타임이 정적으로 링크된다
+mkdir 'C:\Program Files\HomeVPN', C:\ProgramData\HomeVPN
+copy <빌드 폴더>\release\homevpn.exe 'C:\Program Files\HomeVPN\'
+powershell -ExecutionPolicy Bypass -File ..\scripts\fetch-wireguard-nt.ps1 -Destination 'C:\Program Files\HomeVPN'
+icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544
+icacls C:\ProgramData\HomeVPN /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+```
+
+설정 파일, 개인키, `state_dir`을 모두 `C:\ProgramData\HomeVPN` 아래에 둔다.
+
+**다른 점**
+
+- 모든 명령은 관리자 창에서 실행한다. `connect`는 연결 뒤에도 끝나지 않고 터널을 유지한다. 끊을 때는 다른 관리자 창에서 `homevpn disconnect`를 쓴다.
+- 창을 닫거나 프로세스가 죽거나 재부팅하면 터널은 사라지고 차단은 남는다(`연결 프로세스 없음`). 다시 `connect`하거나 `disconnect`한다.
+- 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다.
+- 네트워크가 막혔고 `homevpn disconnect`가 안 되면 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 -StateDir <state_dir>`을 실행한다. 돌고 있는 homevpn을 끝내고 앱의 필터와 상태 파일만 지운다.
+
+**보호를 확인하지 못한 것**
+
+- **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
+- CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
 ## 집 PC의 Home Agent
 

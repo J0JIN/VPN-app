@@ -42,7 +42,11 @@ function Get-NetState { # 연결 전과 비교할 경로, 주소, DNS, 어댑터
 }
 function Compare-NetState([string]$Name, $Before) {
     $difference = @(Compare-Object $Before (Get-NetState) | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+    # 라우터 광고로 생기는 IPv6 주소와 DNS. 차단한 채 부팅하면 라우터 요청이 막혀 다음 광고 때까지 늦게 돌아온다(docs/m5-results.md)
+    $advertised = @($difference | Where-Object { $_ -match '^\S+ (route (::/0|[23fF][0-9a-dA-D]\w*:)|dns .* 23 )' -and $_ -notmatch 'HomeVPN' })
+    $difference = @($difference | Where-Object { $_ -notin $advertised })
     Check $Name ($difference.Count -eq 0) ($difference -join '; ')
+    if ($advertised) { "    참고: 라우터 광고에 따라 바뀐 IPv6: $($advertised -join '; ')" }
 }
 function Test-Http { & curl.exe -4 -s -o NUL -m 3 http://1.1.1.1/; $LASTEXITCODE -eq 0 }
 function Test-Http6 { & curl.exe -6 -s -o NUL -m 3 'http://[2606:4700:4700::1111]/'; $LASTEXITCODE -eq 0 }

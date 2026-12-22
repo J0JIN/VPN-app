@@ -6,37 +6,49 @@ $New = $Exe
 $Old = "$Local\old\homevpn.exe"
 New-Item -ItemType Directory -Force "$Local\old" | Out-Null
 Copy-Item "$Share\old\homevpn.exe" $Old -Force
-$Filters = 'HKLM:\SYSTEM\CurrentControlSet\Services\BFE\Parameters\Policy\Persistent\Filter'
-function Get-StoredCount { @((Get-Item $Filters -ErrorAction SilentlyContinue).Property | Where-Object { $_ -match '020139e2-3929-4d04-8da8-dbe574433c' }).Count }
 
 '== disconnect와 connect의 경합'
-# 둘을 거의 함께 띄운다. 끝난 뒤에는 상태 파일과 차단표가 둘 다 있거나 둘 다 없어야 한다.
+# disconnect를 띄운 뒤 임의의 시점에 멈춰 세우고, 그동안 connect를 끝까지 돌린 다음 disconnect를 마저 돌린다.
+# 끝난 뒤에는 상태 파일과 차단표가 둘 다 있거나 둘 다 없어야 한다. 상태 파일만 남으면 BLOCKED라면서 평문이 나간다.
+# 차단표는 필터 엔진에 묻는 status로 본다. BFE의 레지스트리는 몇 초 늦게 바뀌어 여기에 쓸 수 없다.
+Add-Type -Namespace N -Name Process -MemberDefinition '[DllImport("ntdll")] public static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll")] public static extern int NtResumeProcess(IntPtr h);'
 function Measure-Race([string]$Program, [int]$Rounds) {
     $env:HOMEVPN_CONFIG = $Config
-    $script:broken = 0; $script:both = 0; $script:none = 0; $script:refused = 0
+    $script:broken = 0; $script:both = 0; $script:none = 0; $script:refused = 0; $script:held = 0
+    $times = foreach ($sample in 1..5) { # 시작부터 끝까지 걸리는 시간. 이 구간에 고르게 멈춘다
+        & $Program connect seoul 2>&1 | Out-Null
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        (Start-Process $Program disconnect -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\race-d.txt").WaitForExit()
+        $watch.Elapsed.TotalMilliseconds
+    }
+    $span = ($times | Measure-Object -Maximum).Maximum
     foreach ($round in 1..$Rounds) {
         & $Program connect seoul 2>&1 | Out-Null
+        $delay = [int]($span * $round / $Rounds)
         $disconnect = Start-Process $Program disconnect -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\race-d.txt"
         $null = $disconnect.Handle
-        Start-Sleep -Milliseconds (Get-Random -Maximum 40)
-        $connect = Start-Process $Program 'connect seoul' -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\race-c.txt"
-        $null = $connect.Handle
-        $disconnect.WaitForExit(); $connect.WaitForExit()
-        if ($connect.ExitCode -eq 2) { $script:refused++ }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($watch.Elapsed.TotalMilliseconds -lt $delay) { [void][Threading.Thread]::Yield() }   # CPU가 하나라 양보하지 않으면 disconnect가 진행하지 못한다
+        [void][N.Process]::NtSuspendProcess($disconnect.Handle)
+        if (-not $disconnect.HasExited) { $script:held++ }
+        & $Program connect seoul 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 2) { $script:refused++ }
+        [void][N.Process]::NtResumeProcess($disconnect.Handle)
+        $disconnect.WaitForExit()
         $state = Test-Path "$Data\state\state.json"
-        $filters = (Get-StoredCount) -gt 0
-        if ($state -ne $filters) { $script:broken++; "    $round 상태 파일 $state, 차단표 $filters, connect 종료 코드 $($connect.ExitCode), disconnect $($disconnect.ExitCode)" }
+        $filters = if ($state) { "$(& $Program status --json 2>&1)" -match '"killswitch_active":\s*true' } else { (Get-OwnFilterCount) -gt 0 }
+        if ($state -ne $filters) { $script:broken++; "    $round ${delay}ms: 상태 파일 $state, 차단표 $filters" }
         elseif ($state) { $script:both++ } else { $script:none++ }
     }
     & $Program disconnect 2>&1 | Out-Null
-    "  어긋남 $broken, 둘 다 있음 $both, 둘 다 없음 $none (connect 종료 코드 2: $refused)"
+    "  어긋남 $broken, 둘 다 있음 $both, 둘 다 없음 $none (0~$([int]$span)ms에 멈춤, 끝나기 전 $held, connect 종료 코드 2: $refused)"
 }
 '이전 빌드(대조)'
-Measure-Race $Old 60
+Measure-Race $Old 100
 "  대조에서 재현됨: $($broken -gt 0)"
 '새 빌드'
-Measure-Race $New 60
-Check '새 빌드는 어긋남 0번' ($broken -eq 0) "$broken/60"
+Measure-Race $New 100
+Check '새 빌드는 어긋남 0번' ($broken -eq 0) "$broken/100"
 
 '== 일반 권한 프로세스의 이름 선점'
 $Open = 'C:\Users\Public\hvsquat'
@@ -65,17 +77,21 @@ foreach ($name in 'S-1-5-32-544', 'S-1-5-19') {
     $handles += $handle
     "namespace $name=$($handle -ne [IntPtr]::Zero) error=$code" | Out-File $out -Append -Encoding ascii
 }
-try { [IO.File]::WriteAllText('C:\ProgramData\HomeVPN\squat.json', 'x'); 'config=written' } catch { "config=$($_.Exception.InnerException.GetType().Name)" } | Out-File $out -Append -Encoding ascii
+$config = try { [IO.File]::WriteAllText('C:\ProgramData\HomeVPN\squat.json', 'x'); 'config=written' } catch { "config=$($_.Exception.InnerException.GetType().Name)" }
+$config | Out-File $out -Append -Encoding ascii
 'ready' | Out-File $out -Append -Encoding ascii
 Start-Sleep 300
 '@ | Set-Content "$Open\squat.ps1" -Encoding ascii
-$action = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -File $Open\squat.ps1"
+"@powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Open\squat.ps1 > $Open\log.txt 2>&1" | Set-Content "$Open\squat.cmd" -Encoding ascii
+$action = New-ScheduledTaskAction -Execute "$Open\squat.cmd"
 $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount -RunLevel Limited
 Register-ScheduledTask -TaskName hv-squat -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask hv-squat
-for ($wait = 0; $wait -lt 80 -and "$(Get-Content "$Open\out.txt" -Raw -ErrorAction SilentlyContinue)" -notmatch 'ready'; $wait++) { Start-Sleep -Milliseconds 500 }
-$text = "$(Get-Content "$Open\out.txt" -Raw)"
+for ($wait = 0; $wait -lt 180 -and "$(Get-Content "$Open\out.txt" -Raw -ErrorAction SilentlyContinue)" -notmatch 'ready'; $wait++) { Start-Sleep -Milliseconds 500 }
+$text = "$(Get-Content "$Open\out.txt" -Raw -ErrorAction SilentlyContinue)"
 $text
+Get-Content "$Open\log.txt" -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { "    $_" }
+"  예약 작업: $((Get-ScheduledTask hv-squat).State), 결과 $((Get-ScheduledTaskInfo hv-squat).LastTaskResult)"
 Check '일반 권한으로 이름을 쥐고 있음(시험이 유효함)' ($text -match 'admin=False' -and $text -match 'event=True' -and $text -match 'ready')
 Check '관리자 경계의 네임스페이스는 만들지 못함' ($text -match 'S-1-5-32-544=False error=5')
 Check 'ProgramData\HomeVPN에 쓰지 못함' ($text -match 'config=UnauthorizedAccessException')
@@ -88,6 +104,8 @@ Check '새 빌드의 connect는 방해받지 않음' ($code -eq 1 -and $output -
 Invoke-HomeVpn $Config disconnect
 Check '새 빌드의 disconnect는 방해받지 않음' ($code -eq 0 -and (Get-OwnFilterCount) -eq 0)
 Stop-ScheduledTask hv-squat
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -Match 'squat\.ps1' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep 1
 Unregister-ScheduledTask hv-squat -Confirm:$false
 Remove-Item -Recurse -Force $Open
 
