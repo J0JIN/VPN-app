@@ -587,6 +587,13 @@ impl Attempt<'_> {
         }
         report.set("blocked_public_addresses", json!(public_addresses));
         let address = home_address(config, &local_offer.candidates);
+        // 집의 공인 주소를 모르면 그 주소를 막을 수 없다(공유기 관리 화면, 포트포워딩). 터널을 열지 않는다.
+        if address.is_none() && public_addresses.is_empty() {
+            return (
+                "집 공인 주소를 확인하지 못함(STUN 무응답)".into(),
+                false,
+            );
+        }
         *HOME_ADDRESS.lock().expect("집 주소 잠금") = address;
         report.set("home_address", json!(address));
         if let Err(error) = self.retry(deadline, || {
