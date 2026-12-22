@@ -84,7 +84,7 @@ finish() {
 refuse() { echo "거부: $*" >&2; exit 2; }
 
 host_main() {
-  local name='' cleanup='' command wan host_ip resolver rc
+  local name='' cleanup='' command wan host_ip resolver rc ipv4='[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'
   MODE=full
   while [ $# -gt 0 ]; do
     case $1 in
@@ -110,6 +110,8 @@ host_main() {
     exit
   fi
   for name in HV_CONFIG HV_HOME_IP HV_HOME_BLOCKED; do [ -n "${!name:-}" ] || refuse "환경 변수 $name이 필요함"; done
+  [[ $HV_HOME_IP =~ ^$ipv4$ ]] || refuse "HV_HOME_IP가 IPv4 주소가 아님"
+  [[ $HV_HOME_BLOCKED =~ ^$ipv4:[0-9]+(\ $ipv4:[0-9]+)*$ ]] || refuse "HV_HOME_BLOCKED는 IPv4:포트를 빈칸 하나로 이어 쓸 것"
   for command in curl dig flock ip nft ping pgrep python3 setpriv ss sysctl unshare; do
     command -v $command > /dev/null || refuse "$command 명령이 없음"
   done
@@ -163,6 +165,8 @@ EOF
   inner=
   if [ -s $RUN/ssh-before ]; then
     check "호스트: 시작할 때의 SSH 연결이 모두 살아 있음" test -z "$(ssh_sessions | comm -23 $RUN/ssh-before -)"
+  elif ! in_lab; then
+    check "호스트: 시작할 때 22번 포트의 SSH 연결이 있어야 유지를 판정할 수 있음" false
   fi
   if [ $rc != 0 ] || [ $failed != 0 ]; then exit 1; fi
   exit 0
@@ -180,6 +184,22 @@ egress() { curl -s -m "${1:-5}" "http://$HV_CHECK/"; }
 dns_seen_source() {
   if in_lab; then dig +short +time=1 +tries=1 check.lab > /dev/null; awk 'END {print $1}' "$HV_DNS_LOG"
   else dig +short +time=2 +tries=1 whoami.cloudflare TXT CH | tr -d '"'; fi
+}
+# 터널로 TCP를 맺어 본 결과: open, timeout(버려짐), refused 등. 집 공인 주소는 정책 규칙이 터널 밖으로 보내므로 hv0에 묶는다.
+tunnel_tcp() { # tunnel_tcp <IPv4:포트>
+  python3 - "${1%:*}" "${1#*:}" << 'PY'
+import socket, sys
+with socket.socket() as sock:
+    sock.settimeout(2)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"hv0")
+    try:
+        sock.connect((sys.argv[1], int(sys.argv[2])))
+        print("open")
+    except socket.timeout:
+        print("timeout")
+    except OSError as error:
+        print(error)
+PY
 }
 snapshot() { ip -4 rule; ip -4 route show table all; ip -6 route; ip -o link show; ip -o -4 addr show; nft list ruleset; cat /etc/resolv.conf; }
 same_as_before() {
@@ -206,9 +226,12 @@ outside_connect() {
   source=$(literal $CLIENT_SIDE)
   port=$(awk -v ip="$STUN_IP" -v port="$STUN_PORT" '$2 == "udp" && $5 == ip && $6 == port {print $4; exit}' $WORK/$1.capture)
   port=${port:-none}
-  grep -Ev -e '^arp$' -e "^ipv4 tcp $source [0-9]+ $(literal "$CONTROL_IP") $CONTROL_PORT\$" \
+  # 차단표를 건 뒤 처음 나가는 것이 STUN이다. 그 앞에는 연결 전에 쓴 TCP의 종료 패킷, 지난 연결의 상대에게 보내는 ICMP가 섞일 수 있다.
+  # STUN이 없으면 처음부터 본다.
+  awk -v ip="$STUN_IP" -v port="$STUN_PORT" '{line[NR] = $0} !first && $2 == "udp" && $5 == ip && $6 == port {first = NR}
+    END {for (i = first ? first : 1; i <= NR; i++) print line[i]}' $WORK/$1.capture | grep -Ev -e '^arp$' -e "^ipv4 tcp $source [0-9]+ $(literal "$CONTROL_IP") $CONTROL_PORT\$" \
     -e "^ipv4 udp $source $port $(literal "$STUN_IP") $STUN_PORT\$" \
-    -e "^ipv4 udp $source $port ($(literal "$HV_HOME_IP")|$private) [0-9]+\$" $WORK/$1.capture
+    -e "^ipv4 udp $source $port ($(literal "$HV_HOME_IP")|$private) [0-9]+\$"
 }
 # 연결 뒤: ICE가 고른 상대 주소와 포트로 가는 UDP만 된다.
 outside_tunnel() {
@@ -250,6 +273,7 @@ all_kinds() {
 
 connect_home() { # connect_home <캡처 이름>: 연결하고 ICE가 고른 상대를 selected에 둔다
   local start rc
+  [ ! -f $WORK/cli.log ] || cat $WORK/cli.log >> $WORK/cli-all.log  # 개인키 검사는 모든 연결의 로그를 본다
   : > $WORK/cli.log
   capture_start $1
   start=$(date +%s%N)
@@ -306,8 +330,16 @@ PY
   snapshot > $WORK/snap-before
   note "실행: $(date -Is), 모드 $MODE, 부하 $(cut -d' ' -f1-3 /proc/loadavg)"
   check "연결 전: 확인 서비스가 본 출발지가 이 호스트의 공인 주소(집이 아님)" test "$(egress)" = "$HV_HOST_IP" -a "$HV_HOST_IP" != "$HV_HOME_IP"
+  if [ $failed != 0 ]; then
+    note "네임스페이스가 인터넷에 닿지 않거나 집 주소가 잘못됨. Docker, ufw가 있으면 호스트의 FORWARD 정책(DROP)을 볼 것"
+    exit 1
+  fi
   if [ "$MODE" = revoke ]; then revoke_checks; else full_checks; fi
-  no_secret() { [ -s "$private_key" ] && [ -s $WORK/cli.log ] && ! grep -qF -f "$private_key" $WORK/cli.log $WORK/status-last.json "$RESULTS"; }
+  cat $WORK/cli.log >> $WORK/cli-all.log
+  no_secret() { # grep의 1은 "없음", 2는 읽기 오류다
+    [ -s "$private_key" ] && [ -s $WORK/cli-all.log ] || return 1
+    grep -qF -f "$private_key" $WORK/cli-all.log $WORK/status-last.json "$RESULTS"; [ $? = 1 ]
+  }
   check "로그, 상태 출력, 결과에 개인키 없음" no_secret
   note "합계: 통과 $pass, 실패 $failed. 결과: $RESULTS"
   if [ $failed != 0 ]; then tail -n 20 $WORK/cli.log; exit 1; fi
@@ -325,11 +357,11 @@ full_checks() {
     wait $connect_pid
   done
   check "DNS: 시스템 resolver의 질의가 집 공인 주소에서 나감" test "$(dns_seen_source)" = "$HV_HOME_IP"
-  # 집 공인 주소는 정책 규칙이 터널 밖으로 보내므로 hv0에 묶어 터널로 보낸다. curl의 28은 시간 초과(버려짐)다.
-  dropped() { curl -s -m 2 --interface hv0 "telnet://$1" < /dev/null; [ $? = 28 ]; }
+  check "판정 검증: 터널로 열린 곳(확인 서비스)은 열림으로 봄" test "$(tunnel_tcp $HV_CHECK)" = open
   for target in $HV_HOME_BLOCKED $HV_HOME_IP:80 $HV_HOME_IP:443 $HV_HOME_IP:22; do
-    check "집 접근 제한: 터널로 $target 연결 안 됨" dropped $target
+    check "집 접근 제한: 터널로 $target 연결 안 됨" test "$(tunnel_tcp $target)" = timeout
   done
+  check "집 접근 제한을 보는 동안 터널이 살아 있었음" test "$(tunnel_tcp $HV_CHECK)" = open
 
   probe connected
   check "연결 중: 고른 상대로 가는 UDP 말고 나간 패킷 없음" no_leak connected outside_tunnel
@@ -377,8 +409,9 @@ revoke_checks() {
   probe revoked
   check "폐기 뒤 나간 패킷 없음" no_leak revoked outside_dead
   report_capture revoked outside_dead
+  cat $WORK/cli.log >> $WORK/cli-all.log
   : > $WORK/cli.log
-  hv connect "$EXIT" --path direct; rc=$?
+  timeout 60 env HOMEVPN_CONFIG=$WORK/config.json "$BIN" connect "$EXIT" --path direct 2>> $WORK/cli.log; rc=$?
   refused() { [ $rc = 1 ] && grep 403 $WORK/cli.log; }
   check "폐기 뒤 다시 connect: 종료 코드 1, 제어 서버가 403으로 거부" refused
   hv disconnect
@@ -388,7 +421,8 @@ revoke_checks() {
 # ---- 실험망에서의 예행(lab.sh가 격리된 네임스페이스 안에서 불러온다) ----
 # cli가 임시 EC2, nata가 EC2의 NAT와 보안 그룹, natb가 집 공유기(10.2.0.1:80이 관리 화면), home이 집 PC 역할이다.
 rehearse() {
-  local check_ip=203.0.113.80 dns=203.0.113.53 home_ip=203.0.113.20 address before pid rc signal changed last_log
+  local check_ip=203.0.113.80 dns=203.0.113.53 home_ip=203.0.113.20 home_blocked="10.2.0.1:80 10.2.0.2:22" address before pid rc signal changed last_log
+  case ${HV_PART:-} in '' | full | signals | revoke) ;; *) echo "HV_PART는 full, signals, revoke 중 하나" >&2; exit 1 ;; esac
   RESULTS=$R/results.txt
   pass=0 failed=0
   for address in $check_ip $dns; do ip -n pub addr add $address/24 dev br0; done
@@ -421,7 +455,7 @@ EOF
   # 백그라운드 작업과 unshare(util-linux 2.37)의 자식은 INT, TERM을 무시하도록 물려받고, bash는 그런 신호에 trap을 걸 수 없다.
   # 실제 터미널처럼 기본 동작으로 되돌려 띄운다.
   start_host() { # start_host <로그> <인자...>. 뒤에서 띄우고 pid에 스크립트의 PID를 둔다
-    ip netns exec cli env HV_CONFIG=$R/client.json HV_HOME_IP=$home_ip HV_HOME_BLOCKED="10.2.0.1:80 10.2.0.2:22" \
+    ip netns exec cli env HV_CONFIG=$R/client.json HV_HOME_IP=$home_ip HV_HOME_BLOCKED="$home_blocked" \
       HV_CHECK=$check_ip:80 HV_DNS_LOG=$R/dns.log \
       python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("bash", ["bash"] + sys.argv[1:])' \
       "$PWD/lab/real_home.sh" "${@:2}" > $1 2>&1 &
@@ -451,6 +485,11 @@ EOF
   cat $R/full.log
   check "예행: 전체 시험 통과(종료 코드 0), 호스트 그대로" ended_clean $rc 0
   check "예행: Agent가 본 상대가 EC2 역할의 공인 주소" grep -q '"203.0.113.10"' $R/agent/status.json
+
+  home_blocked=" "
+  run_host $R/refused.log --disposable-host "$(hostname)"
+  check "예행: 집 접근 제한 대상이 비면 거부(2), 호스트 그대로" ended_clean $? 2
+  home_blocked="10.2.0.1:80 10.2.0.2:22"
 
   home_ip=203.0.113.99
   run_host $R/wrong.log --disposable-host "$(hostname)" --wait-revoke
