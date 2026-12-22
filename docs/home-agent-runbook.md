@@ -311,15 +311,15 @@ sudo bash scripts/install-agent.sh --remove
 
 실제 EC2에서는 아직 돌리지 않았다. 실험망의 예행은 `make lab-real-home`이다.
 
-1. 준비. 인스턴스는 Nitro 계열(t3 등)로 한다. 스크립트가 EC2인지 확인하는데, Xen 계열(t2 등)은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). SSH는 22번 포트로 붙는다.
+1. 준비. 인스턴스는 Nitro 계열(t3 등)로 한다. 스크립트가 EC2인지 확인하는데, Xen 계열(t2 등)은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). SSH는 22번 포트로 붙는다. 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
 2. 기본 시험. 저장소와 빌드한 바이너리(`client/target/release/homevpn`)가 있는 폴더에서 실행한다.
 
    ```bash
    sudo HV_CONFIG=<클라이언트 설정 JSON> HV_HOME_IP=<집 공인 IP> HV_HOME_BLOCKED="<공유기 IP>:80 <집 PC LAN IP>:22" \
-     bash lab/real_home.sh --disposable-host "$(hostname)"
+     bash lab/real_home.sh --disposable-host <임시 EC2의 hostname>
    ```
 
-   끝나면 집 PC의 `/var/lib/homevpn-agent/status.json`에서 `pair`의 `remote`가 EC2의 공인 주소인지 본다.
+   hostname은 `hostname`으로 본 값을 직접 적는다. `$(hostname)`으로 쓰면 다른 서버에서도 항상 맞아 확인이 되지 않는다. 끝나면 집 PC의 `/var/lib/homevpn-agent/status.json`에서 `pair`의 `remote`가 EC2의 공인 주소인지 본다.
 3. 폐기 시험. **기본 시험이 끝난 뒤에 한다.** 폐기한 이름은 다시 쓸 수 없다. 같은 명령에 `--wait-revoke`를 더해 실행하고, `폐기 대기`가 나오면 제어 서버에서 `ec2-test-1`을 `revoke`한다.
 4. 스크립트가 강제로 죽었으면 같은 명령에 `--cleanup`을 더해 호스트를 되돌린다.
 

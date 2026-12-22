@@ -226,10 +226,13 @@ outside_connect() {
   source=$(literal $CLIENT_SIDE)
   port=$(awk -v ip="$STUN_IP" -v port="$STUN_PORT" '$2 == "udp" && $5 == ip && $6 == port {print $4; exit}' $WORK/$1.capture)
   port=${port:-none}
-  # 차단표를 건 뒤 처음 나가는 것이 STUN이다. 그 앞에는 연결 전에 쓴 TCP의 종료 패킷, 지난 연결의 상대에게 보내는 ICMP가 섞일 수 있다.
-  # STUN이 없으면 처음부터 본다.
-  awk -v ip="$STUN_IP" -v port="$STUN_PORT" '{line[NR] = $0} !first && $2 == "udp" && $5 == ip && $6 == port {first = NR}
-    END {for (i = first ? first : 1; i <= NR; i++) print line[i]}' $WORK/$1.capture | grep -Ev -e '^arp$' -e "^ipv4 tcp $source [0-9]+ $(literal "$CONTROL_IP") $CONTROL_PORT\$" \
+  # 차단표를 건 뒤 처음 나가는 것이 STUN이다. 그 앞에서는 연결 전의 흔적 둘만 뺀다: 확인 서비스와의 TCP 종료 패킷, 지난 연결의 상대(집)에게 보내는 ICMP.
+  # STUN이 없으면 아무것도 빼지 않는다.
+  awk -v ip="$STUN_IP" -v port="$STUN_PORT" -v check="${HV_CHECK%:*}" -v check_port="${HV_CHECK#*:}" -v home="$HV_HOME_IP" '
+    $2 == "udp" && $5 == ip && $6 == port {seen = 1}
+    !seen && (($2 == "tcp" && $5 == check && $6 == check_port) || ($2 == "icmp" && $5 == home)) {held[++n] = $0; next}
+    {print}
+    END {if (!seen) for (i = 1; i <= n; i++) print held[i]}' $WORK/$1.capture | grep -Ev -e '^arp$' -e "^ipv4 tcp $source [0-9]+ $(literal "$CONTROL_IP") $CONTROL_PORT\$" \
     -e "^ipv4 udp $source $port $(literal "$STUN_IP") $STUN_PORT\$" \
     -e "^ipv4 udp $source $port ($(literal "$HV_HOME_IP")|$private) [0-9]+\$"
 }
@@ -378,6 +381,8 @@ full_checks() {
     check "판정 검증: $judge가 TCP, DNS, LAN, IPv6 누수를 모두 잡음" all_kinds hole $judge
   done
   check "판정 검증: 구멍을 냈을 때의 캡처는 정상 종료함(위 실패가 캡처 탓이 아님)" test -f $WORK/hole.ok
+  cat $WORK/hole.capture $WORK/connect1.capture > $WORK/early.capture
+  check "판정 검증: 첫 STUN 앞에서 샌 DNS도 outside_connect가 잡음" test -n "$(outside_connect early | grep " $(literal "$HV_RESOLVER") 53\$")"
   check "판정 검증: 캡처가 없으면 통과하지 않음" fails no_leak missing outside_tunnel
   probe healed
   check "구멍을 메운 뒤 다시 누수 없음" no_leak healed outside_tunnel
