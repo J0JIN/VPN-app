@@ -292,10 +292,10 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `송신 IP 확인 실패: ...` | 확인 서버가 떠 있는가, `egress_check` 주소와 포트. 게이트웨이 엔드포인트를 쓰면: 서버에서 `systemctl is-active homevpn-egress`, `journalctl -u homevpn-egress`에 `메타데이터 조회 실패`가 있는가(그때 엔드포인트는 503으로 답한다. 기록되는 오류는 `확인 서버 응답 코드가 200이 아님: HTTP/1.0 503 ...` 또는 마감 직전이면 `확인 서버 응답 읽기 실패: ...`), 터널 대역을 바꿨다면 유닛의 `IPAddressAllow`도 바꿨는가 |
 | `전달 확인 실패(<대상>): ...` | 출구의 전달(게이트웨이 `ip_forward`, forward 규칙, NAT, 집 PC의 Agent)과, 대상이 그 포트를 듣는지. 대상이 죽어도 이 오류다 |
 | `ICE 연결성 검사 시간 초과` | 집 출구. 두 쪽 NAT가 직접 UDP를 허용하는지(대칭 NAT면 M3의 중계가 필요), Agent가 떠 있는지 |
-| `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인 |
+| `Home Agent 응답 없음(후보 교환 시간 초과)` | 집 출구. Agent가 떠 있고 WAITING인지, 쌍 승인. 집 PC의 `status.json`에서 `last_cut`의 `reason`이 `집 공인 주소를 확인하지 못함`으로 시작하면 Agent 설정의 `stun_server`와 서버의 STUN 응답기·UDP 3478을 확인한다 |
 | `제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름` | 설정의 `public_key`와 제어 서버에 등록한 Agent 공개키 |
 | `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
-| `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 집 PC가 STUN 서버에 닿지 않거나, 서로 다른 srflx가 둘(업링크 둘 등)이거나, srflx 없이 공인 host 주소도 하나가 아닐 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 보고, Agent 설정의 `stun_server`와 서버의 STUN 응답기·UDP 3478을 확인한다 |
+| `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 서로 다른 srflx가 둘(업링크 둘 등)일 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 본다 |
 | `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
 | `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 `connect` |
 | `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
@@ -497,6 +497,8 @@ sudo systemctl restart homevpn-gateway
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
 - 집 출구는 실제 회선에서 아직 쓸 수 없다. 서울 서버의 제어 서버와 STUN 응답기는 배포했지만([porting-manual.md](porting-manual.md) 6장), 기기 등록과 쌍 승인(6.4), 집 PC의 Agent 설치(7장), 두 회선 시험이 남았다. 별도의 송신 IP 확인 서버는 필요 없다.
+- 집 출구: Agent가 집 공인 주소를 확인하지 못하면(STUN 무응답이고 직접 가진 공인 주소도 하나가 아닐 때) 연결되지 않는다. 그 주소를 막을 수 없어 터널을 열지 않는다.
+- 집 출구: Agent는 연결을 시작할 때 본 집 공인 주소를 터널에서 막는다. 연결 중에 집 공인 주소가 바뀌면 새 주소는 다음 연결부터 막힌다. 업링크가 둘인 집 PC에서는 한쪽 공인 주소를 막지 못할 수 있다(코드로 확인, 시험 안 함).
 - 집 출구: 진단 포트가 답하는 집 주소는 Agent가 STUN으로 본 주소다. 같은 내부 주소를 같은 공인 주소로 묶지 않는 NAT나 업링크가 둘인 집 PC에서는 터널 트래픽의 실제 송신 주소와 다를 수 있다(RFC 근거, 실측 아님).
 - 제어 서버의 미정 사항: 로그 보관 기간, DB 자동 백업, 쌍 승인 해제 명령. 지금의 수동 절차는 [porting-manual.md](porting-manual.md) 9장의 "제어 서버 운영".
 - `homevpn peer`는 격리 실험망 전용이다(`lab/lab.sh`가 부른다). 사용법 출력에도 없고 실제 기기에서 쓰지 않는다.
