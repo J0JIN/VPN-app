@@ -555,7 +555,7 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 | 항목 | 상태 | 할 일 |
 |---|---|---|
 | 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
-| 실서버 STUN | 응답기 코드는 있음(`scripts/stun_responder.py`, [stun-results.md](stun-results.md)). 서버 설치와 UDP 3478 개방은 승인 대기 | 승인 뒤 설치(포팅 매뉴얼 6.10). 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
+| 실서버 STUN | 설치됨(2026-12-22, UDP 3478 개방, 인터넷 경유 응답 확인. [stun-results.md](stun-results.md)) | 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
 | 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
 | 외부 기기의 `reach_check` | 정해지지 않음 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. 권장: 애니캐스트로 운영되는 큰 공용 서비스의 443(사용자 결정) |
 | 외부 기기의 `dns` | 정해지지 않음 | 공용 DNS(집 LAN과 사설 대역은 Agent가 막는다) |
@@ -564,7 +564,7 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 
 시험 순서:
 
-1. STUN 배포, 기기 두 대 등록과 쌍 승인.
+1. 기기 두 대 등록과 쌍 승인(STUN은 배포됨).
 2. 집 PC에 Agent 설치([home-agent-install.md](home-agent-install.md)), 설치 직후 확인 목록, `WAITING`.
 3. 외부 기기를 집 밖 회선에 붙이고 `homevpn connect home --path direct`.
 4. 확인:
