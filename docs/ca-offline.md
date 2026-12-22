@@ -9,7 +9,7 @@
   - `register`: 서버에서 CA 키 없이 등록한다. `ca.pem`으로 인증서가 이 CA의 기기 인증서인지 확인하고, 이름을 대조한 뒤 지문을 넣는다.
   - `sign-server`: 서버 인증서를 갱신할 때 서명한다.
   - `approve`는 `sign` + `register`로 남겼다. 실험망과, CA 키가 한곳에 있는 경우에 쓴다.
-- 서명은 openssl 1.1.1에서도 된다(Windows의 Git 동봉 openssl로 확인). 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 이름(출력 형태)과 확장은 예전과 같다. 주체의 문자열 인코딩은 이제 CSR이 정한다. 서버는 인증서 지문으로만 인증하므로 보안에는 영향이 없다.
+- 서명은 openssl 1.1.1에서도 된다(Windows의 Git 동봉 openssl로 확인). 기기에서 CSR을 만드는 명령의 `-noenc`는 3.0 이상에만 있다. 1.1.1에서는 `-nodes`로 바꾼다. 그 대신 CSR의 주체가 정확히 `CN=<이름>`이어야 서명한다. 예전처럼 CSR의 주체를 버리고 덮어쓰는 `x509 -subj`는 openssl 3.0에만 있다. 결과 인증서의 이름(출력 형태)과 확장은 예전과 같다. 주체의 문자열 인코딩은 이제 CSR이 정한다. 서버는 인증서 지문으로만 인증하므로 보안에는 영향이 없다.
 - 실험망 `lab-control`(과 같은 설정을 쓰는 `lab-agent`)이 이제 CA 키를 서버 디렉터리 밖으로 옮긴 상태에서 서명과 등록을 나눠 한다.
 - 보관 기준은 아래 "보관 위치를 고르는 기준".
 
@@ -32,7 +32,7 @@
 - 인터넷 요청을 받는 기기에는 두지 않는다. 서버 안의 root 전용 파일은 서버가 뚫리면 같이 넘어가고, 집 PC는 늘 켜져 있으면서 Home Agent로 외부 연결을 받는다.
 - 디스크 암호화를 켠 기기를 권한다. 암호화하지 않으면 기기나 디스크를 잃어버렸을 때 키가 그대로 읽힌다.
 - 사본은 뽑아 두는 오프라인 매체를 권한다. 같은 기기 안의 사본은 디스크 고장만 견디고 도난, 악성 코드, 화재에는 함께 잃거나 노출한다.
-- 실제 보관 위치는 이 문서에 적지 않는다.
+- 실제 보관 위치는 이 문서에 적지 않는다. **지금의 보관 방식은 위 권장 기준을 모두 채우지는 않는다.** 남은 위험으로 알고 있다.
 
 ## 이전 절차(실서버, 사용자가 있을 때)
 
@@ -40,7 +40,8 @@ CA 키를 둘 기기에서 실행한다. `<서버>`는 SSH 접속 이름이다. 
 
 ```bash
 # 1. 보관 폴더를 만들고 사용자만 접근하게 한다
-CA_DIR=<CA 보관 폴더>
+CA_DIR='<CA 보관 폴더>'   # 절대 경로로 쓴다(작은따옴표 안의 ~는 펼쳐지지 않는다). 아래 블록도 이 값을 쓴다
+: "${CA_DIR:?CA 보관 폴더를 먼저 정한다}"
 mkdir -p "$CA_DIR"
 icacls "$(cygpath -w "$CA_DIR")" /inheritance:r /grant:r "${USERNAME}:(OI)(CI)F"
 
@@ -54,7 +55,7 @@ diff <(openssl pkey -in "$CA_DIR/ca.key" -pubout) <(openssl x509 -in "$CA_DIR/ca
 
 # 4. 이 기기에서 서명이 되는지 시험 기기로 확인한다(아래 "기기 등록" 절차 그대로, 끝나면 시험 기기를 폐기)
 
-# 5. 다른 매체에 사본을 두고 1과 같이 권한을 좁힌 뒤, 3의 확인을 사본에도 한다(이 단계가 끝나기 전에는 6을 하지 않는다)
+# 5. 다른 디스크나 매체에 사본을 두고 1과 같이 권한을 좁힌 뒤, 3의 확인을 사본에도 한다(이 단계가 끝나기 전에는 6을 하지 않는다)
 
 # 6. 서버의 사본을 지운다
 ssh <서버> 'sudo shred -u /var/lib/homevpn-control/ca.key && sudo ls -l /var/lib/homevpn-control'
@@ -67,14 +68,14 @@ ssh <서버> 'sudo shred -u /var/lib/homevpn-control/ca.key && sudo ls -l /var/l
 | 1~3 | 완료. 권한을 먼저 좁히고 키를 받았다. 서버와 해시가 같고 키와 인증서가 짝이다 |
 | 4 | 일부. 시험 CSR의 `sign`과 `openssl verify`까지 확인하고 시험 파일을 지웠다. 서버 `register`는 하지 않았다 |
 | 5 | 완료. 사본의 권한, 해시, 짝을 확인했다 |
-| 6 | **하지 않음.** 실제 기기를 새 절차로 등록해 본 뒤에 한다 |
+| 6 | **하지 않음.** 4의 `register`까지 확인한 뒤에 한다 |
 
 - `shred`는 SSD와 저널링 파일 시스템에서 완전 삭제를 보장하지 않는다. 디스크에 흔적이 남을 수 있다. 서버 스냅숏이 있으면 그 안에도 키가 남는다. 6을 하기 직전에 확인하고, 있으면 함께 지운다.
 - 서비스는 다시 시작할 필요가 없다. 서비스는 `ca.key`를 쓰지 않는다. 유닛의 `InaccessiblePaths=-…/ca.key`는 파일이 없으면 무시된다(`-`).
 - 이전 뒤 서버에서 `approve`는 `ca.key`가 없어 실패한다. 서버에서는 `register`만 쓴다.
 - 확인: 6 뒤에 새 시험 기기로 `sign`(서버 밖)과 `register`(서버)를 하고 `lab/real_control.sh`를 돌린다. 그다음 시험 기기를 폐기한다.
 
-되돌리기(서버에 다시 둘 때): `cat "$CA_DIR/ca.key" | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
+되돌리기(서버에 다시 둘 때, `CA_DIR`을 먼저 정한다): `[ -s "${CA_DIR:?}/ca.key" ] && cat "$CA_DIR/ca.key" | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
 
 ## 이전 뒤의 운영
 
@@ -86,7 +87,7 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout devi
 openssl pkey -in device.key -pubout -outform DER | sha256sum
 
 # CA 키가 있는 곳(저장소 최상위): CSR만 받아 서명한다
-python -m control.admin --dir "$CA_DIR" sign <이름> device.csr --expect <지문> --out <이름>.pem
+python -m control.admin --dir "${CA_DIR:?CA 보관 폴더를 먼저 정한다}" sign <이름> device.csr --expect <지문> --out <이름>.pem
 
 # CA 키가 있는 곳 → 서버: 인증서를 서비스 계정이 읽을 수 있는 곳에 둔다(인증서는 공개 정보다)
 cat <이름>.pem | ssh <서버> 'sudo -u homevpn-control tee /var/lib/homevpn-control/<이름>.pem > /dev/null'
@@ -112,7 +113,7 @@ sudo -u homevpn-control rm /var/lib/homevpn-control/<이름>.pem
 ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout server.key.new -out server.csr -subj /CN=control"'
 ssh <서버> 'sudo cat /var/lib/homevpn-control/server.csr' > server.csr
 # CA 키가 있는 곳: 서명
-python -m control.admin --dir "$CA_DIR" sign-server server.csr --server-name <서버 공인 IP 또는 도메인> --out server.pem
+python -m control.admin --dir "${CA_DIR:?CA 보관 폴더를 먼저 정한다}" sign-server server.csr --server-name <서버 공인 IP 또는 도메인> --out server.pem
 # 서버: 새 인증서를 넣고, CA로 확인되고 새 키와 짝이 맞을 때만 옛 파일을 .old로 남기고 바꾼 뒤 다시 시작한다
 cat server.pem | ssh <서버> 'sudo -u homevpn-control sh -c "cd /var/lib/homevpn-control && umask 077 && cat > server.pem.new &&
   openssl verify -CAfile ca.pem -purpose sslserver server.pem.new &&

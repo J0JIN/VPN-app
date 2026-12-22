@@ -19,7 +19,7 @@
 | 응답 조건 | 메시지 유형 0x0001, 매직 쿠키 0x2112A442, 헤더의 길이 필드가 실제 길이와 같고 4의 배수일 때만 답한다. 속성이 붙은 요청에도 답하지만 속성은 읽지도 되돌리지도 않는다. 548바이트보다 긴 요청은 549바이트까지만 읽혀 길이가 맞지 않으므로 버린다(시험) |
 | 응답 | Binding Success, 요청의 트랜잭션 ID, `XOR-MAPPED-ADDRESS`(요청이 온 주소와 포트). 32바이트로, 가장 작은 요청 20바이트의 1.6배다. 요청이 온 주소로만 보낸다 |
 | 전체 상한 | 1초 창마다 응답 200개. 넘으면 응답하지 않는다 |
-| 출발지별 제한 | `scripts/stun-firewall.nft`. 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘는 것은 버리고 센다. 출발지 집합은 65536개까지다. 가득 차면(위조 출발지가 1분 안에 그보다 많으면) 새 출발지는 제한 없이 통과하고 응답기의 전체 상한만 남는다. 게이트웨이 표(`homevpn_gateway`)나 제어 서버 표(`homevpn_control`)와 겹치지 않는다 |
+| 출발지별 제한 | `scripts/stun-firewall.nft`. 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘는 것은 버리고 센다. 출발지 집합은 65536개까지다. 가득 차면 새 출발지는 제한 없이 통과하고 응답기의 전체 상한만 남는다. 게이트웨이 표(`homevpn_gateway`)나 제어 서버 표(`homevpn_control`)와 겹치지 않는다 |
 | 유닛 | `scripts/homevpn-stun.service`. `DynamicUser`, `ExecStartPre=+nft -f`, `PartOf`와 `ReloadPropagatedFrom=nftables.service`(ruleset이 비워지면 다시 건다), `Restart=always`, 샌드박스(제어 서버 유닛과 같은 항목, `RestrictAddressFamilies=AF_INET`, `MemoryMax=64M`, `TasksMax=4`) |
 | 송신 제한 | 응답 상대가 인터넷의 아무 주소라 허용 목록은 쓸 수 없다. `IPAddressDeny=169.254.0.0/16 10.66.0.0/24`로 메타데이터와 게이트웨이 터널 대역만 막는다 |
 | 설치 | `scripts/install-stun.sh`. 코드, nft, 유닛을 넣고 다시 시작한다. 설치와 갱신이 같은 명령이다 |

@@ -85,6 +85,7 @@
 |---|---|
 | OS | Windows 11 Home 26300, 64비트 |
 | 가상화 | VBS와 메모리 무결성(HVCI)이 동작 중이라 Windows 하이퍼바이저가 켜져 있음. Windows Hypervisor Platform 기능은 꺼져 있음. Hyper-V와 Windows Sandbox는 Home에서 쓸 수 없음 **[확인: Microsoft Learn]** |
+| 시험 조건의 한계 | IPv6 경로가 없어 IPv6 통신은 이 PC에서 확인할 수 없음 |
 | Rust | rustup으로 stable-x86_64-pc-windows-msvc 설치(사용자 승인). rustc 1.100.1(Target PC와 같음). rustup-init은 서명이 없어 공식 sha256과 대조한 뒤 실행 |
 | Build Tools | VS Build Tools 2022의 C++ 워크로드(`--includeRecommended`, Windows SDK 10.0.26100 포함) 설치(사용자 승인). |
 | 빌드 | `cargo build`, `cargo test` 동작 확인. 빌드 산출물은 `CARGO_TARGET_DIR`로 저장소 밖에 둔다 |

@@ -555,7 +555,7 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 | 항목 | 상태 | 할 일 |
 |---|---|---|
 | 실서버 제어 서버 | 배포됨(`fresh`, `GET /peers` 포함, [control-deploy-results.md](control-deploy-results.md)) | - |
-| 실서버 STUN | 설치됨(2026-12-22, UDP 3478 개방, 인터넷 경유 응답 확인. [stun-results.md](stun-results.md)) | 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
+| 실서버 STUN | 설치됨(2026-12-22, 인터넷 경유 응답 확인. [stun-results.md](stun-results.md)) | 서울 서버 주소:3478을 두 설정의 `stun_server`에 |
 | 기기 등록 | 없음 | 집 PC(home)와 외부 기기(client)의 CSR → CA 쪽 `sign` → 서버 `register` → `pair`([ca-offline.md](ca-offline.md)) |
 | 외부 기기의 `reach_check` | 정함 | 터널을 거쳐 TCP 연결을 맺어 볼 대상. `<서울 서버>:8443`(제어 서버 포트) |
 | 외부 기기의 `dns` | 정해지지 않음 | 공용 DNS(집 LAN과 사설 대역은 Agent가 막는다) |
@@ -582,11 +582,11 @@ main 병합 뒤 3회 모두 58/0이다(③ 때 35개). 부하는 0.15~0.66이고
 
 | 회 | 제안 등급 | 반영 |
 |---|---|---|
-| 1 | Critical 0, High 1, Middle 6, Low 8 | High: firewalld `--reload`가 영구 설정에 없는 실행 중 규칙(다른 포트의 SSH 등)까지 지움 → reload 없이 실행 중·영구 설정에 각각 넣고 뺀다. Middle: nftables 다시 읽기로 표가 사라짐 → Agent가 2초마다 확인하고 정리 뒤 실패. 설정의 인터페이스가 기존 랜카드일 때 trusted에 들어감 → `agent check`가 거부. 확인 전 자동 시작과 재부팅 때 사라지는 되돌림 타이머 → 시작만 하고 `--confirm`에서 자동 시작. 파일 소유자 → `/etc/homevpn`을 root로. `SystemCallErrorNumber=EPERM`, SELinux 확인. podman과 ip_forward는 문서에. Low: 실행 비트, 정리가 끝나지 않으면 제거 중단, JSON을 sed로 읽지 않음, nft 규칙 시험 강화 등 |
+| 1 | Critical 0, High 1, Middle 6, Low 8 | High: firewalld `--reload`가 영구 설정에 없는 실행 중 규칙(다른 포트의 SSH 등)까지 지움 → reload 없이 실행 중·영구 설정에 각각 넣고 뺀다. Middle: nftables 다시 읽기로 표가 사라짐 → Agent가 2초마다 확인하고 정리 뒤 실패. 설정의 인터페이스가 기존 랜카드일 때 trusted에 들어감 → `agent check`가 거부. 확인 전 자동 시작과 재부팅 때 사라지는 되돌림 타이머 → 시작만 하고 `--confirm`에서 자동 시작. 파일 소유자 → `/etc/homevpn`을 root로. `SystemCallErrorNumber=EPERM`, SELinux 확인. 컨테이너 엔진과 ip_forward는 문서에. Low: 실행 비트, 정리가 끝나지 않으면 제거 중단, JSON을 sed로 읽지 않음, nft 규칙 시험 강화 등 |
 | 2 | Critical 0, High 1, Middle 2, Low 6 | High: 표시 파일에 이름이 없어, 남은 표시 파일이 있으면 바뀐 설정의 인터페이스(다른 VPN, 랜카드)가 검사를 건너뜀 → 표시 파일에 만든 이름을 적고, 다르면 거부, 정리는 적힌 이름만 지운다(실험망 판정 추가). Middle: firewalld 실패를 삼킴 → 멈춤. firewalld가 꺼져 있을 때 기록을 잃음 → `firewall-offline-cmd`. Low: 문서(표가 없는 최대 2초, 다시 시작 한도, ProtectHome, 임시 키 파일 권한), `$BIN.new` 정리, 실패 때 안내 |
 | 3 | Critical 0, High 0, Middle 0, Low 5 | 4건 반영(실험망 판정 보강, firewalld가 꺼져 있을 때의 영역 조회, 부분 추가 되돌리기, 오류 문구). 남은 1건: 이전 빌드가 남긴 빈 표시 파일은 알아보지 못한다. 이전 빌드는 실험망 밖에 설치된 적이 없어 고치지 않았다 |
 
-알려진 사항: ip_forward를 시작 때 값으로 되돌리는 것(podman과 겹침, 문서에 대처), 정전 뒤 남는 표시 파일, listen_port 겹침은 `agent check`가 거르지 못함, 표가 사라진 뒤 알아차리기까지 최대 2초, 다시 시작 한도를 넘으면 유닛이 failed로 멈춤(닫힌 쪽), firewalld 종료 코드와 유닛 샌드박스는 실제 집 PC에서 처음 확인한다.
+알려진 사항: ip_forward를 시작 때 값으로 되돌리는 것(컨테이너 엔진과 겹침, 문서에 대처), 정전 뒤 남는 표시 파일, listen_port 겹침은 `agent check`가 거르지 못함, 표가 사라진 뒤 알아차리기까지 최대 2초, 다시 시작 한도를 넘으면 유닛이 failed로 멈춤(닫힌 쪽), firewalld 종료 코드와 유닛 샌드박스는 실제 집 PC에서 처음 확인한다.
 
 ### 되돌리는 방법
 

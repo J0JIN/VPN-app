@@ -59,7 +59,6 @@ ss -ulpn | grep ':51821 '             # listen_port가 비어 있는지(아무�
 ss -tlpn | grep ':8080 '              # diagnostic_port(예시 값 8080)가 비어 있는지(아무것도 안 나와야 한다)
 sysctl net.ipv4.ip_forward            # 1장의 ip_forward 설명
 grep -rs ip_forward /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d   # /run에만 있으면 재부팅 때 사라진다
-systemctl is-enabled podman-restart   # podman을 쓸 때: disabled면 재부팅 뒤 컨테이너가 저절로 뜨지 않을 수 있다
 getenforce                            # Enforcing이면 설치 뒤 확인 2번에서 SELinux 거부도 본다
 ls -l /usr/local/bin/homevpn          # 없어야 한다(제거 때 지운다)
 systemctl is-active firewalld nftables docker podman
@@ -111,18 +110,18 @@ sudo bash scripts/install-agent.sh
 1. 새 터미널에서 집 PC로 SSH 새 접속이 된다. 설치에 쓴 세션도 살아 있다.
 2. `systemctl is-active homevpn-agent`가 active, `journalctl -u homevpn-agent -n 30`에 오류가 없다.
 3. `sudo cat /var/lib/homevpn-agent/status.json`의 `state`가 `WAITING`이고 `last_check_unix`가 최근이다(제어 서버에 닿음). 시작 뒤 60초까지는 닿지 않아도 `WAITING`이므로, `last_check_unix`가 `null`이면 아직 닿지 않은 것이다. `BLOCKED`면 `reason`을 본다:
-   - `pair_not_approved`: 쌍 승인이 없다.
+   - `pair_not_approved`: 쌍 승인이 없거나, 상대 기기가 등록되지 않았거나 폐기됐다.
    - `unregistered_device`: 집 PC가 등록되지 않았다.
    - `상대 공개키가 등록값과 다름`: 설정의 `peer_public_key`를 고친다.
    - `제어 서버 확인 실패`: `control_server` 주소와 인증서를 본다.
 4. `ip route show default`, `ip -4 rule`, `/etc/resolv.conf`(`diff /tmp/before-resolv.conf /etc/resolv.conf`)가 설치 전과 같다.
 5. `sudo nft list table inet homevpn_agent`의 두 filter 체인이 `policy accept`이다. `sysctl net.ipv4.ip_forward`가 1, `ip_forward.original`이 설치 전 값이다.
-6. 집 PC의 다른 서비스(podman 컨테이너 등)와 집 LAN의 다른 기기에서 집 PC로의 접속이 그대로 된다.
+6. 집 PC의 다른 서비스(컨테이너 등)와 집 LAN의 다른 기기에서 집 PC로의 접속이 그대로 된다.
 7. 유닛 동작:
    - `sudo systemctl kill -s KILL homevpn-agent` → 5초 뒤 다시 active, `WAITING`. 그 사이 ExecStopPost가 정리하고 다시 시작한다.
-   - `sudo systemctl stop homevpn-agent` → `nft list table inet homevpn_agent`가 없음, 터널 인터페이스 없음, `ip_forward`가 원래 값. `sudo systemctl start homevpn-agent`로 다시 켠다.
+   - `sudo systemctl stop homevpn-agent` → `nft list table inet homevpn_agent`가 없음, 터널 인터페이스 없음, `ip_forward`가 원래 값. 되돌림 예약이 남아 있을 때만(`systemctl is-active homevpn-agent-revert.timer`) `sudo systemctl start homevpn-agent`로 다시 켠다. 없으면 설치 명령을 다시 실행한다.
    - `systemd-analyze security homevpn-agent`의 노출 점수를 기록한다.
-8. `systemctl list-timers homevpn-agent-revert.timer`로 남은 시간을 본다. 2분 아래거나 이미 멈췄으면 설치 명령을 다시 실행해 10분을 새로 얻는다. 그다음 `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 끝난 뒤 `systemctl is-active homevpn-agent`가 `inactive`면 확정과 되돌림이 겹친 것이니 설치부터 다시 한다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
+8. `systemctl list-timers homevpn-agent-revert.timer`로 남은 시간을 본다. 2분 아래거나 이미 멈췄으면 설치 명령을 다시 실행해 10분을 새로 얻는다. 그다음 `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 20초 뒤 `systemctl is-active homevpn-agent`가 `inactive`면 확정과 되돌림이 겹친 것이니 설치부터 다시 한다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
 9. 외부 기기에서 연결 시험(7장).
 
 2번에서 함께 본다: SELinux가 Enforcing이면 `sudo ausearch -m avc -ts recent | grep -i homevpn`에 거부가 없다. 시스템 호출 필터에 걸린 호출은 `EPERM`으로 실패하므로 로그의 "Operation not permitted"도 본다.
@@ -154,7 +153,7 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 
 먼저 시험 뒤 지울 임시 EC2에서 `lab/real_home.sh`로 자동 판정한다. 기본 경로를 바꾸면 SSH가 끊기므로 스크립트는 `connect`를 격리 네임스페이스에서 돌린다. EC2는 1:1 NAT라 이동통신망의 NAT는 확인하지 못한다. 그래서 다음으로 휴대폰 핫스팟에 붙인 Linux 노트북에서 연결을 확인한다. Agent는 외부 기기를 하나만 받으므로, 기기를 바꿀 때 `peer`와 `peer_public_key`를 바꾸고 다시 설치한다.
 
-1. 준비. 인스턴스는 Nitro 계열로 한다. 스크립트가 EC2인지 확인하는데 Xen 계열은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
+1. 준비. 인스턴스는 Nitro 계열로 한다. 스크립트가 EC2인지 확인하는데 Xen 계열은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. SSH는 22번 포트로 붙는다(스크립트가 이 연결이 유지되는지 판정한다). 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
 2. 기본 시험. 저장소와 빌드한 바이너리(`client/target/release/homevpn`)가 있는 폴더에서 실행한다.
 
    ```bash
@@ -166,7 +165,7 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 3. 폐기 시험은 기본 시험이 끝난 뒤에 한다. 같은 명령에 `--wait-revoke`를 더해 실행하고, `폐기 대기`가 나오면 제어 서버에서 그 기기를 `revoke`한다.
 4. 스크립트가 강제로 죽었으면 같은 명령에 `--cleanup`을 더해 호스트를 되돌린다.
 
-노트북으로 시험할 때 공인 IP가 집과 다르다는 것만으로는 부족하다. 다른 VPN이 켜져 있어도 다르게 보인다. 다른 VPN을 끄고 유선과 집 Wi-Fi를 뺀 뒤, 제어 서버와 집 공인 주소로 가는 경로가 핫스팟 인터페이스인지 본다. 연결 뒤에는 집 PC의 `pair`의 `remote`가 통신사 주소인지 확인한다.
+노트북의 `/etc/resolv.conf`는 일반 파일이어야 한다. 심볼릭 링크(systemd-resolved를 쓰는 배포판 등)면 연결을 거부한다. 노트북으로 시험할 때 공인 IP가 집과 다르다는 것만으로는 부족하다. 다른 VPN이 켜져 있어도 다르게 보인다. 다른 VPN을 끄고 유선과 집 Wi-Fi를 뺀 뒤, 제어 서버와 집 공인 주소로 가는 경로가 핫스팟 인터페이스인지 본다. 연결 뒤에는 집 PC의 `pair`의 `remote`가 통신사 주소인지 확인한다.
 
 ## 확인한 것과 하지 않은 것
 

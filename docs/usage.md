@@ -386,7 +386,7 @@ homevpn agent cleanup    # 정리 없이 죽은 뒤 남은 nft 표, 인터페이
    openssl pkey -in device.key -pubout -outform DER | sha256sum
    ```
 
-   CSR의 주체는 정확히 `CN=<이름>`이어야 한다. Windows의 Git Bash에서는 `/CN=…`이 경로로 바뀌므로 `MSYS_NO_PATHCONV=1 openssl req …`처럼 앞에 붙인다.
+   CSR의 주체는 정확히 `CN=<이름>`이어야 한다. Windows의 Git Bash에서는 `/CN=…`이 경로로 바뀌므로 `MSYS_NO_PATHCONV=1 openssl req …`처럼 앞에 붙인다. openssl 1.1.1에는 `-noenc`가 없으므로 `-nodes`로 바꾼다.
 
 2. CSR 파일과 기기의 WireGuard 공개키를 CA 키가 있는 곳으로 옮긴다. 지문은 기기 화면에서 읽어 따로 전달한다(CSR과 같은 경로로 받지 않는다).
 3. 승인한다. 지문이 CSR과 다르거나 CSR 주체가 `CN=<이름>`이 아니면 서명하지 않는다.

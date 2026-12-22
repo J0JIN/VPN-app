@@ -29,7 +29,7 @@ Linux에서 쓸 수 있는 첫 후보는 4번(M3)까지다. Windows 앱까지는
 2. 집 PC(Linux)에 SSH 키 등록, 접속 확인
 3. `gh` 설치, 작업 흐름을 `CLAUDE.md`로 정리
 
-4. `gh` 로그인(계정 J0JIN, 2026-12-21 `gh auth status`로 확인)
+4. `gh` 로그인(2026-12-21 `gh auth status`로 확인)
 
 ## 1. M0 기술 실험 (완료)
 

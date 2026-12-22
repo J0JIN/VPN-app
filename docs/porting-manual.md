@@ -550,7 +550,7 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout devi
 openssl pkey -in device.key -pubout -outform DER | sha256sum
 ```
 
-**Git Bash 주의.** Windows의 Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾼다. Git Bash에서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다(예: `MSYS_NO_PATHCONV=1 openssl req … -subj /CN=<이름>`).
+**Git Bash 주의.** Windows의 Git Bash는 `/CN=…` 같은 인자를 Windows 경로로 바꾼다. Git Bash에서 `-subj`를 쓰는 openssl 명령에는 `MSYS_NO_PATHCONV=1`을 앞에 붙인다(예: `MSYS_NO_PATHCONV=1 openssl req … -subj /CN=<이름>`). openssl 1.1.1에는 `-noenc`가 없으므로 `-nodes`로 바꾼다.
 
 #### 이전 전(지금 실서버): 서버에서 `approve` **[실서버 실행 확인]**
 
@@ -644,7 +644,7 @@ HV_CONTROL=<제어 서버 공인 IPv4> HV_CONTROL_DIR=<디렉터리> bash lab/re
 
 ### 6.8 남은 일
 
-- 서버의 `ca.key` 삭제. 그 뒤 6.4의 "이전 뒤" 절차와 9장의 서버 인증서 갱신을 실서버에서 확인한다.
+- 6.4의 "이전 뒤" 절차를 실서버에서 먼저 확인하고, 그 뒤에 서버의 `ca.key`를 지운다. 9장의 서버 인증서 갱신도 실서버에서 확인한다.
 - 집 직접 연결에 쓸 기기 등록과 쌍 승인(6.4). STUN 응답기는 설치했다(6.10).
 - 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업, 쌍 승인 해제 명령(제안: `admin unpair CLIENT HOME`). 지금은 9장의 수동 절차를 쓴다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 정상 요청이 한꺼번에 몰리면 SYN 재전송이 생길 수 있다(관측하지 않음).
@@ -674,7 +674,7 @@ sudo userdel homevpn-control
 | 앞단 방화벽 | `scripts/stun-firewall.nft`, 별도 표 `inet homevpn_stun`. UDP 3478에 출발지마다 초당 5개, 몰아서 10개. 넘으면 버리고 센다. 출발지 집합은 65536개까지 |
 | 유닛 | `scripts/homevpn-stun.service`. `DynamicUser`, `ExecStartPre=+`·`ExecReload=+`로 nft 파일을 건다, `PartOf`·`ReloadPropagatedFrom=nftables.service`, `Restart=always`, 샌드박스(제어 서버 유닛과 같은 항목, `RestrictAddressFamilies=AF_INET`, `MemoryMax=64M`, `TasksMax=4`), `IPAddressDeny=169.254.0.0/16 10.66.0.0/24`(메타데이터와 게이트웨이 터널 대역) |
 | 설치 위치 | `/opt/homevpn-stun/`(코드와 nft 파일), `/etc/systemd/system/homevpn-stun.service`. 데이터는 남기지 않는다 |
-| 포트 | Lightsail 방화벽에서 UDP 3478을 모든 IPv4에 연다(2026-12-22에 열었다). 외부 기기는 이동망·공용 Wi-Fi에서 묻는다 |
+| 포트 | Lightsail 방화벽에서 UDP 3478을 모든 IPv4에 연다. 외부 기기는 이동망·공용 Wi-Fi에서 묻는다 |
 
 **반사(증폭) 공격 방지.** 출발지를 속인 요청에서 "출발지"는 피해자다.
 
@@ -748,9 +748,9 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 | 제어 서버 | PR #15 이후의 `control/`(아래 7.6). 서울 서버의 제어 서버는 이 버전으로 배포되어 있다(6장) |
 | STUN 서버 | srflx 후보(집 공인 주소)를 얻는 UDP STUN 서버. 실험망은 `lab/server.py`(또는 `make lab-stun`에서는 응답기)를 쓴다. 실서버는 `scripts/stun_responder.py`이고 서울 서버에 설치했다(6.10) |
 | 확인 서버 | 필요 없다. 진단 포트는 STUN으로 얻은 집 주소를 답한다(7.4. PR #28에서 Agent의 `egress_check`를 없앴다) |
+| 집 공유기 | 포트를 열 필요가 없다 |
 
 Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 배포했다(6.2, 6.10). 서버 쪽에 남은 일은 **기기 두 대의 등록과 쌍 승인**(6.4)이다. 이와 별개로 서버의 `ca.key` 삭제도 남아 있다(6.8). 실제 회선의 집 출구 연결은 아직 확인하지 않았다.
-| 집 공유기 | 포트를 열 필요가 없다 |
 
 ### 7.3 설정 파일 **[코드로 확인, 실험망에서 사용]**
 
@@ -994,8 +994,9 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 
 - 저장소와 동기화 폴더 밖에 두고 본인만 읽게 권한을 좁힌다(Windows는 `icacls`로 상속을 끊는다). 디스크 암호화를 켠 기기를 권한다. 사본은 다른 매체에 같은 권한으로 둔다.
 - 이렇게 하면 서버만 뚫린 경우에는 CA가 넘어가지 않는다.
+- 지금의 보관 방식은 위 권장 기준을 모두 채우지는 않는다. 남은 위험으로 알고 있다.
 - `shred`는 SSD와 저널링 파일 시스템에서 완전 삭제를 보장하지 않는다. 서버 스냅숏이 있으면 그 안에도 키가 남으니 함께 지운다.
-- 서버에 다시 둘 때: `cat <CA 보관 폴더>/ca.key | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
+- 서버에 다시 둘 때: `[ -s <CA 보관 폴더>/ca.key ] && cat <CA 보관 폴더>/ca.key | ssh <서버> 'sudo install -m 0600 -o root -g root /dev/stdin /var/lib/homevpn-control/ca.key'`.
 
 **DB 백업.** 자동 백업은 없다(미정). `control.db`를 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업:
 
