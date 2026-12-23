@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from control.admin import init, public_key_sha256, register, sign, sign_device, DEVICE_EXTENSIONS, openssl
 from control.client import ControlClient, ControlRejected
@@ -143,6 +144,31 @@ class ControlTlsTest(unittest.TestCase):
                           (f"{self.dir}/fake/server.pem", f"{self.dir}/fake/server.key")):
             with self.assertRaises(FAILED_TLS):
                 self.client("x", cert, key).open_session("home")
+
+    def test_expired_device_certificate(self):
+        """등록돼 있고 폐기되지 않은 기기라도 인증서의 유효기간이 지났으면 TLS에서 끝난다."""
+        key, csr = make_key_and_csr(self.dir, "expired")
+        with mock.patch("control.admin.CERT_DAYS", "0"):
+            fingerprint = sign(f"{self.dir}/server", csr, "expired", DEVICE_EXTENSIONS, f"{self.dir}/expired.pem")
+        self.store.approve_device("expired", "client", fingerprint, "E" * 43 + "=")
+        time.sleep(1.1)  # openssl x509는 지난 날짜로 서명하지 못한다. 발급한 초에 끝나는 인증서를 만들고 그 초를 넘긴다.
+        rejected = self.store.stats()["rejections"].get("tls_handshake_failed", 0)
+        with self.assertRaises(FAILED_TLS):
+            self.client("expired").stats()
+        self.wait_for_rejections("tls_handshake_failed", rejected + 1)
+        self.client("cli").stats()  # 유효한 인증서는 같은 서버를 통과한다
+        # 대조: 기간 검사만 끈 서버에서는 같은 인증서가 통과한다. 위의 거부는 만료 때문이다.
+        context = tls_context(f"{self.dir}/server/server.pem", f"{self.dir}/server/server.key",
+                              f"{self.dir}/server/ca.pem")
+        context.verify_flags |= 0x200000  # X509_V_FLAG_NO_CHECK_TIME
+        server = ControlServer(("127.0.0.1", 0), self.store, context)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            ControlClient("127.0.0.1", server.server_address[1], f"{self.dir}/expired.pem", key,
+                          f"{self.dir}/server/ca.pem").stats()
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_no_client_certificate(self):
         context = ssl.create_default_context(cafile=f"{self.dir}/server/ca.pem")
