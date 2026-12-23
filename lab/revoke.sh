@@ -67,7 +67,7 @@ from control.store import Store
 path, laptop, phone, home = sys.argv[1:]
 store = Store(path)
 for name, role, key in (("laptop", "client", laptop), ("phone", "client", phone), ("old-phone", "client", phone),
-                        ("home", "home", home)):
+                        ("tablet", "client", "T" * 42 + "A="), ("home", "home", home)):
     store.approve_device(name, role, "fingerprint-" + name, key)
 for client in ("laptop", "phone", "old-phone"):
     store.approve_pair(client, "home")
@@ -83,7 +83,7 @@ check() { # check <설명> <명령...>
 note() { echo "      $*" | tee -a $RESULTS; }
 fails() { ! "$@"; }
 # 실패로 끝나되 스크립트 오류(traceback, 인자 오류)가 아니라 스스로 내린 판정이어야 한다.
-revoke() { ip netns exec gw python3 scripts/revoke_device.py "$1" --dir $C --config $CONF --account "" > $OUT 2>&1; }
+revoke() { ip netns exec gw python3 scripts/revoke_device.py "$@" --dir $C --config $CONF --account "" > $OUT 2>&1; }
 refuses() { revoke "$1"; [ $? = 1 ] && grep -q '^실패' $OUT && grep -q '^결과: 실패가 있음' $OUT; }
 says() { grep -qE -- "$1" $OUT; }
 confirmed() { [ "$(grep -c '^확인' $OUT)" = "$1" ]; }
@@ -94,7 +94,10 @@ revoked() { # revoked <기기 이름>
 }
 sql() { python3 -c 'import sqlite3, sys; d = sqlite3.connect(sys.argv[1]); d.execute(sys.argv[2]); d.commit()' $C/control.db "$1"; }
 reaches() { ip netns exec $1 ping -q -c 2 -i 0.2 -W 1 10.66.0.1 > /dev/null; }
-connects() { local i; for i in $(seq 15); do reaches $1 && return 0; done; return 1; }  # 핸드셰이크를 기다린다
+# 링크를 내렸다 올리면 기기 쪽 세션이 지워져 바로 새로 핸드셰이크한다. 옛 세션으로 보내느라 닿지 않는 것과 구별된다.
+rejoin() { ip -n $1 link set wg0 down; ip -n $1 link set wg0 up; }
+connects() { local i; rejoin $1; for i in $(seq 5); do reaches $1 && return 0; done; return 1; }
+cut_off() { local i; rejoin $1; for i in 1 2 3; do reaches $1 && return 1; done; return 0; }
 unchanged() { [ "$(sha256sum < $CONF)" = "$original" ]; }
 original=$(sha256sum < $CONF)
 
@@ -115,13 +118,13 @@ sleep 0.5
 sql "CREATE TRIGGER lab_break BEFORE UPDATE ON devices BEGIN SELECT RAISE(ABORT, 'lab'); END"
 check "제어 서버 폐기가 고장: 실패로 끝남" refuses laptop
 sed "s|$(cat $R/laptop.pub)|<laptop 키>|; s|$(cat $R/phone.pub)|<phone 키>|" $OUT > $R/shown.txt
-one_side() { says '^실패  제어 서버의 폐기' && confirmed 2 && says '^확인  게이트웨이 설정' && says '^확인  게이트웨이 인터페이스' && ! revoked laptop; }
-check "제어 서버 폐기가 고장: 제어 서버 줄은 실패, 게이트웨이의 두 줄은 확인" one_side
-check "laptop의 터널이 끊김" fails reaches laptop
+one_side() { says '^실패  제어 서버의 폐기' && confirmed 3 && says '^확인  게이트웨이 설정' && says '^확인  게이트웨이 인터페이스' && ! revoked laptop; }
+check "제어 서버 폐기가 고장: 제어 서버 줄은 실패, 게이트웨이의 세 줄은 확인" one_side
+check "laptop의 터널이 끊기고 새로 핸드셰이크해도 닿지 않음" cut_off laptop
 sql "DROP TRIGGER lab_break"
 check "고친 뒤 다시 실행: 성공" revoke laptop
-all_confirmed() { confirmed 4 && revoked laptop; }
-check "고친 뒤 다시 실행: 네 줄 모두 확인, laptop이 폐기됨" all_confirmed
+all_confirmed() { confirmed 5 && revoked laptop; }
+check "고친 뒤 다시 실행: 다섯 줄 모두 확인, laptop이 폐기됨" all_confirmed
 check "한 번 더 실행해도 성공" revoke laptop
 sleep 0.5
 kill -INT $ping_pid; wait $ping_pid
@@ -133,7 +136,7 @@ config_kept() {
 check "설정: phone만 남고, 권한은 0640 그대로, 바꾸기 전 파일이 원본과 같음" config_kept
 check "피어 하나를 지운 설정으로 다시 올림(부팅): 종료 코드 0" gateway_up
 check "다시 올린 뒤: phone은 닿음" connects phone
-check "다시 올린 뒤: laptop은 닿지 않음" fails reaches laptop
+check "다시 올린 뒤: laptop은 닿지 않음" cut_off laptop
 
 # 한쪽 고장 ②: 인터페이스나 설정을 볼 수 없다. "없음"이 아니라 실패여야 한다.
 ip -n gw link set wg0 down
@@ -147,8 +150,10 @@ sed -i "s|^PYTHON=.*|PYTHON=$PY|" $CONF
 mv $CONF $CONF.hidden
 check "설정을 읽지 못함: 실패로 끝남" refuses phone
 mv $CONF.hidden $CONF
+# 설정에서는 이미 지웠지만 인터페이스에는 남은 상태다. 이때는 아직 닿아야 아래의 "끊김"이 뜻을 가진다.
+check "아직 인터페이스에서 지우지 못한 phone은 닿음(아래 판정의 전제)" connects phone
 check "고친 뒤 다시 실행: 성공" revoke phone
-check "phone의 터널이 끊김" fails reaches phone
+check "phone의 터널이 끊기고 새로 핸드셰이크해도 닿지 않음" cut_off phone
 check "마지막 피어까지 지움: PEERS가 비어 있음" test -z "$(peers_in_config)"
 check "빈 PEERS로 다시 올림(부팅): 종료 코드 0" gateway_up
 empty_gateway() { ip -n gw link show dev wg0 up | grep -q wg0 && ip netns exec gw nft list table inet homevpn_gateway && revoke phone && says '지금 피어: 없음'; }
@@ -156,8 +161,29 @@ check "빈 PEERS: 인터페이스와 차단표가 있고 피어는 없음" empty
 ip -n gw link del wg0
 check "인터페이스가 없음: 실패로 끝남" refuses phone
 gateway_up
-home_device() { revoke home && says '게이트웨이 설정: 지울 피어 없음'; }
-check "게이트웨이에 피어가 없는 집 역할 기기: 성공하고 지울 피어가 없다고 알림" home_device
+home_device() { revoke home && says '^확인  게이트웨이에서 찾은 피어: 원래 없는 기기'; }
+check "게이트웨이에 피어가 없는 집 역할 기기: 성공하고 원래 없다고 알림" home_device
+check "등록된 키의 피어를 찾지 못한 클라이언트(tablet): 실패로 끝남" refuses tablet
+check "tablet: 원래 피어가 없다고 알려 주면 성공" revoke tablet --no-gateway-peer
+
+# 동시에 폐기: 나중에 끝난 쪽이 먼저 지운 피어를 설정에 되살리면 안 된다.
+"$PY" - $C/control.db "$(cat $R/laptop.pub)" "$(cat $R/phone.pub)" << 'EOF'
+import sys
+from control.store import Store
+store = Store(sys.argv[1])
+store.approve_device("laptop-2", "client", "fingerprint-laptop-2", sys.argv[2])
+store.approve_device("phone-2", "client", "fingerprint-phone-2", sys.argv[3])
+EOF
+sed -i "s|^PEERS=.*|PEERS=\"$LAPTOP $PHONE\"|" $CONF
+gateway_up
+both=""
+for n in laptop-2 phone-2; do
+  ip netns exec gw python3 scripts/revoke_device.py $n --dir $C --config $CONF --account "" > $R/$n.txt 2>&1 & both="$both $!"
+done
+both_rc=0
+for p in $both; do wait $p || both_rc=1; done
+both_removed() { [ $both_rc = 0 ] && [ -z "$(peers_in_config)" ]; }
+check "두 기기를 동시에 폐기: 둘 다 성공하고 설정에 아무 피어도 남지 않음" both_removed
 
 note "합계: 통과 $pass, 실패 $failed"
 echo "---- 제어 서버 폐기가 고장일 때의 출력"

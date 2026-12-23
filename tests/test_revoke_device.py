@@ -7,6 +7,7 @@ import shutil
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("revoke_device", os.path.join(os.path.dirname(__file__), "../scripts/revoke_device.py"))
 revoke_device = importlib.util.module_from_spec(spec)
@@ -53,6 +54,40 @@ class GatewayConfigTest(unittest.TestCase):
                 self.assertIsNone(Gateway(self.path).remove_from_config("laptop", TARGET))  # 다시 실행
                 self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["gateway.conf", os.path.basename(backup)])
 
+    def test_change_made_meanwhile_is_not_overwritten(self):
+        self.write(f'PEERS="{TARGET},10.66.0.2/32 {OTHER},10.66.0.3/32"')
+        gateway = Gateway(self.path)
+        real_read = gateway.read
+
+        def read(path=None):
+            if path and "before-revoke" not in path:  # 새 설정을 확인하는 순간 다른 쪽이 OTHER를 지운다
+                self.write(f'PEERS="{TARGET},10.66.0.2/32"')
+            return real_read(path)
+        with mock.patch.object(gateway, "read", read), self.assertRaises(Failed):
+            gateway.remove_from_config("laptop", TARGET)
+        self.assertEqual(real_read()[0], [f"{TARGET},10.66.0.2/32"])
+
+    def test_lock_excludes_another_run(self):
+        import fcntl
+        self.write('PEERS=""')
+        held = Gateway(self.path).lock()
+        other = os.open(os.path.dirname(self.path), os.O_RDONLY)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.close(held)
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(other)
+
+    def test_removed_before(self):
+        self.write(f'PEERS="{TARGET},10.66.0.2/32"')
+        gateway = Gateway(self.path)
+        self.assertFalse(gateway.removed_before("laptop", TARGET))
+        gateway.remove_from_config("laptop", TARGET)
+        self.assertTrue(gateway.removed_before("laptop", TARGET))
+        self.assertFalse(gateway.removed_before("laptop", OTHER))
+
     def test_unusual_shape_is_not_touched(self):
         self.write(f'KEY="{TARGET}"\nPEERS="$KEY,10.66.0.2/32 {OTHER},10.66.0.3/32"')
         with open(self.path) as file:
@@ -77,8 +112,8 @@ class FakeControl:
         self.rows = {"laptop": self.row("laptop", TARGET), "phone": self.row("phone", OTHER), **extra}
 
     @staticmethod
-    def row(name, key, revoked_at=None):
-        return {"name": name, "wg_pubkey": key, "revoked_at": revoked_at, "active_sessions": 0}
+    def row(name, key, role="client", active_sessions=0):
+        return {"name": name, "role": role, "wg_pubkey": key, "revoked_at": None, "active_sessions": active_sessions}
 
     def devices(self):
         return {name: dict(row) for name, row in self.rows.items()}
@@ -91,7 +126,7 @@ class FakeControl:
 
 class FakeGateway:
     def __init__(self, config_broken=False, live_broken=False):
-        self.config, self.interface = [TARGET, OTHER], [TARGET, OTHER]
+        self.config, self.interface, self.removed = [TARGET, OTHER], [TARGET, OTHER], set()
         self.config_broken, self.live_broken = config_broken, live_broken
 
     def read(self):
@@ -106,7 +141,11 @@ class FakeGateway:
         if not self.configured(key):
             return None
         self.config.remove(key)
+        self.removed.add((name, key))
         return "backup"
+
+    def removed_before(self, name, key):
+        return (name, key) in self.removed
 
     def live(self, remove=None):
         if self.live_broken:
@@ -117,10 +156,10 @@ class FakeGateway:
 
 
 class RevokeTest(unittest.TestCase):
-    def revoke(self, control, gateway, name="laptop"):
+    def revoke(self, control, gateway, name="laptop", **options):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            passed = revoke(control, gateway, name)
+            passed = revoke(control, gateway, name, **options)
         return passed, output.getvalue()
 
     def test_both_sides_and_again(self):
@@ -140,6 +179,22 @@ class RevokeTest(unittest.TestCase):
             self.assertFalse(passed)
             self.assertIn("확인하지 못함", output)
             self.assertIsNotNone(control.rows["laptop"]["revoked_at"])
+
+    def test_remaining_session_is_a_failure(self):
+        control = FakeControl(laptop=FakeControl.row("laptop", TARGET, active_sessions=1))
+        passed, output = self.revoke(control, FakeGateway())
+        self.assertFalse(passed)
+        self.assertIn("실패  제어 서버의 활성 세션: 1개", output)
+
+    def test_peer_never_found_is_a_failure_unless_told(self):
+        control = FakeControl(tablet=FakeControl.row("tablet", THIRD), homepc=FakeControl.row("homepc", THIRD[:-3] + "BA=", "home"))
+        gateway = FakeGateway()
+        passed, output = self.revoke(control, gateway, "tablet")
+        self.assertFalse(passed)
+        self.assertIn("찾지 못함", output)
+        self.assertIsNotNone(control.rows["tablet"]["revoked_at"])
+        self.assertTrue(self.revoke(control, gateway, "tablet", no_gateway_peer=True)[0])
+        self.assertTrue(self.revoke(control, gateway, "homepc")[0])
 
     def test_unknown_device_changes_nothing(self):
         control, gateway = FakeControl(), FakeGateway()

@@ -137,7 +137,15 @@ class StoreTest(unittest.TestCase):
         self.store.approve_pair("cli", "home")  # 이미 승인된 쌍의 시각은 바뀌지 않는다
         self.assertNotEqual(self.store.open_session("cli", "home")["session"], session)
         self.assertEqual([tuple(pair.values()) for pair in self.store.pairs()],
-                         [("cli", "home", 1000.0, 1010.0), ("other", "home", 1000.0, None), ("cli", "home", 1020.0, None)])
+                         [("cli", "home", 1000.0, 1010.0, False), ("other", "home", 1000.0, None, True),
+                          ("cli", "home", 1020.0, None, True)])
+
+    def test_pair_row_deleted_by_hand_can_be_approved_again(self):
+        self.store.db.execute("DELETE FROM pairs")
+        self.assertFalse(self.store.pairs()[0]["approved"])
+        self.store.approve_pair("cli", "home")
+        self.store.open_session("cli", "home")
+        self.assertEqual([pair["approved"] for pair in self.store.pairs()], [True])
 
     def test_unpair_after_device_revocation(self):
         self.store.revoke_device("cli")
@@ -192,7 +200,7 @@ class PairHistoryMigrationTest(unittest.TestCase):
         return store
 
     def test_existing_pair_has_unknown_time_and_reopening_changes_nothing(self):
-        expected = [{"client": "cli", "home": "home", "approved_at": None, "revoked_at": None}]
+        expected = [{"client": "cli", "home": "home", "approved_at": None, "revoked_at": None, "approved": True}]
         for _ in range(3):
             self.assertEqual(self.open().pairs(), expected)
         self.open().open_session("cli", "home")

@@ -315,11 +315,12 @@ unpaired_at=$(admin unpair cli home)
 wait_for 10 agent_state_is BLOCKED
 sleep 1
 stop_ping
+# 응답이 하나도 없으면 마지막 응답이 큰 음수가 되어 아래의 "응답 없음"이 저절로 맞는다. 취소 직전까지 응답이 있었는지도 본다.
 unpair_latency=$(echo "$(agent_field 's["last_cut"]["unix"]') - $unpaired_at" | bc)
 unpair_reply_latency=$(echo "$(last_reply unpair) - $unpaired_at" | bc)
 note "쌍 취소: 취소 → Agent가 터널을 끊음 ${unpair_latency}초, 취소 → 마지막 터널 응답 ${unpair_reply_latency}초, 끊은 이유: $(agent_field 's["last_cut"]["reason"]')"
 check "쌍 취소: 확인 간격 2초 + 1초 안에 Agent가 끊음" test "$(echo "$unpair_latency > 0 && $unpair_latency <= 3" | bc)" = 1
-check "쌍 취소: 끊은 뒤 터널 응답 없음" test "$(echo "$unpair_reply_latency <= $unpair_latency + 0.2" | bc)" = 1
+check "쌍 취소: 끊은 뒤 터널 응답 없음" test "$(echo "$unpair_reply_latency >= -0.5 && $unpair_reply_latency <= $unpair_latency + 0.2" | bc)" = 1
 check "쌍 취소: 끊은 이유가 pair_not_approved" test "$(agent_field '"pair_not_approved" in s["last_cut"]["reason"]')" = True
 stop_client
 probe cli open --peer home > $R/unpaired-open.json 2>&1
@@ -344,7 +345,7 @@ revoke_latency=$(echo "$cut_at - $revoked_at" | bc)
 reply_latency=$(echo "$(last_reply revoke) - $revoked_at" | bc)
 note "폐기: 폐기 → Agent가 터널을 끊음 ${revoke_latency}초, 폐기 → 마지막 터널 응답 ${reply_latency}초, 끊은 이유: $(agent_field 's["last_cut"]["reason"]')"
 check "폐기: 확인 간격 2초 + 1초 안에 Agent가 끊음" test "$(echo "$revoke_latency > 0 && $revoke_latency <= 3" | bc)" = 1
-check "폐기: 끊은 뒤 터널 응답 없음" test "$(echo "$reply_latency <= $revoke_latency + 0.2" | bc)" = 1
+check "폐기: 끊은 뒤 터널 응답 없음" test "$(echo "$reply_latency >= -0.5 && $reply_latency <= $revoke_latency + 0.2" | bc)" = 1
 check "폐기: Agent가 BLOCKED(쌍 승인 없음)로 남음" sh -c "grep -q '\"state\": \"BLOCKED\"' $R/agent/status.json && grep -q pair_not_approved $R/agent/status.json"
 echo "{\"revoke_to_cut_seconds\": $revoke_latency, \"revoke_to_last_reply_seconds\": $reply_latency, \"unreachable_cut_after_last_ok_seconds\": $cut_after_ok}" > $R/latency.json
 stop_client

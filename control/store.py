@@ -165,7 +165,8 @@ class Store:
             if roles.get(client) != "client" or roles.get(home) != "home":
                 raise ValueError("pair는 client 역할 기기와 home 역할 기기여야 한다")
             if self.db.execute("INSERT OR IGNORE INTO pairs (client, home) VALUES (?, ?)", (client, home)).rowcount:
-                self.db.execute("INSERT INTO pair_history (client, home, approved_at) VALUES (?, ?, ?)",
+                # OR IGNORE: 누가 pairs의 행만 손으로 지웠으면 닫히지 않은 이력이 남아 있다. 그 행을 이어 쓴다.
+                self.db.execute("INSERT OR IGNORE INTO pair_history (client, home, approved_at) VALUES (?, ?, ?)",
                                 (client, home, self.clock()))
         self._transaction(approve)
 
@@ -188,10 +189,12 @@ class Store:
         return self._transaction(revoke)
 
     def pairs(self):
-        """승인한 순서의 이력. revoked_at이 None이면 취소하지 않은 쌍, approved_at이 None이면 승인 시각을 모르는 쌍이다."""
+        """승인한 순서의 이력. approved는 지금 승인돼 있는지다. approved_at이 None이면 승인 시각을 모르는 쌍이다."""
         with self.lock:
-            rows = self.db.execute("SELECT client, home, approved_at, revoked_at FROM pair_history ORDER BY id")
-            return [dict(zip(("client", "home", "approved_at", "revoked_at"), row)) for row in rows]
+            rows = self.db.execute(
+                "SELECT client, home, approved_at, revoked_at, revoked_at IS NULL AND EXISTS (SELECT 1 FROM pairs "
+                "WHERE pairs.client = history.client AND pairs.home = history.home) FROM pair_history AS history ORDER BY id")
+            return [dict(zip(("client", "home", "approved_at", "revoked_at"), row), approved=bool(row[4])) for row in rows]
 
     def revoke_device(self, name):
         """폐기 시각을 돌려준다. 새 세션 발급을 멈추고, 이 기기가 속한 활성 세션과 후보를 지운다."""
