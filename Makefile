@@ -86,6 +86,11 @@ lab-home: .venv client/target/release/homevpn
 lab-home-blocked: .venv client/target/release/homevpn
 	@bash lab/lab.sh home-blocked
 
+# 기기 폐기 스크립트(scripts/revoke_device.py): 제어 서버와 게이트웨이를 함께, 한쪽만 실패, 같은 키, 다른 피어 유지.
+.PHONY: lab-revoke
+lab-revoke: .venv
+	@bash lab/lab.sh revoke
+
 # M2 8항 준비: 임시 EC2에서 돌릴 lab/real_home.sh의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 확인한다.
 .PHONY: lab-real-home
 lab-real-home: .venv client/target/release/homevpn

@@ -10,6 +10,8 @@ import sqlite3
 import threading
 import time
 
+# pairs는 지금 승인된 쌍만 담는다. 취소하면 행을 지우므로, 이력을 모르는 이전 코드로 되돌려도 취소한 쌍은 거부된다.
+# 이력은 pair_history에 둔다. approved_at이 NULL이면 승인 시각을 모르는 쌍이다(이력이 생기기 전에 승인함).
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     name TEXT PRIMARY KEY,
@@ -24,6 +26,14 @@ CREATE TABLE IF NOT EXISTS pairs (
     home TEXT NOT NULL REFERENCES devices(name),
     PRIMARY KEY (client, home)
 );
+CREATE TABLE IF NOT EXISTS pair_history (
+    id INTEGER PRIMARY KEY,
+    client TEXT NOT NULL REFERENCES devices(name),
+    home TEXT NOT NULL REFERENCES devices(name),
+    approved_at REAL,
+    revoked_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pair_history_open ON pair_history (client, home) WHERE revoked_at IS NULL;
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     client TEXT NOT NULL,
@@ -110,8 +120,8 @@ class Store:
         # ponytail: 전역 잠금. 동시 요청이 많아지면 스레드별 연결과 WAL로 바꾼다.
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
+        self._transaction(self._create_tables)
         self.clock, self.session_ttl = clock, session_ttl
         # 거부 수는 메모리에 센다. 인증 전 실패(TLS)마다 DB에 쓰면 그 쓰기가 정상 요청의 잠금을 막는다.
         self.rejections = collections.Counter()
@@ -127,6 +137,14 @@ class Store:
                 raise
             self.db.execute("COMMIT")
             return result
+
+    def _create_tables(self):
+        """서버와 관리 CLI가 동시에 처음 열어도 겹치지 않게 한 쓰기 트랜잭션에서 한다(executescript는 먼저 커밋해 버린다)."""
+        for statement in SCHEMA.split(";"):
+            self.db.execute(statement)
+        self.db.execute("INSERT INTO pair_history (client, home) SELECT client, home FROM pairs WHERE NOT EXISTS "
+                        "(SELECT 1 FROM pair_history AS history WHERE history.client = pairs.client "
+                        "AND history.home = pairs.home AND history.revoked_at IS NULL)")
 
     # ---- 관리 명령(서버 기기의 로컬 CLI만 부른다) ----
 
@@ -146,8 +164,37 @@ class Store:
             roles = dict(self.db.execute("SELECT name, role FROM devices WHERE name IN (?, ?)", (client, home)))
             if roles.get(client) != "client" or roles.get(home) != "home":
                 raise ValueError("pair는 client 역할 기기와 home 역할 기기여야 한다")
-            self.db.execute("INSERT OR IGNORE INTO pairs (client, home) VALUES (?, ?)", (client, home))
+            if self.db.execute("INSERT OR IGNORE INTO pairs (client, home) VALUES (?, ?)", (client, home)).rowcount:
+                # OR IGNORE: 누가 pairs의 행만 손으로 지웠으면 닫히지 않은 이력이 남아 있다. 그 행을 이어 쓴다.
+                self.db.execute("INSERT OR IGNORE INTO pair_history (client, home, approved_at) VALUES (?, ?, ?)",
+                                (client, home, self.clock()))
         self._transaction(approve)
+
+    def _end_sessions(self, condition, names, now):
+        """활성 세션을 끝내고 후보를 지운다. condition은 이 파일의 고정 문자열이다."""
+        self.db.execute(f"UPDATE sessions SET ended_at = ? WHERE ({condition}) AND ended_at IS NULL AND expires_at > ?",
+                        (now, *names, now))
+        self.db.execute(f"DELETE FROM offers WHERE session_id IN (SELECT id FROM sessions WHERE {condition})", names)
+
+    def revoke_pair(self, client, home):
+        """취소 시각을 돌려준다. 기기는 그대로 두고 이 쌍의 승인, 활성 세션, 후보만 없앤다."""
+        def revoke():
+            now = self.clock()
+            if not self.db.execute("DELETE FROM pairs WHERE client = ? AND home = ?", (client, home)).rowcount:
+                raise ValueError(f"승인된 쌍이 아님: {client} ↔ {home}")
+            self.db.execute("UPDATE pair_history SET revoked_at = ? WHERE client = ? AND home = ? AND revoked_at IS NULL",
+                            (now, client, home))
+            self._end_sessions("client = ? AND home = ?", (client, home), now)
+            return now
+        return self._transaction(revoke)
+
+    def pairs(self):
+        """승인한 순서의 이력. approved는 지금 승인돼 있는지다. approved_at이 None이면 승인 시각을 모르는 쌍이다."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT client, home, approved_at, revoked_at, revoked_at IS NULL AND EXISTS (SELECT 1 FROM pairs "
+                "WHERE pairs.client = history.client AND pairs.home = history.home) FROM pair_history AS history ORDER BY id")
+            return [dict(zip(("client", "home", "approved_at", "revoked_at"), row), approved=bool(row[4])) for row in rows]
 
     def revoke_device(self, name):
         """폐기 시각을 돌려준다. 새 세션 발급을 멈추고, 이 기기가 속한 활성 세션과 후보를 지운다."""
@@ -156,17 +203,18 @@ class Store:
             if not self.db.execute("UPDATE devices SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL",
                                    (now, name)).rowcount:
                 raise ValueError(f"없거나 이미 폐기된 기기: {name}")
-            self.db.execute("UPDATE sessions SET ended_at = ? WHERE (client = ? OR home = ?) AND ended_at IS NULL "
-                            "AND expires_at > ?", (now, name, name, now))
-            self.db.execute("DELETE FROM offers WHERE session_id IN "
-                            "(SELECT id FROM sessions WHERE client = ? OR home = ?)", (name, name))
+            self._end_sessions("client = ? OR home = ?", (name, name), now)
             return now
         return self._transaction(revoke)
 
     def devices(self):
         with self.lock:
-            rows = self.db.execute("SELECT name, role, cert_sha256, approved_at, revoked_at FROM devices ORDER BY name")
-            return [dict(zip(("name", "role", "cert_sha256", "approved_at", "revoked_at"), row)) for row in rows]
+            rows = self.db.execute(
+                "SELECT name, role, cert_sha256, wg_pubkey, approved_at, revoked_at, (SELECT COUNT(*) FROM sessions "
+                "WHERE name IN (client, home) AND ended_at IS NULL AND expires_at > ?) FROM devices ORDER BY name",
+                (self.clock(),))
+            return [dict(zip(("name", "role", "cert_sha256", "wg_pubkey", "approved_at", "revoked_at",
+                              "active_sessions"), row)) for row in rows]
 
     # ---- 기기 요청 ----
 

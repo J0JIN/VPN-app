@@ -8,7 +8,7 @@
 # 실험망, 프로세스, 임시 키(/run tmpfs)는 이 스크립트가 끝나면 네임스페이스와 함께 사라진다.
 set -u
 cd "$(dirname "$0")/.."
-MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|control|agent|home|home-blocked|real-home|clean}
+MODE=${1:?사용법: lab.sh fixed|direct|blocked|measure|exit|exit-blocked|control|agent|home|home-blocked|real-home|revoke|clean}
 SELF=$PWD/lab/lab.sh
 PY=$PWD/.venv/bin/python
 TIMEOUT=${HV_TIMEOUT:-15}
@@ -75,6 +75,7 @@ R=/run/hv
 mount -t tmpfs tmpfs /run
 mkdir -p /run/netns $R
 case $MODE in exit|exit-blocked) . lab/exit.sh ;; esac  # M1 실험망은 lab/exit.sh가 만들고 끝낸다
+if [ "$MODE" = revoke ]; then . lab/revoke.sh; fi  # 기기 폐기 실험도 자기 망을 만들고 끝낸다
 
 for n in pub nata natb cli home; do ip netns add $n; ip -n $n link set lo up; done
 ip -n pub link add br0 type bridge

@@ -5,7 +5,7 @@ WAN_INTERFACE=ens5
 TUNNEL_ADDRESS=10.66.0.1/24
 LISTEN_PORT=51820
 PRIVATE_KEY_FILE=/etc/homevpn-gateway/private.key
-# 기기마다 "<공개키>,<터널 주소>/32". 공백으로 구분한다. 폐기한 기기는 지우고 서비스를 다시 시작한다.
+# 기기마다 "<공개키>,<터널 주소>/32". 공백으로 구분한다. 등록한 기기의 폐기는 revoke_device.py가 여기서도 지운다.
 PEERS="<클라이언트 공개키>,10.66.0.2/32"
 # 마지막 항목은 게이트웨이 자신의 공인 IPv4. 1:1 변환이라 인스턴스에 붙어 있지 않아 터널에서 오면 input이 아니라 forward로 간다.
 BLOCKED_DESTINATIONS="169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 <게이트웨이 공인 IPv4>/32"

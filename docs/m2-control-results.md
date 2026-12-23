@@ -5,7 +5,7 @@
 ## 결론
 
 - 등록된 두 기기(cli, home)가 TLS 상호 인증으로 세션을 받고 서로의 후보를 교환했다. 테스트 서버 대신 새 제어 서버를 거친 `lab-direct`와 같은 연결이 두 NAT 뒤에서 성립했다(`make lab-control` 3회 연속 합격).
-- A07에 해당하는 거부 경우를 자동 시험으로 확인했다(`make test`): 미등록 기기, 폐기된 기기, 만료된 세션, 세션에 속하지 않은 기기, 승인되지 않은 기기 쌍, TLS 없는 접속, 잘못된 인증서.
+- A07에 해당하는 거부 경우를 자동 시험으로 확인했다(`make test`): 미등록 기기, 폐기된 기기, 만료된 세션, 세션에 속하지 않은 기기, 승인되지 않은 기기 쌍, TLS 없는 접속, 잘못된 인증서. 2026-12-23에 만료된 기기 인증서를 더했다: 등록된 기기라도 유효기간이 지난 인증서는 TLS에서 거부되고, 기간 검사만 끈 서버에서는 같은 인증서가 통과한다.
 - 폐기 뒤 활성 세션이 거부되기까지 0.033~0.034초 걸렸다(3회). 50ms 간격으로 묻는 클라이언트 기준이다. 서버는 요청마다 DB를 읽으므로, 이 값은 폐기 뒤 기기가 처음 보내는 요청의 지연에 해당한다. **폐기가 이미 맺어진 WireGuard 터널을 끊지는 않는다.** 터널을 끊는 일은 Home Agent의 몫이다(다음 PR).
 - 계획서의 FastAPI 대신 표준 라이브러리(`http.server`, `ssl`, `sqlite3`)로 만들었다. 새 패키지는 없다.
 
@@ -56,13 +56,15 @@ CA 개인키가 유출되면 임의의 기기 인증서를 만들 수 있다. �
 
 ```
 devices(name PK, role client|home, cert_sha256 UNIQUE, wg_pubkey, approved_at, revoked_at)
-pairs(client, home)                      -- 관리자가 승인한 쌍
+pairs(client, home)                      -- 지금 승인된 쌍. 취소하면 지운다
+pair_history(id PK, client, home, approved_at, revoked_at)  -- 쌍의 승인·취소 이력(2026-12-23에 더함)
 sessions(id PK, client, home, created_at, expires_at, ended_at)
 offers(session_id, device, body)         -- 세션이 만료되거나 폐기되면 지운다
 ```
 
 - WireGuard 개인키는 서버에 없다. 서버가 가진 키는 CA 키와 서버 TLS 키뿐이다.
 - 폐기(`admin revoke`): `revoked_at`을 적고, 그 기기가 속한 활성 세션에 `ended_at`을 적고, 그 세션들의 후보를 지운다. 새 세션 발급과 기존 세션 요청이 모두 즉시 거부된다.
+- 쌍 취소(`admin unpair`, 2026-12-23에 더함): `pairs`의 행을 지우고, 이력에 취소 시각을 적고, 그 쌍의 활성 세션과 후보를 폐기와 같은 방법으로 끝낸다. 옮기기와 되돌리기는 [porting-manual.md](porting-manual.md) 9장.
 - 만료된 세션의 후보는 다음 세션 발급 때 지운다.
 
 ### 로그 정책
@@ -71,7 +73,7 @@ offers(session_id, device, body)         -- 세션이 만료되거나 폐기되�
 
 ### 관리 CLI
 
-`python -m control.admin --dir <디렉터리> init|approve|pair|revoke|list|stats`. 서버 기기에서만 실행하는 로컬 명령이다. 원격 관리 API는 없다. `revoke`는 폐기 시각을 출력한다.
+`python -m control.admin --dir <디렉터리> init|approve|sign|register|sign-server|pair|unpair|pairs|revoke|list|stats`. 서버 기기에서만 실행하는 로컬 명령이다. 원격 관리 API는 없다. `revoke`는 폐기 시각을 출력한다.
 
 ## 실행으로 확인한 것
 
@@ -152,7 +154,7 @@ offers(session_id, device, body)         -- 세션이 만료되거나 폐기되�
 5. **세션 만료 시간과 제어 서버 장애 때의 유지 시간**(계획서 6장). 세션 만료 600초는 실험값이다. 이미 맺은 터널을 제어 서버 없이 얼마나 유지할지는 Home Agent와 함께 정한다.
 6. **Rust 클라이언트 호환.** rustls로 TLS 1.3 클라이언트 인증서(EC P-256)를 쓸 수 있는지는 확인하지 않았다.
 7. **운영 로그 보관 기간과 DB 백업**(DB에는 후보 주소가 활성 세션 동안 남는다).
-8. **쌍 승인 해제.** `pair` 승인을 되돌리는 명령이 없다. 지금은 기기 폐기로만 끊는다.
+8. **쌍 승인 해제.** 2026-12-23에 `admin unpair`로 해결했다.
 
 ## 되돌리는 방법
 
