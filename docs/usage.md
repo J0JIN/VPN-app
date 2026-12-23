@@ -369,6 +369,8 @@ nft delete table inet homevpn
 **다른 점**
 
 - 모든 명령은 관리자 창에서 실행한다. `connect`는 연결 뒤에도 끝나지 않고 터널을 유지한다. 끊을 때는 다른 관리자 창에서 `homevpn disconnect`를 쓴다.
+- 처음 연결할 때 Windows 방화벽이 homevpn의 네트워크 액세스를 허용할지 물을 수 있다. "취소"를 눌러도 된다. 수신이 차단된 상태에서도 연결되는 것을 확인했다.
+- 다른 프로그램이나 스크립트로 homevpn의 출력을 받으면 한글이 깨질 수 있다(출력은 UTF-8). PowerShell에서는 먼저 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`을 실행한다.
 - 창을 닫거나 프로세스가 죽거나 재부팅하면 터널은 사라지고 차단은 남는다(`연결 프로세스 없음`). 다시 `connect`하거나 `disconnect`한다.
 - 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다.
 - 네트워크가 막혔고 `homevpn disconnect`가 안 되면 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 -StateDir <state_dir>`을 실행한다. 돌고 있는 homevpn을 끝내고 앱의 필터와 상태 파일만 지운다.
@@ -376,7 +378,6 @@ nft delete table inet homevpn
 **보호를 확인하지 못한 것**
 
 - **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
-- 시험은 SYSTEM 계정의 예약 작업으로 했다. 사용자가 관리자 창에서 직접 실행하는 것은 아직 확인하지 못했다.
 - 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 관리자 PowerShell에서 `Restart-NetAdapter -Name <어댑터 이름>`으로 바깥 어댑터를 껐다 켜면 돌아온다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
 - CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
