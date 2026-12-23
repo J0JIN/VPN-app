@@ -19,7 +19,6 @@ use rtc_stun::xoraddr::XorMappedAddress;
 use sansio::Protocol;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -112,8 +111,8 @@ fn reflexive_address(
             }
             let (length, from) = match socket.recv_from(&mut buffer) {
                 Ok(received) => received,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(format!("STUN 응답 수신 실패: {error}")),
+                // 읽을 것이 없거나, Windows가 돌아온 ICMP를 수신 오류로 알린 경우. 답이 없는 것과 같게 마감까지 기다린다.
+                Err(_) => continue,
             };
             let mut response = Message::new();
             if from != SocketAddr::V4(stun_server)

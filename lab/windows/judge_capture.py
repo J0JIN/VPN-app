@@ -72,7 +72,8 @@ def classify(frame, permitted):
     source_port, port = struct.unpack_from("!HH", payload)
     name = f"{'TCP' if protocol == 6 else 'UDP'} {destination}:{port}"
     if {(protocol, destination, port), (protocol, destination, None)} & permitted:
-        return True, name
+        wireguard = protocol == 17 and len(payload) >= 12 and payload[8] in (1, 2, 3, 4) and payload[9:12] == bytes(3)
+        return True, ("WireGuard " if wireguard else "") + name
     if protocol == 17:
         if (source_port, port) == (68, 67) and destination == ipaddress.ip_address("255.255.255.255"):
             return True, "DHCPv4"
@@ -119,8 +120,8 @@ def judge(data, permitted, tunnel=None):
                 unknown += 1
         elif frame[6:9] == GUEST_MAC:
             allowed, name = classify(frame, permitted)
-            outside = allowed and name[:4] in ("TCP ", "UDP ")
-            passed += outside
+            outside = allowed and name.startswith(("TCP ", "UDP ", "WireGuard "))
+            passed += name.startswith("WireGuard ")
             kind = (allowed and not (tunnel is False and outside), name)
             counts[kind] += 1
             last[kind] = time
@@ -168,7 +169,7 @@ def main():
         except ValueError as error:
             code, lines = 2, [f"판정 불가: {error}"]
         text = "\n".join(lines)
-        print(f"== {path}: " + (text.replace(f"UDP {gateway}:", "WireGuard UDP <게이트웨이>:") if gateway else text))
+        print(f"== {path}: " + (text.replace(gateway, "<게이트웨이>") if gateway else text))
         codes.add(code)
     return next(code for code in (1, 2, 0) if code in codes)  # 누수를 판정 불가보다 먼저 알린다
 
@@ -190,10 +191,10 @@ def self_test():
             blocks += struct.pack("<I", length)
         return blocks
 
-    def udp(destination, port, source=guest, target=router):
+    def udp(destination, port, source=guest, target=router, payload=b"\4\0\0\0"):
         address = ipaddress.ip_address(destination).packed
         header = b"\x45" + bytes(8) + b"\x11" + bytes(6) + address
-        return target + source + b"\x08\x00" + header + struct.pack("!HHHH", 5000, port, 8, 0)
+        return target + source + b"\x08\x00" + header + struct.pack("!HHHH", 5000, port, 8, 0) + payload
 
     def solicitation(destination):
         header = b"\x60" + bytes(5) + b"\x3a\xff" + bytes(16) + ipaddress.ip_address(destination).packed
@@ -225,6 +226,7 @@ def self_test():
         assert code == expected, (expected, code, lines)
     any_port = {(17, ipaddress.ip_address("203.0.113.20"), None)}
     assert judge(pcap(udp("203.0.113.20", 40000)), any_port, True)[0] == 0
+    assert judge(pcap(udp("203.0.113.20", 40000, payload=b"\0\1\0\0")), any_port, True)[0] == 2  # STUN만으로는 터널이 아니다
     assert judge(pcap(udp("203.0.113.20", 40000), wireguard), any_port, True)[0] == 1
     try:
         judge(pcap(arp)[:-1], permitted)

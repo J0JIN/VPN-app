@@ -108,20 +108,23 @@ def local(target, repository, share, results):
     repository = subprocess.run(["ssh", target, f"cd {repository} && pwd"], check=True, capture_output=True, text=True).stdout.strip()
     work = f"{repository}/.lab/w"
     share, results = pathlib.Path(share), pathlib.Path(results)
-    subprocess.run(["ssh", target, f"mkdir -p -m 700 {work}"], check=True)
+    subprocess.run(["ssh", target, f"mkdir -p -m 700 {work} && rm -f {work}/ready"], check=True)
     for name in ("windows.csr", "windows.fingerprint", "windows.pub"):
         text = (results / name).read_text(encoding="utf-8-sig").replace("\r\n", "\n").strip() + "\n"
         subprocess.run(["ssh", target, f"cat > {work}/{name}"], input=text.encode(), check=True)
     forwards = {8443: "control", 18443: "revoke", 18444: "udp"}
     arguments = [part for port, name in forwards.items() for part in ("-L", f"127.0.0.1:{port}:{work}/{name}.sock")]
     ssh = subprocess.Popen(["ssh", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", *arguments, target,
-                            f"cd {repository} && rm -f .lab/w/ready && bash lab/windows/home_lab.sh"], stdin=subprocess.PIPE)
+                            f"cd {repository} && bash lab/windows/home_lab.sh"], stdin=subprocess.PIPE)
     for _ in range(100):
         if ssh.poll() is not None:
             sys.exit("집 쪽을 띄우지 못함")
         if subprocess.run(["ssh", target, f"test -e {work}/ready"]).returncode == 0:
             break
         time.sleep(0.3)
+    else:
+        ssh.terminate()
+        sys.exit("집 쪽이 준비되지 않음")
     (share / "home").mkdir(exist_ok=True)
     for name in ("windows.pem", "ca.pem", "home.pub"):
         (share / "home" / name).write_bytes(subprocess.run(["ssh", target, f"cat {work}/{name}"], check=True, capture_output=True).stdout)

@@ -27,15 +27,19 @@ Add-Type -Namespace N -Name K -MemberDefinition '[DllImport("kernel32")] public 
 [void][N.K]::FreeConsole()
 if (-not [N.K]::AttachConsole($($holder.Id))) { exit 3 }
 [void][N.K]::SetConsoleCtrlHandler([IntPtr]::Zero, `$true)
+[IO.File]::WriteAllText('$Local\signal.txt', [DateTime]::Now.ToString('o'))
 if ('$Action' -eq 'ctrl-c') { if (-not [N.K]::GenerateConsoleCtrlEvent(0, 0)) { exit 4 } } else { if (-not [N.K]::PostMessage([N.K]::GetConsoleWindow(), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { exit 5 } }
 Start-Sleep 1
 exit 0
 "@
+    Remove-Item "$Local\signal.txt" -ErrorAction SilentlyContinue
     $process = Start-Process powershell.exe -ArgumentList '-NoProfile', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))) -PassThru -WindowStyle Hidden
     $null = $process.Handle
-    $sent = [Diagnostics.Stopwatch]::StartNew()
-    [void]$holder.WaitForExit(20000)
-    "  $Action 뒤 $([math]::Round($sent.Elapsed.TotalSeconds, 1))초(보내는 프로세스 시작 포함)에 끝남"
+    for ($i = 0; $i -lt 600 -and -not (Test-Path "$Local\signal.txt"); $i++) { Start-Sleep -Milliseconds 100 }   # 부하 속에서 보내는 프로세스가 뜨는 데 20초가 넘은 적이 있다
+    [void]$holder.WaitForExit(10000)
+    $sent = Get-Content "$Local\signal.txt" -ErrorAction SilentlyContinue | ForEach-Object { [DateTime]$_ }
+    Check "2 ${Action}: 신호를 보냄(시험이 유효함)" ($null -ne $sent)
+    if ($holder.HasExited -and $sent) { "  $Action 신호 뒤 $([math]::Round(($holder.ExitTime - $sent).TotalSeconds, 2))초에 끝남" }
     if (-not $process.WaitForExit(3000)) { $process.Kill() }
 }
 
@@ -125,9 +129,14 @@ $locked = [N.F]::FwpmTransactionBegin0($engine, 0)
 Check '5 첫 단계 뒤에 잠금(시험이 유효함)' ($locked -eq 0 -and (Get-ConnectLog) -notmatch '후보 교환') "$locked"
 Start-Capture hb-transition
 $waiting = [Diagnostics.Stopwatch]::StartNew()
-[void]$holder.WaitForExit(30000)
-Check '5 잠금이 풀리기 전에 끝남' $holder.HasExited "$([math]::Round($waiting.Elapsed.TotalSeconds, 1))초"
+[void]$holder.WaitForExit(15000)
+"  잠근 지 $([math]::Round($waiting.Elapsed.TotalSeconds, 1))초: 연결 프로세스 끝남 $($holder.HasExited)"
+Invoke-HomeVpn $HomeConfig status, --json
+Check '5 잠긴 동안에도 status가 killswitch_active true, CONNECTED 아님' ($output -match '"killswitch_active":\s*true' -and $output -notmatch '"CONNECTED"')
 [void][N.F]::FwpmEngineClose0($engine)
+$waiting.Restart()
+[void]$holder.WaitForExit(30000)
+"  잠금을 푼 뒤 $([math]::Round($waiting.Elapsed.TotalSeconds, 1))초에 끝남"
 Show-Connect
 Check-Failed '5' 'WFP .*실패'
 Stop-Capture hb-transition

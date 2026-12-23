@@ -17,7 +17,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | Home Agent(`homevpn agent`, 집 PC) | 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). 2026-12-23에 실제 집 PC에 systemd 유닛으로 설치해 실제 회선에서 확인했다. 재부팅 뒤 자동 시작은 아직 보지 않았다. 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
-| Windows 클라이언트(서울 출구) | 가상 머신에서 동작 | CPU 1개짜리 Windows 11 가상 머신에서 연결, 해제, 강제 종료, 재부팅 뒤 차단을 확인했다. 실제 Windows PC에서는 아직 실행하지 않았다. 서비스와 화면은 없고 관리자 창에서 명령으로 쓴다. 아래 "Windows 클라이언트", 결과는 [m5-results.md](m5-results.md) |
+| Windows 클라이언트(서울 출구, 집 출구) | 가상 머신에서 동작 | CPU 1개짜리 Windows 11 가상 머신에서 연결, 해제, 강제 종료, 재부팅 뒤 차단을 확인했다. 집 출구의 상대는 격리 실험망의 Home Agent였고 인터넷을 거친 연결은 아직 확인하지 않았다. 실제 Windows PC에서는 아직 실행하지 않았다. 서비스와 화면은 없고 관리자 창에서 명령으로 쓴다. 아래 "Windows 클라이언트", 결과는 [m5-results.md](m5-results.md) |
 | 실제 노트북 적용(DHCP 예외, NetworkManager·systemd-resolved 연동) | 준비 중 | 실제 기기 적용 작업이 병합되면 채운다 |
 
 ## 설정 파일
@@ -79,7 +79,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
 | `reach_check` | 선택. 연결 전에 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(전달 확인, 아래) | `IPv4:포트`. 없으면 확인을 건너뛰고 `전달 확인 생략(reach_check 없음)`을 기록한다. **넣기를 권한다** |
 
-`homes.<이름>`(집 출구, Linux 전용):
+`homes.<이름>`(집 출구):
 
 | 항목 | 뜻 | 형식과 검사 |
 |---|---|---|
@@ -339,7 +339,7 @@ nft delete table inet homevpn
 
 ## Windows 클라이언트
 
-가상 머신에서만 확인한 시험판이다. 클라우드 출구만 되고 집 출구는 아직 안 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
+가상 머신에서만 확인한 시험판이다. 클라우드 출구와 집 출구가 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
 
 **준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 앱은 폴더 권한을 검사하지 않는다.
 
@@ -366,10 +366,27 @@ nft delete table inet homevpn
 3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다. 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
 4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다.
 
+**집 출구를 쓰려면** 제어 서버용 기기 키와 인증서가 더 필요하다. 관리자 PowerShell에서 Git for Windows에 든 openssl로 키와 CSR을 만들고 공개키 지문을 읽는다.
+
+```
+$openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+cd C:\ProgramData\HomeVPN
+& $openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout control.key -out device.csr -subj /CN=<이름>
+& $openssl pkey -in control.key -pubout -outform DER -out control.der
+(Get-FileHash control.der).Hash.ToLower()
+```
+
+`device.csr`과 지문, WireGuard 공개키를 관리자에게 주고 기기 인증서와 CA 인증서를 받아 같은 폴더에 복사한다(절차는 아래 "기기 승인"). `control.key`는 이 PC 밖으로 보내지 않는다. 설정의 `homes`에는 이 파일들의 Windows 경로를 적는다(JSON이라 `\\`로 쓴다).
+
 **다른 점**
 
 - 모든 명령은 관리자 창에서 실행한다. `connect`는 연결 뒤에도 끝나지 않고 터널을 유지한다. 끊을 때는 다른 관리자 창에서 `homevpn disconnect`를 쓴다.
 - 처음 연결할 때 Windows 방화벽이 homevpn의 네트워크 액세스를 허용할지 물을 수 있다. 서울 출구에는 허용이 필요 없다. 수신 규칙을 차단으로 바꾼 상태에서도 연결되는 것을 확인했다. "취소" 버튼을 누른 상태 자체는 확인하지 않았다.
+- 집 출구가 Linux와 다른 점은 네 가지다.
+  - 상대를 고른 뒤에는 제어 서버로 나가는 허용도 뺀다. 바깥으로 나갈 수 있는 곳은 고른 상대의 주소와 포트 하나다.
+  - 들어오는 연결은 허용하지 않는다. 이쪽이 먼저 보낸 곳의 응답만 받는다. 그래서 집 쪽 NAT가 목적지마다 포트를 바꾸면 Linux에서는 되는 연결이 Windows에서는 안 될 수 있다(BLOCKED로 끝난다).
+  - 이미 연결된 상태에서 다시 `connect`하면 거부하고 종료 코드 2로 끝난다. 지금 연결은 그대로다.
+  - 연결 프로세스가 끝나지 않으면 `disconnect`가 강제로 끝내지 않는다. 차단을 남기고 실패한다.
 - 다른 프로그램이나 스크립트로 homevpn의 출력을 받으면 한글이 깨질 수 있다(출력은 UTF-8). PowerShell에서는 먼저 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`을 실행한다.
 - 창을 닫거나 프로세스가 죽거나 재부팅하면 터널은 사라지고 차단은 남는다(`연결 프로세스 없음`). 다시 `connect`하거나 `disconnect`한다.
 - 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다.
@@ -535,7 +552,7 @@ sudo systemctl restart homevpn-gateway
 - `reach_check` 대상이 죽거나 막히면 출구가 정상이어도 BLOCKED가 된다. 클라우드 출구에서 `reach_check`를 비우면 게이트웨이 전달 고장 때 CONNECTED인데 통신이 안 될 수 있다(누수는 아님).
 - 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
 - 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
-- 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다. Windows에서는 쓸 수 없다.
+- 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
