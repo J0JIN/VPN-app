@@ -1,5 +1,6 @@
 ﻿# reach_check가 없는 옛 설정: connect는 시스템을 바꾸기 전에 거부하고, 연결 중이거나 차단된 상태에서도 status와 disconnect는 된다.
 . '\\vboxsvr\hvshare\common.ps1'
+$ErrorActionPreference = 'Stop'   # 판정 자체가 깨졌을 때 실패 0으로 끝나지 않게 한다
 $Good = "$Data\reach.json"
 $Old = "$Data\reach-old.json"
 $Bad = "$Data\reach-bad.json"
@@ -20,11 +21,13 @@ Check '1 옛 설정의 status: DISCONNECTED' ($code -eq 0 -and $output -match '"
 
 '== 2. 정상 연결, 연결 중 옛 설정'
 $env:HOMEVPN_CONFIG = $Good
+function Get-Log { "$(Get-Content "$Local\reach.txt" -Encoding utf8 -ErrorAction SilentlyContinue)" }   # 아직 비어 있어도 문자열이다
+Remove-Item "$Local\reach.txt" -ErrorAction SilentlyContinue
 $holder = Start-Process $Exe -ArgumentList connect, seoul -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\reach.txt"
 $null = $holder.Handle
-for ($i = 0; $i -lt 100 -and -not $holder.HasExited -and (Get-Content "$Local\reach.txt" -Raw -Encoding utf8) -notmatch 'CONNECTED'; $i++) { Start-Sleep -Milliseconds 200 }
-Note (Get-Content "$Local\reach.txt" -Raw -Encoding utf8)
-Check '2 전달 확인 뒤 CONNECTED' ((Get-Content "$Local\reach.txt" -Raw -Encoding utf8) -match '(?s)전달 확인.*seoul: CONNECTED')
+for ($i = 0; $i -lt 100 -and -not $holder.HasExited -and (Get-Log) -notmatch 'CONNECTED'; $i++) { Start-Sleep -Milliseconds 200 }
+Note (Get-Log)
+Check '2 전달 확인 뒤 CONNECTED' ((Get-Log) -match '(?s)전달 확인.*seoul: CONNECTED')
 Check '2 HTTP가 터널로 됨' (Test-Plain).http
 Invoke-HomeVpn $Old connect, seoul
 Check '2 옛 설정의 connect: 거부(종료 코드 2)' ($code -eq 2 -and $output -match 'reach_check가 없어')

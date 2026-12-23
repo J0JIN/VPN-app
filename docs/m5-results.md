@@ -204,7 +204,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
    - 차단 유지.
    - 그 뒤 `disconnect`로 기준과 같음.
 7. 차단표의 게이트웨이 허용(앱 ID 조건)이 커널 소켓인 WireGuardNT의 패킷에도 맞는지. 맞지 않으면 핸드셰이크 시간 초과로 드러난다.
-8. 터널을 거친 실제 전달 확인(출구 설정의 `reach_check`, 선택 항목). Windows도 같은 verify()를 지난다. 넣었을 때 "전달 확인" 로그 뒤 CONNECTED, 닿지 않는 주소면 BLOCKED, 빼면 "전달 확인 생략" 로그인지 본다.
+8. 터널을 거친 실제 전달 확인(출구 설정의 `reach_check`. 이 시험 때는 선택 항목이었고 2026-12-23에 필수가 됐다). Windows도 같은 verify()를 지난다. 넣었을 때 "전달 확인" 로그 뒤 CONNECTED, 닿지 않는 주소면 BLOCKED, 빼면 "전달 확인 생략" 로그인지 본다.
 9. 연결 중 재부팅
    - 터널은 없고 차단 유지.
    - `status`가 보호 상태를 맞게 보고.

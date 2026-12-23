@@ -77,7 +77,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | `dns` | 연결 중 `/etc/resolv.conf`에 쓸 DNS 서버 | IPv4 1개 이상. 터널 안으로 질의한다. 사설 대역은 게이트웨이가 막으므로 공용 DNS를 쓴다 |
 | `egress_check` | 송신 IP를 HTTP 본문으로 돌려주는 확인 서버 | `IPv4:포트`. 게이트웨이의 확인 엔드포인트(`10.66.0.1:8080`)나 공용 확인 서비스(아래 참고) |
 | `expected_egress_ip` | 확인 서버가 봐야 하는 송신 IP | 보통 게이트웨이 공인 IPv4 |
-| `reach_check` | 선택. 연결 전에 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(전달 확인, 아래) | `IPv4:포트`. 없으면 확인을 건너뛰고 `전달 확인 생략(reach_check 없음)`을 기록한다. **넣기를 권한다** |
+| `reach_check` | **필수.** 연결 전에 터널을 거쳐 TCP 연결을 맺어 볼 바깥 대상(전달 확인, 아래) | `IPv4:포트`. 기본값은 없다. 없으면 `connect`가 시스템을 바꾸기 전에 거부한다(종료 코드 2). `status`와 `disconnect`는 없어도 된다 |
 
 `homes.<이름>`(집 출구):
 
@@ -103,7 +103,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 
 | 방식 | 값 | 확인하는 것 | 확인하지 못하는 것과 제약 |
 |---|---|---|---|
-| 게이트웨이의 확인 엔드포인트 | `"10.66.0.1:8080"` | 연결한 게이트웨이(피어 인증으로 확인)가 아는 자기 송신 공인 IP가 `expected_egress_ip`와 같다. 다른 서버를 잘못 넣었거나 고정 IP가 바뀐 경우를 잡는다. 터널 안이라 구간 위조가 안 된다 | **내 트래픽이 실제로 전달되어 그 주소로 나가는지는 확인하지 못한다.** 게이트웨이의 전달이 고장 나면(`ip_forward` 꺼짐, forward 규칙) CONNECTED인데 통신이 안 될 수 있다. 이때도 평문으로 새지는 않는다(차단표) |
+| 게이트웨이의 확인 엔드포인트 | `"10.66.0.1:8080"` | 연결한 게이트웨이(피어 인증으로 확인)가 아는 자기 송신 공인 IP가 `expected_egress_ip`와 같다. 다른 서버를 잘못 넣었거나 고정 IP가 바뀐 경우를 잡는다. 터널 안이라 구간 위조가 안 된다 | **내 트래픽이 실제로 전달되어 그 주소로 나가는지는 확인하지 못한다.** 게이트웨이의 전달이 고장 나도(`ip_forward` 꺼짐, forward 규칙) 이 확인은 통과한다. 그래서 `reach_check`가 필수다 |
 | 공용 확인 서비스 | 예: `checkip.amazonaws.com`의 IPv4와 80 | 내 트래픽의 실제 출발지. 전달 고장도 잡는다 | 주소가 여럿이고 바뀐다(IPv4 하나만 넣을 수 있어 바뀌면 BLOCKED). 평문 HTTP라 게이트웨이와 서비스 사이에서 위조되면 틀린 출구를 CONNECTED로 볼 수 있다 |
 
 서울 서버의 확인 엔드포인트는 2026-12-22부터 8080(터널 안에서만)으로 가동 중이다. 실험망의 `lab-exit`는 이제 엔드포인트 역할(`lab/exit_servers.py fixed`)과 `reach_check`를 함께 쓴다.
@@ -114,8 +114,18 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 - 연결 거부(RST)는 통과로 보지 않는다. 시도마다 최대 2초, 마감까지 다시 한다.
 - 대상이 죽거나 막혀 있으면 BLOCKED가 된다. 의도한 동작이다(전달을 확인하지 못했다). 권장 대상은 애니캐스트로 운영되는 큰 공용 서비스의 443 포트다. 연결을 한 번 맺을 뿐이라 그 서비스에는 접속 기록 정도만 남는다. 기본값은 코드에 두지 않았다.
 - 연결 때 한 번만 한다. `status`는 다시 하지 않는다.
-- 실험망에서 게이트웨이의 `ip_forward`를 끄면 `reach_check` 없는 설정은 CONNECTED(실제로는 밖에 닿지 않음), 있는 설정은 BLOCKED(`전달 확인 실패`)였다(`make lab-exit-blocked`). 집 PC의 전달을 끊어도 진단 포트는 통과하지만 전달 확인이 잡아 BLOCKED가 됐다(`make lab-home-blocked`).
+- 실험망에서 게이트웨이의 `ip_forward`를 끄면 송신 IP 확인은 통과하지만 전달 확인이 잡아 BLOCKED(`전달 확인 실패`)가 된다(`make lab-exit-blocked`). 집 PC의 전달을 끊어도 진단 포트는 통과하지만 전달 확인이 잡아 BLOCKED가 됐다(`make lab-home-blocked`).
 - 오류 메시지는 키 값을 출력하지 않는다.
+
+**`reach_check`가 없는 옛 설정 바꾸기.** 전에는 클라우드 출구의 `reach_check`가 선택이었다. 지금은 없으면 `connect`가 아래처럼 거부하고 아무것도 바꾸지 않는다.
+
+```
+homevpn: exits.seoul.reach_check가 없어 연결하지 않음(지금의 연결과 차단은 그대로). 출구가 트래픽을 실제로 내보내는지 확인할 대상이 필요하다. 설정의 seoul에 "reach_check": "<늘 켜져 있는 바깥 서버의 IPv4>:443"을 넣고 다시 연결할 것(게이트웨이 자신의 주소는 안 됨)
+```
+
+1. 연결 중이거나 차단된 상태라면 옛 설정 그대로 `homevpn disconnect`를 해도 된다.
+2. 설정 파일의 `exits`에서 그 출구에 `"reach_check": "<바깥 대상 IPv4>:443"`을 더한다. 바로 앞 항목 뒤에 쉼표를 잊지 않는다.
+3. `homevpn connect <출구 이름>`을 다시 한다. 로그에 `전달 확인`이 나오고 CONNECTED가 되면 끝이다.
 
 ## 명령
 
@@ -135,14 +145,14 @@ homevpn: 사용법: homevpn connect <출구 이름> [--path direct] | status [--
 
 ### `homevpn connect <출구 이름>`(클라우드 출구)
 
-설정의 `exits`에서 그 이름을 찾아 연결한다. 순서는 다음과 같다.
+설정의 `exits`에서 그 이름을 찾아 연결한다. 그 출구에 `reach_check`가 없으면 여기서 거부한다. 순서는 다음과 같다.
 
 1. `state_dir/state.json`에 CONNECTING을 먼저 쓴다.
 2. 차단표: nft `table inet homevpn`. 출력과 전달 모두 기본 차단. 허용은 루프백, `hv0`의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP뿐이다.
 3. 터널: 커널 WireGuard 인터페이스 `hv0`(fwmark 18518, keepalive 25초, 허용 대역 0.0.0.0/0).
 4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
 5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 처음 한 번만 저장하고, 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
-6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지 → 전달 확인(`reach_check`가 있을 때). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
+6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지 → 전달 확인(`reach_check`). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
 
 성공했을 때 표준 오류(실험망에서 실제 관측):
 
@@ -156,7 +166,7 @@ homevpn: 송신 IP 확인
 homevpn: seoul: CONNECTED
 ```
 
-위는 `reach_check`를 넣기 전의 관측이다. 지금 코드는 `송신 IP 확인` 다음 줄에 `전달 확인` 또는 `전달 확인 생략(reach_check 없음)`을 출력한다(코드로 확인).
+위는 `reach_check`를 넣기 전의 관측이다. 지금 코드는 `송신 IP 확인` 다음 줄에 `전달 확인`을 출력한다.
 
 | 종료 코드 | 뜻 |
 |---|---|
@@ -568,7 +578,7 @@ sudo python3 /opt/homevpn-control/revoke_device.py <기기 이름>
 - 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
 - 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
-- `reach_check` 대상이 죽거나 막히면 출구가 정상이어도 BLOCKED가 된다. 클라우드 출구에서 `reach_check`를 비우면 게이트웨이 전달 고장 때 CONNECTED인데 통신이 안 될 수 있다(누수는 아님).
+- `reach_check` 대상이 죽거나 막히면 출구가 정상이어도 BLOCKED가 된다.
 - 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
 - 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
 - 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다.
