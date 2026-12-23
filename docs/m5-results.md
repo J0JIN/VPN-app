@@ -361,7 +361,7 @@ rtc-ice, rtc-stun, rtc-shared, rustls(ring), bytes, sansio를 Windows 대상에 
 | 도중 disconnect, 연결 뒤 disconnect | 경로, DNS, 어댑터, 필터가 기준과 같음 |
 | 서울 차단이 남은 상태에서 집으로 연결 | 서울 게이트웨이 허용이 넘어오지 않음(상태 파일만 지운 경우 포함) |
 | 강제 종료 | 약 1.1초 안에 허용이 사라지고 차단은 남음. 해제 없이 다시 연결됨 |
-| Ctrl+C | 신호 뒤 3.3초에 정리하고 BLOCKED |
+| Ctrl+C | 신호 뒤 3.3초, 4.2초에 정리하고 BLOCKED(2회) |
 | 창 닫기 | 스스로 정리하고 끝난 회차와, 5초 제한에 걸려 Windows가 끝낸 회차가 모두 있었다. 두 경우 모두 허용은 사라지고 차단은 남고 `status`는 BLOCKED |
 | 연결 중 경로가 끊김, NIC가 꺼짐 | 약 30초에 BLOCKED. 그동안 평문 0 |
 | NIC가 둘 | 소켓마다 자기 NIC와 자기 주소로만 나감. 쓰던 NIC를 끄면 다른 NIC로 옮기지 않고 BLOCKED. `disconnect` 뒤에는 둘째 NIC로 인터넷이 됨 |
