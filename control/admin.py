@@ -9,8 +9,10 @@
   register NAME ROLE 인증서 WG_PUBKEY             서버에서. --dir의 ca.pem으로 인증서를 확인하고 지문을 등록한다
   sign-server CSR --server-name 주소 --out 인증서  CA 키가 있는 곳에서 서버 인증서(CN=control)를 서명한다
   pair     CLIENT HOME
+  unpair   CLIENT HOME          기기는 두고 쌍의 승인만 취소한다. 활성 세션을 끝내고 취소 시각(epoch 초)을 출력한다
   revoke   NAME                 새 세션 발급을 멈추고 활성 세션을 끝낸다. 폐기 시각(epoch 초)을 출력한다
-  list | stats                  stats는 DB의 세션 수만 보인다. 거부 수는 서버 메모리에 있어 서버의 /stats로 본다
+           서울 서버에서는 게이트웨이의 피어까지 지우는 scripts/revoke_device.py를 쓴다
+  list | pairs | stats          pairs는 쌍의 승인·취소 이력(approved_at이 null이면 시각을 모름). stats는 DB의 세션 수만 보인다. 거부 수는 서버 메모리에 있어 서버의 /stats로 본다
 
 init은 openssl 3.0 이상(-noenc)이 필요하다. sign, sign-server, register는 1.1.1에서도 된다(Windows의 Git 동봉 openssl).
 CSR의 주체는 CN=<이름>이어야 한다. 서명은 CSR의 주체가 CA가 정한 이름과 같을 때만 하고, 확장은 CA가 정한 것만 넣는다.
@@ -160,8 +162,12 @@ def main():
     pair = commands.add_parser("pair")
     pair.add_argument("client")
     pair.add_argument("home")
+    unpair = commands.add_parser("unpair")
+    unpair.add_argument("client")
+    unpair.add_argument("home")
     commands.add_parser("revoke").add_argument("name")
     commands.add_parser("list")
+    commands.add_parser("pairs")
     commands.add_parser("stats")
     args = parser.parse_args()
 
@@ -205,10 +211,14 @@ def run(args):
     elif args.command == "pair":
         store.approve_pair(args.client, args.home)
         print(f"쌍 승인: {args.client} ↔ {args.home}")
+    elif args.command == "unpair":
+        print(f"{store.revoke_pair(args.client, args.home):.6f}")
     elif args.command == "revoke":
         print(f"{store.revoke_device(args.name):.6f}")
     elif args.command == "list":
         print(json.dumps(store.devices(), ensure_ascii=False, indent=1))
+    elif args.command == "pairs":
+        print(json.dumps(store.pairs(), ensure_ascii=False, indent=1))
     else:
         print(json.dumps(store.stats(), ensure_ascii=False))
 

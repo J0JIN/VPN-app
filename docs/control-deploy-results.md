@@ -26,7 +26,7 @@
 
 ```bash
 # 개발 PC에서: 필요한 파일만 서버의 새 임시 디렉터리로 보내고 설치 스크립트를 돌린다. 종료 코드는 설치 스크립트의 것
-tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft scripts/homevpn-control.service |
+tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft scripts/homevpn-control.service scripts/revoke_device.py |
   ssh <서버> 'source=$(mktemp -d) && tar xf - -C "$source" && (cd "$source" && sudo bash scripts/install-control.sh); status=$?; rm -rf "$source"; exit $status'
 # 처음 한 번만: 위 명령의 install-control.sh 뒤에 --init <서버 공인 IP>. 데이터가 이미 있으면 스크립트가 거부한다
 ```
@@ -71,7 +71,7 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 | 5. 세션 만료와 장애 때 유지 시간 | 사용자 결정: 폐기 확인 주기 2초, 제어 서버에 닿지 않을 때 유지 60초. 이 둘은 Home Agent의 동작이다(m2-home-direct). 서버는 세션 만료 600초(기본값)를 그대로 둔다. 2초 주기는 서버의 기기별 빈도 제한(10초에 100회) 안이다. 기기 하나가 분당 30회, 같은 NAT 뒤의 기기 둘이면 분당 60회라 nft 한도(분당 120회) 안이다. 서버는 `peer_status` 성공을 로그에 남기지 않는다(m2-home-direct가 넣음) |
 | 6. Rust 클라이언트 호환 | m2-home-direct가 rustls 0.23.49로 확인했다(그쪽 결과). 이 PR에서는 Python 클라이언트(`control/client.py`)로만 인터넷 경유를 확인했다 |
 | 7. 로그 보관과 DB 백업 | 로그는 journald다. 보관 기간은 정하지 않았다(호스트 전역 설정). 로그에는 IP 주소가 없다(검증 뒤 30분 로그에서 IPv4 형식 0줄). DB 백업은 자동화하지 않았다. 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업: `sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/homevpn-control/control.db').backup(sqlite3.connect('/var/lib/homevpn-control/backup.db'))"` 뒤 서버 밖으로 옮긴다. DB에는 활성 세션 동안 후보 주소가 있다 |
-| 8. 쌍 승인 해제 | 명령이 없다. 지금은 기기 폐기로 끊는다. 제안: `admin unpair CLIENT HOME`. `pairs`에서 지우고, 그 쌍의 활성 세션에 `ended_at`을 적고 후보를 지운다(`revoke_device`와 같은 트랜잭션 모양). 이 PR에서는 만들지 않았다 |
+| 8. 쌍 승인 해제 | 이 배포 때는 명령이 없었다. 2026-12-23에 `admin unpair CLIENT HOME`을 만들었다([porting-manual.md](porting-manual.md) 9장). 서울 서버에는 아직 반영하지 않았다 |
 
 ## 연결 제한
 
@@ -143,7 +143,7 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 - 서울 출구 터널에 연결된 기기는 이 제어 서버에 닿지 못한다. 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막는다(차단 대역). 출구 연결과 집 직접 연결을 동시에 쓰지 않는 지금 설계에서는 문제가 없지만, 바뀌면 다시 본다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 동시에 몰리는 정상 요청이 많아지면 SYN 재전송이 생길 수 있다(관측하지 않음).
 - 시험 기기 7대는 모두 폐기했다. 폐기한 기기의 행은 DB에 남아 그 이름은 다시 쓸 수 없다.
-- 쌍 승인 해제 명령과 DB 자동 백업은 만들지 않았다(위 표).
+- DB 자동 백업은 만들지 않았다(위 표).
 - `approve`는 root로 서비스 계정 소유 디렉터리의 SQLite를 다룬다. 서비스가 먼저 탈취된 경우 root 권한의 쓰기에 영향을 줄 여지가 있다(추정, 재현하지 않음). 서명(서버 밖)과 등록(서버, 서비스 계정)을 나눈 절차([ca-offline.md](ca-offline.md))만 쓰면 없어진다. 실서버를 그 절차로 옮기는 일은 끝나지 않았다.
 - `nftables.service`를 켜거나 다시 읽게 하면 `/etc/nftables.conf`의 `flush ruleset`이 모든 표를 지운다. 제어 서버 유닛은 `PartOf`·`ReloadPropagatedFrom`으로 같이 다시 시작하거나 다시 읽어 연결 제한을 되건다. 게이트웨이 유닛은 다시 시작만 따라간다(`PartOf`). 다시 읽기를 따라가지 않으므로, 그때는 `systemctl restart homevpn-gateway`로 되살린다.
 
