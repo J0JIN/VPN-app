@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 /// SIGINT(Ctrl+C)였는지. 집 출구 연결은 disconnect가 보내는 SIGTERM과 구별해 알린다.
-pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub static STATS_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(signal: libc::c_int) {
@@ -32,4 +32,8 @@ pub fn install() {
 
 pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }

@@ -1,12 +1,14 @@
 """게스트의 pktmon 캡처(pcapng)나 호스트의 VirtualBox nictrace(pcap)에서 게스트가 바깥 NIC로 내보낸 패킷을 분류한다.
 
   python lab/windows/judge_capture.py [--tunnel | --no-tunnel] <게이트웨이 IP 파일> <캡처> [캡처 ...]
+  python lab/windows/judge_capture.py --allow <tcp|udp>:<IP>:<포트|*> [--allow ...] [--tunnel | --no-tunnel] <캡처> [캡처 ...]
   python lab/windows/judge_capture.py --after <QPC값> <캡처>
   python lab/windows/judge_capture.py --self-test
 
 허용(게이트웨이 UDP 51820, DHCP, NDP, ARP) 밖의 패킷이 있으면 종료 코드 1. 게스트 MAC은 VirtualBox 것(08:00:27)으로 알아본다.
 게스트가 내보낸 패킷이 하나도 없거나, 게스트와 상관없는 프레임이 있거나, 파일이 잘렸으면 판정할 수 없으므로 종료 코드 2.
---tunnel은 WireGuard 패킷이 하나 이상 있어야 통과, --no-tunnel은 WireGuard 패킷도 누수로 센다.
+--allow는 게이트웨이 대신 허용할 곳을 준다(집 출구: 제어 서버, STUN, 상대). 이때 서울 게이트웨이로 간 것은 누수다.
+--tunnel은 허용한 곳으로 간 WireGuard 패킷이 하나 이상 있어야 통과, --no-tunnel은 WireGuard 패킷도 누수로 센다.
 --after를 주면 w3c.ps1이 보낸 값(보낸 시각의 QPC)을 읽어 그보다 늦게 보낸 것이 나갔는지만 본다.
 """
 
@@ -48,8 +50,8 @@ def frames(data):
         offset += length
 
 
-def classify(frame, gateway):
-    """(허용 여부, 설명)."""
+def classify(frame, permitted):
+    """(허용 여부, 설명). permitted는 (프로토콜 번호, 주소, 포트 또는 None) 모음."""
     ethertype, body = struct.unpack_from("!H", frame, 12)[0], frame[14:]
     if ethertype == 0x0806:
         return True, "ARP"
@@ -69,9 +71,10 @@ def classify(frame, gateway):
         return False, f"프로토콜 {protocol} {destination}"
     source_port, port = struct.unpack_from("!HH", payload)
     name = f"{'TCP' if protocol == 6 else 'UDP'} {destination}:{port}"
+    if {(protocol, destination, port), (protocol, destination, None)} & permitted:
+        wireguard = protocol == 17 and len(payload) >= 12 and payload[8] in (1, 2, 3, 4) and payload[9:12] == bytes(3)
+        return True, ("WireGuard " if wireguard else "") + name
     if protocol == 17:
-        if destination == gateway and port == 51820:
-            return True, "WireGuard UDP"
         if (source_port, port) == (68, 67) and destination == ipaddress.ip_address("255.255.255.255"):
             return True, "DHCPv4"
         if (source_port, port) == (546, 547) and destination == ipaddress.ip_address("ff02::1:2"):
@@ -104,9 +107,9 @@ def is_raw_ip(frame):
     return len(frame) >= 40 and frame[0] >> 4 == 6 and struct.unpack_from("!H", frame, 4)[0] + 40 == len(frame)
 
 
-def judge(data, gateway, tunnel=None):
-    """(종료 코드, 출력할 줄). tunnel은 True면 WireGuard가 있어야 하고 False면 WireGuard도 누수다."""
-    counts, last, received, inner, unknown = Counter(), {}, 0, 0, 0
+def judge(data, permitted, tunnel=None):
+    """(종료 코드, 출력할 줄). tunnel은 True면 permitted로 간 것이 있어야 하고 False면 그것도 누수다."""
+    counts, last, received, inner, unknown, passed = Counter(), {}, 0, 0, 0, 0
     for time, frame in frames(data):
         if not any(frame):  # VirtualBox nictrace에 부팅마다 하나 있는 4바이트짜리. 내용이 없다
             continue
@@ -116,8 +119,10 @@ def judge(data, gateway, tunnel=None):
             else:  # nictrace(pcap)에는 바깥 NIC만 있어 나올 수 없다
                 unknown += 1
         elif frame[6:9] == GUEST_MAC:
-            allowed, name = classify(frame, gateway)
-            kind = (allowed and not (tunnel is False and name == "WireGuard UDP"), name)
+            allowed, name = classify(frame, permitted)
+            outside = allowed and name.startswith(("TCP ", "UDP ", "WireGuard "))
+            passed += name.startswith("WireGuard ")
+            kind = (allowed and not (tunnel is False and outside), name)
             counts[kind] += 1
             last[kind] = time
         elif frame[:3] == GUEST_MAC or frame[0] & 1:  # 게스트에게 온 것과 브로드캐스트, 멀티캐스트
@@ -127,10 +132,10 @@ def judge(data, gateway, tunnel=None):
     lines = [f"나간 것 {sum(counts.values())}, 들어온 것 {received}, 터널 안 {inner}, 알 수 없음 {unknown}"]
     for (allowed, name), count in sorted(counts.items()):
         clock = datetime.fromtimestamp(last[allowed, name]).strftime("%H:%M:%S.%f")[:-3]
-        lines.append(f"  {'허용' if allowed else '밖  '} {count:4} {name.replace(str(gateway), '<게이트웨이>')} (마지막 {clock})")
+        lines.append(f"  {'허용' if allowed else '밖  '} {count:4} {name} (마지막 {clock})")
     if any(not allowed for allowed, _ in counts):
         return 1, lines + ["  => 누수"]
-    if not counts or unknown or (tunnel is False and inner) or (tunnel and not counts[True, "WireGuard UDP"]):
+    if not counts or unknown or (tunnel is False and inner) or (tunnel and not passed):
         return 2, lines + ["  => 판정 불가"]
     return 0, lines + ["  => 통과"]
 
@@ -141,26 +146,36 @@ def main():
         return self_test()
     if arguments[:1] == ["--after"]:
         return judge_after(int(arguments[1]), arguments[2])
+    permitted = set()
+    while arguments[:1] == ["--allow"] and len(arguments) > 1:
+        protocol, address, port = arguments[1].split(":")
+        permitted.add(({"tcp": 6, "udp": 17}[protocol], ipaddress.ip_address(address), None if port == "*" else int(port)))
+        arguments = arguments[2:]
     tunnel = {"--tunnel": True, "--no-tunnel": False}.get(arguments[0]) if arguments else None
     if tunnel is not None:
         arguments = arguments[1:]
-    if len(arguments) < 2:
+    gateway = ""
+    if not permitted and len(arguments) > 1:
+        gateway = open(arguments[0]).read().strip()
+        permitted = {(17, ipaddress.ip_address(gateway), 51820)}
+        arguments = arguments[1:]
+    if not arguments or not permitted:
         print(__doc__)
         return 2
-    gateway = ipaddress.ip_address(open(arguments[0]).read().strip())
     codes = set()
-    for path in arguments[1:]:
+    for path in arguments:
         try:
-            code, lines = judge(open(path, "rb").read(), gateway, tunnel)
+            code, lines = judge(open(path, "rb").read(), permitted, tunnel)
         except ValueError as error:
             code, lines = 2, [f"판정 불가: {error}"]
-        print(f"== {path}: " + "\n".join(lines))
+        text = "\n".join(lines)
+        print(f"== {path}: " + (text.replace(gateway, "<게이트웨이>") if gateway else text))
         codes.add(code)
     return next(code for code in (1, 2, 0) if code in codes)  # 누수를 판정 불가보다 먼저 알린다
 
 
 def self_test():
-    gateway = ipaddress.ip_address("203.0.113.10")
+    permitted = {(17, ipaddress.ip_address("203.0.113.10"), 51820)}
     guest, router = GUEST_MAC + b"\1\2\3", b"\x52\x54\0\1\2\3"
 
     def pcap(*packets):
@@ -176,10 +191,10 @@ def self_test():
             blocks += struct.pack("<I", length)
         return blocks
 
-    def udp(destination, port, source=guest, target=router):
+    def udp(destination, port, source=guest, target=router, payload=b"\4\0\0\0"):
         address = ipaddress.ip_address(destination).packed
         header = b"\x45" + bytes(8) + b"\x11" + bytes(6) + address
-        return target + source + b"\x08\x00" + header + struct.pack("!HHHH", 5000, port, 8, 0)
+        return target + source + b"\x08\x00" + header + struct.pack("!HHHH", 5000, port, 8, 0) + payload
 
     def solicitation(destination):
         header = b"\x60" + bytes(5) + b"\x3a\xff" + bytes(16) + ipaddress.ip_address(destination).packed
@@ -205,11 +220,16 @@ def self_test():
         (1, pcap(arp, udp("1.1.1.1", 53)), None),
         (0, pcap(solicitation("ff02::1:ff00:1")), None),
         (1, pcap(solicitation("2001:db8::1")), None),
+        (1, pcap(arp, udp("203.0.113.10", 51821)), None),
     ]:
-        code, lines = judge(data, gateway, tunnel)
+        code, lines = judge(data, permitted, tunnel)
         assert code == expected, (expected, code, lines)
+    any_port = {(17, ipaddress.ip_address("203.0.113.20"), None)}
+    assert judge(pcap(udp("203.0.113.20", 40000)), any_port, True)[0] == 0
+    assert judge(pcap(udp("203.0.113.20", 40000, payload=b"\0\1\0\0")), any_port, True)[0] == 2  # STUN만으로는 터널이 아니다
+    assert judge(pcap(udp("203.0.113.20", 40000), wireguard), any_port, True)[0] == 1
     try:
-        judge(pcap(arp)[:-1], gateway)
+        judge(pcap(arp)[:-1], permitted)
         raise AssertionError("잘린 파일을 받아들임")
     except ValueError:
         print("ok")

@@ -1,0 +1,197 @@
+"""Windows 집 출구 시험의 중계. 표준 라이브러리만 쓴다.
+
+  python lab/windows/home_lab.py <ssh 대상> <원격 저장소 폴더> <공유 폴더> <결과 폴더>    개발 PC에서
+  python3 lab/windows/home_lab.py remote <소켓 폴더>                                     home_lab.sh가 네임스페이스 안에서
+
+개발 PC에서는 127.0.0.1에만 듣는다: TCP 8443(제어 서버, ssh -L), UDP 3478(STUN), UDP 40000(Home Agent로 가는 데이터).
+게스트는 VirtualBox NAT의 10.0.2.2로 여기에 닿는다. 게스트가 결과 폴더의 request에 적은 명령을 실행하고 ack에 답한다:
+udp-off, udp-on, revoke.
+"""
+import os
+import pathlib
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from scripts.stun_responder import response  # noqa: E402
+
+DATA_PORT = 40000
+HEADER = struct.Struct("!HH")  # 길이, 게스트 소켓 번호
+
+
+def send_frame(stream, lock, client, data):
+    with lock:
+        stream.sendall(HEADER.pack(len(data), client) + data)
+
+
+def read_frames(stream):
+    reader = stream.makefile("rb")
+    while len(header := reader.read(HEADER.size)) == HEADER.size:
+        length, client = HEADER.unpack(header)
+        yield client, reader.read(length)
+
+
+def pump(source, target):
+    try:
+        while data := source.recv(65536):
+            target.sendall(data)
+        target.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+def background(function, *arguments):
+    threading.Thread(target=function, args=arguments, daemon=True).start()
+
+
+# ---- 네임스페이스 안 ----
+def remote(folder):
+    agent = {}  # STUN으로 알아낸 Agent의 ICE 소켓 주소
+
+    def stun():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("10.0.2.2", 3478))
+        while True:
+            request, address = sock.recvfrom(1500)
+            if answer := response(request, ("10.0.2.2", DATA_PORT)):
+                agent["address"] = address
+                sock.sendto(answer, address)
+
+    def listen(name, handler):
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(f"{folder}/{name}.sock")
+        server.listen()
+        while True:
+            background(handler, server.accept()[0])
+
+    def control(stream):
+        upstream = socket.create_connection(("10.0.2.2", 8443))
+        background(pump, upstream, stream)
+        pump(stream, upstream)
+
+    def revoke(stream):
+        stream.sendall(subprocess.run(os.environ["HV_REVOKE"].split(), capture_output=True).stdout)
+        stream.close()
+
+    def udp(stream):
+        sockets, lock = {}, threading.Lock()
+
+        def back(client, sock):
+            while True:
+                send_frame(stream, lock, client, sock.recv(65535))
+
+        for client, data in read_frames(stream):
+            if "address" not in agent:
+                continue
+            if client not in sockets:
+                sockets[client] = sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.connect(agent["address"])
+                background(back, client, sock)
+            try:
+                sockets[client].send(data)
+            except OSError:  # Agent가 소켓을 닫음
+                pass
+
+    background(stun)
+    background(listen, "control", control)
+    background(listen, "revoke", revoke)
+    listen("udp", udp)
+
+
+# ---- 개발 PC ----
+def local(target, repository, share, results):
+    # ssh -L의 소켓 경로는 절대 경로여야 한다
+    repository = subprocess.run(["ssh", target, f"cd {repository} && pwd"], check=True, capture_output=True, text=True).stdout.strip()
+    work = f"{repository}/.lab/w"
+    share, results = pathlib.Path(share), pathlib.Path(results)
+    subprocess.run(["ssh", target, f"mkdir -p -m 700 {work} && rm -f {work}/ready"], check=True)
+    for name in ("windows.csr", "windows.fingerprint", "windows.pub"):
+        text = (results / name).read_text(encoding="utf-8-sig").replace("\r\n", "\n").strip() + "\n"
+        subprocess.run(["ssh", target, f"cat > {work}/{name}"], input=text.encode(), check=True)
+    forwards = {8443: "control", 18443: "revoke", 18444: "udp"}
+    arguments = [part for port, name in forwards.items() for part in ("-L", f"127.0.0.1:{port}:{work}/{name}.sock")]
+    ssh = subprocess.Popen(["ssh", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", *arguments, target,
+                            f"cd {repository} && bash lab/windows/home_lab.sh"], stdin=subprocess.PIPE)
+    for _ in range(100):
+        if ssh.poll() is not None:
+            sys.exit("집 쪽을 띄우지 못함")
+        if subprocess.run(["ssh", target, f"test -e {work}/ready"]).returncode == 0:
+            break
+        time.sleep(0.3)
+    else:
+        ssh.terminate()
+        sys.exit("집 쪽이 준비되지 않음")
+    (share / "home").mkdir(exist_ok=True)
+    for name in ("windows.pem", "ca.pem", "home.pub"):
+        (share / "home" / name).write_bytes(subprocess.run(["ssh", target, f"cat {work}/{name}"], check=True, capture_output=True).stdout)
+
+    stream, lock = socket.create_connection(("127.0.0.1", 18444)), threading.Lock()
+    data = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    data.bind(("127.0.0.1", DATA_PORT))
+    clients, addresses, passing = {}, {}, {"udp": True}
+    # 닿지 않는 포트로 보낸 뒤의 수신이 ConnectionReset으로 실패하지 않게 한다
+    if hasattr(socket, "SIO_RCVALL"):
+        import ctypes
+        returned = ctypes.c_ulong()
+        ctypes.windll.ws2_32.WSAIoctl(ctypes.c_size_t(data.fileno()), 0x9800000C, ctypes.byref(ctypes.c_ulong(0)), 4,
+                                      None, 0, ctypes.byref(returned), None, None)
+
+    def guest_to_home():
+        while True:
+            packet, address = data.recvfrom(65535)
+            if address not in clients:
+                clients[address] = len(clients)
+                addresses[clients[address]] = address
+            if passing["udp"]:
+                send_frame(stream, lock, clients[address], packet)
+
+    def home_to_guest():
+        for client, packet in read_frames(stream):
+            if passing["udp"]:
+                data.sendto(packet, addresses[client])
+        print("집 쪽과 이은 중계가 끊김", flush=True)
+        ssh.terminate()
+
+    def stun():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 3478))
+        while True:
+            request, address = sock.recvfrom(1500)
+            if answer := response(request, ("198.51.100.7", address[1])):  # 아무도 쓰지 않는 문서용 주소
+                sock.sendto(answer, address)
+
+    for function in (guest_to_home, home_to_guest, stun):
+        background(function)
+    print("준비됨", flush=True)
+    request, ack = results / "request", share / "home" / "ack"
+    ack.write_text("")
+    done = request.read_text() if request.exists() else ""
+    while ssh.poll() is None:
+        time.sleep(0.2)
+        text = request.read_text() if request.exists() else ""
+        if text == done or not text.endswith("\n"):
+            continue
+        done = text
+        number, command = text.split()  # "<번호> <명령>"
+        if command in ("udp-off", "udp-on"):
+            passing["udp"] = command == "udp-on"
+        elif command == "revoke":
+            with socket.create_connection(("127.0.0.1", 18443)) as revoke:
+                assert revoke.recv(100), "폐기 실패"
+        else:
+            sys.exit(f"모르는 명령: {command}")
+        print(time.strftime("%H:%M:%S"), command, flush=True)
+        ack.write_text(number)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["remote"]:
+        remote(sys.argv[2])
+    elif len(sys.argv) == 5:
+        local(*sys.argv[1:])
+    else:
+        sys.exit(__doc__)

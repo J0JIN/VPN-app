@@ -43,6 +43,8 @@ pub struct Session {
 }
 
 /// `GET /peers/<이름>`: 쌍이 승인돼 있을 때의 응답. 세션을 만들지 않는다.
+/// Home Agent만 쓴다.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PeerStatus {
     pub peer_wg_pubkey: String,
@@ -60,8 +62,8 @@ pub struct Offer {
 pub struct ControlClient {
     address: SocketAddrV4,
     config: Arc<ClientConfig>,
-    /// 클라이언트의 차단표 아래에서는 표시된 소켓만 제어 서버에 닿는다.
-    mark: Option<u32>,
+    /// 클라이언트의 차단표 아래에서는 터널 밖으로 보내는 소켓만 제어 서버에 닿는다.
+    outside_tunnel: bool,
 }
 
 fn unreachable(context: &str) -> impl Fn(std::io::Error) -> ControlError + '_ {
@@ -102,13 +104,13 @@ impl ControlClient {
         Ok(Self {
             address,
             config: Arc::new(config),
-            mark: None,
+            outside_tunnel: false,
         })
     }
 
-    pub fn with_mark(self, mark: u32) -> Self {
+    pub fn outside_tunnel(self) -> Self {
         Self {
-            mark: Some(mark),
+            outside_tunnel: true,
             ..self
         }
     }
@@ -122,9 +124,10 @@ impl ControlClient {
         let server_name = ServerName::IpAddress((*self.address.ip()).into());
         let connection = ClientConnection::new(self.config.clone(), server_name)
             .map_err(|error| ControlError::Unreachable(format!("TLS 시작 실패: {error}")))?;
-        let socket = match self.mark {
-            Some(mark) => crate::net::tcp_connect_marked(self.address, TIMEOUT, mark),
-            None => TcpStream::connect_timeout(&self.address.into(), TIMEOUT),
+        let socket = if self.outside_tunnel {
+            crate::net::tcp_connect_outside_tunnel(self.address, TIMEOUT)
+        } else {
+            TcpStream::connect_timeout(&self.address.into(), TIMEOUT)
         }
         .map_err(unreachable("연결 실패"))?;
         socket
@@ -165,6 +168,7 @@ impl ControlClient {
             .map_err(|_| ControlError::Unreachable("세션 응답 형식이 다름".into()))
     }
 
+    #[cfg(target_os = "linux")]
     pub fn peer_status(&self, peer: &str) -> Result<PeerStatus, ControlError> {
         let value = self.request("GET", &format!("/peers/{peer}"), None)?;
         serde_json::from_value(value)

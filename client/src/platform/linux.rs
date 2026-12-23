@@ -2,12 +2,13 @@
 
 use crate::config::Exit;
 use crate::plan::{
-    self, FWMARK, INTERFACE, NFT_TABLE, RULE_PRIORITY_GATEWAY, RULE_PRIORITY_SUPPRESS,
+    self, Destination, FWMARK, INTERFACE, NFT_TABLE, RULE_PRIORITY_GATEWAY, RULE_PRIORITY_SUPPRESS,
     RULE_PRIORITY_TUNNEL,
 };
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -75,8 +76,33 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
     apply_killswitch_rules(&plan::killswitch_ruleset(exit))
 }
 
-pub fn apply_killswitch_rules(ruleset: &str) -> Result<(), String> {
+fn apply_killswitch_rules(ruleset: &str) -> Result<(), String> {
     run("nft", &["-f", "-"], Some(ruleset)).map(drop)
+}
+
+/// 표시를 단 소켓이 destinations로만 나가는 차단표로 바꾼다.
+pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
+    let conditions: Vec<String> = destinations.iter().flat_map(nft_conditions).collect();
+    apply_killswitch_rules(&plan::killswitch_ruleset_marked(&conditions))
+}
+
+fn nft_conditions(destination: &Destination) -> Vec<String> {
+    match destination {
+        Destination::Tcp(address) => vec![format!(
+            "ip daddr {} tcp dport {}",
+            address.ip(),
+            address.port()
+        )],
+        Destination::Udp(address) => vec![format!(
+            "ip daddr {} udp dport {}",
+            address.ip(),
+            address.port()
+        )],
+        Destination::UdpHosts(addresses) => addresses
+            .iter()
+            .map(|address| format!("ip daddr {address} meta l4proto udp"))
+            .collect(),
+    }
 }
 
 /// 재부팅이나 외부의 `nft flush ruleset`으로 표가 사라졌을 수 있어 보고 전에 실제로 확인한다.
@@ -221,9 +247,29 @@ pub fn handshake_done(exit: &Exit) -> Result<bool, String> {
         .any(|peer| peer.public_key == exit.public_key && !peer.last_handshake_time.is_zero()))
 }
 
-/// ICE host 후보를 고를 때 쓰는 IPv4 주소 목록(`ip -o -4 addr show up`).
-pub fn ip_addresses() -> Result<String, String> {
-    run("ip", &["-o", "-4", "addr", "show", "up"], None)
+/// ICE host 후보로 쓸 이 기기의 IPv4 주소.
+pub fn host_addresses(excluded_interfaces: &[&str]) -> Result<Vec<Ipv4Addr>, String> {
+    let output = run("ip", &["-o", "-4", "addr", "show", "up"], None)?;
+    Ok(parse_host_addresses(&output, excluded_interfaces))
+}
+
+/// `ip -o -4 addr show up`에서 ICE host 후보로 쓸 주소를 고른다.
+/// 루프백, 호스트 범위 주소, 터널 인터페이스(제외 목록)는 뺀다. 터널 주소가 후보로 올라가면 안 된다(M0에서 관측).
+fn parse_host_addresses(ip_output: &str, excluded_interfaces: &[&str]) -> Vec<Ipv4Addr> {
+    ip_output
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let interface = fields.get(1)?.split('@').next()?;
+            let address = fields.get(3)?.split('/').next()?.parse::<Ipv4Addr>().ok()?;
+            let scope_host = fields
+                .windows(2)
+                .any(|pair| pair[0] == "scope" && pair[1] == "host");
+            let excluded = interface == "lo" || excluded_interfaces.contains(&interface);
+            (fields.get(2) == Some(&"inet") && !scope_host && !excluded && !address.is_loopback())
+                .then_some(address)
+        })
+        .collect()
 }
 
 pub fn ping(address: Ipv4Addr) -> bool {
@@ -235,18 +281,15 @@ pub fn ping(address: Ipv4Addr) -> bool {
     .is_ok()
 }
 
-// Home Agent는 확인 서버 주소를 직접 받는다. 공용 구현은 egress.rs에 있다.
-pub use crate::egress::egress_ip_at;
-
 /// 소켓에 표시(FWMARK)를 단다. 표시된 소켓은 터널 경로표를 거치지 않고 차단표의 허용 목록으로만 나간다.
-pub fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> Result<(), String> {
+fn set_socket_mark(fd: RawFd) -> Result<(), String> {
     // SAFETY: fd는 호출자가 가진 열린 소켓이고, 값은 길이를 맞춘 u32다.
     let result = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_MARK,
-            (&mark as *const u32).cast(),
+            (&FWMARK as *const u32).cast(),
             std::mem::size_of::<u32>() as libc::socklen_t,
         )
     };
@@ -260,11 +303,57 @@ pub fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> Result<(), String> 
     }
 }
 
+/// ICE 소켓을 터널 밖으로만 내보낸다. 주소는 이미 바인드돼 있어 쓰지 않는다(Windows는 주소로 NIC를 고른다).
+pub fn keep_outside_tunnel(socket: &UdpSocket, _address: Ipv4Addr) -> Result<(), String> {
+    set_socket_mark(socket.as_raw_fd())
+}
+
+pub fn bind_udp(address: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind((address, 0))
+}
+
+pub type RawSocket = RawFd;
+
+pub fn raw_socket(socket: &UdpSocket) -> RawSocket {
+    socket.as_raw_fd()
+}
+
+/// 소켓마다 읽을 것이 있는지. 신호에 깨면 모두 false다.
+pub fn readable(fds: &[RawSocket], timeout: Duration) -> Result<Vec<bool>, String> {
+    let mut poll_fds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: poll_fds는 길이가 맞는 유효한 배열이고 호출 동안 살아 있다.
+    let result = unsafe {
+        libc::poll(
+            poll_fds.as_mut_ptr(),
+            poll_fds.len() as libc::nfds_t,
+            milliseconds,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(vec![false; fds.len()]);
+        }
+        return Err(format!("poll 실패: {error}"));
+    }
+    Ok(poll_fds
+        .iter()
+        .map(|poll_fd| poll_fd.revents != 0)
+        .collect())
+}
+
 /// 연결 전에 표시를 단 TCP 연결. std는 연결 전 소켓 옵션을 줄 수 없어 소켓을 직접 만든다.
-pub fn tcp_connect_marked(
+pub fn tcp_connect_outside_tunnel(
     address: SocketAddrV4,
     timeout: Duration,
-    mark: u32,
 ) -> std::io::Result<TcpStream> {
     use std::os::fd::FromRawFd;
     // SAFETY: 반환값을 확인하고, 성공하면 바로 TcpStream이 소유해 닫는다.
@@ -280,7 +369,7 @@ pub fn tcp_connect_marked(
     }
     // SAFETY: fd는 방금 만든 소켓이고 다른 곳에서 쓰지 않는다.
     let stream = unsafe { TcpStream::from_raw_fd(fd) };
-    set_socket_mark(fd, mark).map_err(std::io::Error::other)?;
+    set_socket_mark(fd).map_err(std::io::Error::other)?;
     let socket_address = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: address.port().to_be(),
@@ -498,5 +587,45 @@ mod tests {
             ]
         );
         assert_eq!(tunnel_rules(None), rules[1..]);
+    }
+
+    #[test]
+    fn host_addresses_skip_loopback_and_tunnel() {
+        let output = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0@if5    inet 10.1.0.2/24 brd 10.1.0.255 scope global eth0\\       valid_lft forever preferred_lft forever
+3: wg0    inet 10.99.0.1/24 scope global wg0\\       valid_lft forever preferred_lft forever
+4: hv0    inet 10.66.0.2/32 scope global hv0\\       valid_lft forever preferred_lft forever
+5: dummy0    inet 192.0.2.7/32 scope host dummy0\\       valid_lft forever preferred_lft forever
+6: eth1    inet 198.51.100.2/24 scope global eth1\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            parse_host_addresses(output, &["wg0", "hv0"]),
+            vec![Ipv4Addr::new(10, 1, 0, 2), Ipv4Addr::new(198, 51, 100, 2)]
+        );
+        assert_eq!(parse_host_addresses(output, &[]).len(), 4);
+        assert!(parse_host_addresses("garbage\n", &[]).is_empty());
+    }
+
+    #[test]
+    fn home_destinations_become_nft_conditions() {
+        let address = "203.0.113.10:8443".parse().unwrap();
+        assert_eq!(
+            nft_conditions(&Destination::Tcp(address)),
+            ["ip daddr 203.0.113.10 tcp dport 8443"]
+        );
+        assert_eq!(
+            nft_conditions(&Destination::Udp(address)),
+            ["ip daddr 203.0.113.10 udp dport 8443"]
+        );
+        let hosts = ["10.2.0.2".parse().unwrap(), "203.0.113.20".parse().unwrap()];
+        assert_eq!(
+            nft_conditions(&Destination::UdpHosts(hosts.to_vec())),
+            [
+                "ip daddr 10.2.0.2 meta l4proto udp",
+                "ip daddr 203.0.113.20 meta l4proto udp"
+            ]
+        );
+        assert!(nft_conditions(&Destination::UdpHosts(Vec::new())).is_empty());
     }
 }

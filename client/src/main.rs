@@ -10,13 +10,12 @@
 #[cfg(target_os = "linux")]
 mod agent;
 mod config;
-mod egress;
-// 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
-#[cfg(target_os = "linux")]
 mod control;
+mod egress;
 #[cfg(target_os = "linux")]
+#[path = "platform/linux_holder.rs"]
+mod holder;
 mod home;
-#[cfg(target_os = "linux")]
 mod ice;
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("homevpn은 Linux와 Windows만 지원한다");
@@ -26,7 +25,7 @@ mod net;
 #[cfg(target_os = "linux")]
 mod peer;
 mod plan;
-#[cfg(target_os = "linux")]
+#[cfg_attr(windows, path = "platform/windows/signals.rs")]
 mod signals;
 
 use config::{Config, Exit};
@@ -211,13 +210,10 @@ fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
 }
 
 fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
-    #[cfg(target_os = "linux")]
     if let Some(home) = config.homes.get(name) {
+        #[cfg(windows)]
+        net::claim_connection()?;
         return home::connect(config, name, home);
-    }
-    #[cfg(not(target_os = "linux"))]
-    if config.homes.contains_key(name) {
-        return Err(format!("{name}은 집 출구라 Linux에서만 연결할 수 있음"));
     }
     let exit = config
         .exits
@@ -346,7 +342,7 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     // 집 출구의 연결 프로세스가 돌고 있으면 먼저 끝낸다. 그 뒤에 상태를 읽어야 그 프로세스가 마지막에 남긴
     // 상대 주소(경로 규칙)를 지울 수 있고, 그 프로세스가 정리 뒤에 상태를 다시 쓰지 않는다.
     #[cfg(target_os = "linux")]
-    home::stop(config)?;
+    holder::stop(config)?;
     // 상태 파일이 깨져도 정리는 계속한다. 남은 것은 게이트웨이 경로 규칙 하나뿐이고 평문을 내보내지 않는다.
     let saved = load_saved(config).unwrap_or_else(|error| {
         log(&format!(
@@ -406,7 +402,10 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
                 net::handshake_done(exit).unwrap_or(false)
                     && (0..3).any(|_| net::ping(exit.tunnel_check_ip))
             }
-            None => home_alive(config, &saved.exit),
+            None => {
+                !connection_process_missing(config, &saved.exit)
+                    && config.homes.get(&saved.exit).is_some_and(home::alive)
+            }
         };
         saved.last_checked_unix = Some(now_unix());
         // 확인하는 동안 집 출구의 연결 프로세스가 상태를 바꿨으면(BLOCKED와 이유) 덮어쓰지 않는다.
@@ -455,23 +454,10 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(target_os = "linux")]
-fn home_alive(config: &Config, name: &str) -> bool {
-    config
-        .homes
-        .get(name)
-        .is_some_and(|home| home::alive(config, home))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn home_alive(_config: &Config, _name: &str) -> bool {
-    false
-}
-
 /// 터널을 유지해야 할 프로세스가 없는지. Linux의 클라우드 출구는 커널이 유지하므로 해당하지 않는다.
 #[cfg(target_os = "linux")]
 fn connection_process_missing(config: &Config, name: &str) -> bool {
-    config.homes.contains_key(name) && home::running_pid(config).is_none()
+    config.homes.contains_key(name) && holder::running_pid(config).is_none()
 }
 
 #[cfg(windows)]

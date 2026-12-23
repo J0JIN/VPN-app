@@ -48,15 +48,18 @@ def control_checks(run, test_server_puts):
     except OSError:
         control_log, public_keys = "", []
     # 로그 정책: 주소, 키, ICE 자격 증명이 없어야 한다(세션 ID 전체는 session= 8자만 남기는 코드로 확인)
-    log_clean = bool(control_log) and not re.search(r"\d+\.\d+\.\d+\.\d+|PRIVATE|ufrag|pwd", control_log) \
-        and not any(key in control_log for key in public_keys)
+    log_findings = [line for line in control_log.splitlines()
+                    if re.search(r"\d+\.\d+\.\d+\.\d+|PRIVATE|ufrag|pwd", line) or any(key in line for key in public_keys)]
+    log_clean = bool(control_log) and not log_findings
     return {
         "revoke_to_reject_seconds": latency and round(latency, 4), "poll": poll, "reopen": reopen, "stats": stats,
+        "log_bytes": len(control_log), "log_findings": log_findings,
         "checks": {
             "테스트 서버 후보 교환 미사용": not test_server_puts,
             "제어 서버 세션 1개 발급": stats.get("sessions_issued") == 1,
             "폐기 전 활성 세션 조회 성공": bool(last_ok_at and revoked_at and last_ok_at < revoked_at),
-            "폐기 뒤 활성 세션 거부": poll.get("reason") == "revoked_device" and latency is not None and latency >= 0,
+            # 인증과 세션 조회 사이에 폐기되면 끝난 세션으로 거부된다. 저절로 만료된 것이 아닌지는 아래의 집계가 본다
+            "폐기 뒤 활성 세션 거부": poll.get("reason") in ("revoked_device", "session_expired") and latency is not None and latency >= 0,
             "폐기 뒤 새 세션 발급 거부": reopen.get("session_issued") is False
             and reopen.get("reason") == "pair_not_approved",
             "폐기로 끝난 세션 집계": stats.get("sessions_ended_by_revoke") == 1,

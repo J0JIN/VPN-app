@@ -574,7 +574,7 @@ impl Attempt<'_> {
     fn run(&self, report: &mut Report) -> (String, bool) {
         let config = self.config;
         let deadline = Instant::now() + config.connect_timeout;
-        let mut link = match IceLink::gather(config.stun_server, &[&config.interface], false, None)
+        let mut link = match IceLink::gather(config.stun_server, &[&config.interface], false, false)
         {
             Ok(link) => link,
             Err(error) => return (error, false),
