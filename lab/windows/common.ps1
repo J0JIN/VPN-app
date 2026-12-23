@@ -17,6 +17,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
     Note ('{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $(if ($Detail) { "  [$Detail]" }))
 }
 function Invoke-HomeVpn([string]$Config, [string[]]$Arguments) { # 출력은 $script:output, 종료 코드는 $script:code
+    $ErrorActionPreference = 'Continue'   # Stop이면 homevpn의 stderr 한 줄도 예외가 된다
     $env:HOMEVPN_CONFIG = $Config
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $script:output = (& $Exe @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -40,7 +41,7 @@ function Get-NetState { # 연결 전과 비교할 경로, 주소, DNS, 어댑터
     $lines += Get-NetAdapter -IncludeHidden | ForEach-Object { "adapter $($_.Name) $($_.Status)" }
     $lines | Sort-Object -Unique
 }
-function Get-NetDifference($Before, $After = (Get-NetState)) { @(Compare-Object $Before $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
+function Get-NetDifference($Before, $After = (Get-NetState)) { if (-not $Before) { throw '비교할 기준이 없음' }; @(Compare-Object $Before $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
 function Test-Advertised([string]$Line) { # 라우터 광고로 생기는 IPv6만: 링크 로컬 라우터로 가는 기본 경로, 바깥 NIC의 /64와 자기 주소, 바깥 NIC의 IPv6 DNS
     $Line -notmatch 'HomeVPN' -and $Line -match '^(=>|<=) (route ::/0 fe80::\S+ |route [23fF][0-9a-dA-D][0-9a-fA-F]{2}:\S*/(64|128) :: |dns .+ 23 )'
 }
