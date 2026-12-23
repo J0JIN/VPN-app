@@ -1,0 +1,307 @@
+//! WFP 차단표의 규칙 목록. OS를 부르지 않고 만들어 단위 시험한다.
+//! 차단 규칙은 앞에 두어 필터 키 번호(0..BLOCK_RULES)를 고정한다. 차단표가 있는지는 그 키로 확인한다.
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+
+/// 지울 때 시도하는 필터 키 수. 규칙이 이보다 많아지면 키가 남으므로 함께 올린다(복구 스크립트도).
+pub const MAX_FILTERS: usize = 64;
+pub const BLOCK_RULES: usize = 4;
+/// 앞의 이만큼(전체 차단과 루프백 허용)은 부팅용 필터로도 넣는다. BFE가 뜨기 전에는 DHCP도 막는다.
+pub const BOOT_RULES: usize = 8;
+/// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
+pub const BOOT_KEY_START: usize = 32;
+/// 터널 허용의 키 번호.
+pub const TUNNEL_KEY: usize = 63;
+
+const UDP: u8 = 17;
+const ICMPV6: u8 = 58;
+const PERMIT_WEIGHT: u8 = 10;
+const BLOCK_WEIGHT: u8 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    ConnectV4,
+    ConnectV6,
+    AcceptV4,
+    AcceptV6,
+}
+
+/// 같은 종류의 조건이 여럿이면 WFP는 그중 하나만 맞아도 통과시킨다(OR). 종류가 다르면 모두 맞아야 한다(AND).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Loopback,
+    Protocol(u8),
+    /// ICMP 규칙에서는 ICMP 유형이 이 칸에 들어간다(WFP의 FWPM_CONDITION_ICMP_TYPE가 같은 칸이다).
+    LocalPort(u16),
+    RemotePort(u16),
+    RemoteAddress(Ipv4Addr),
+    /// IPv6 원격 주소 대역(주소, 접두사 길이)
+    RemoteNetworkV6(Ipv6Addr, u8),
+    /// 나가는 인터페이스(LUID)
+    LocalInterface(u64),
+    /// 이 실행 파일이 연 소켓. WireGuardNT의 소켓도 어댑터를 올린 이 프로세스의 것으로 본다(가상 머신에서 확인).
+    OwnApplication,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub name: &'static str,
+    pub layer: Layer,
+    pub permit: bool,
+    pub weight: u8,
+    pub conditions: Vec<Condition>,
+}
+
+fn permit(name: &'static str, layer: Layer, conditions: Vec<Condition>) -> Rule {
+    Rule {
+        name,
+        layer,
+        permit: true,
+        weight: PERMIT_WEIGHT,
+        conditions,
+    }
+}
+
+const LINK_LOCAL: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
+const LINK_MULTICAST: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0), 16);
+/// DHCPv6 서버와 중계기 멀티캐스트(ff02::1:2)
+const DHCPV6_SERVERS: Condition =
+    Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128);
+
+/// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP, 게이트웨이로 가는 WireGuard UDP만 허용한다.
+/// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
+pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
+    use Condition::*;
+    use Layer::*;
+    let mut rules: Vec<Rule> = [ConnectV4, ConnectV6, AcceptV4, AcceptV6]
+        .into_iter()
+        .map(|layer| Rule {
+            name: "homevpn block all",
+            layer,
+            permit: false,
+            weight: BLOCK_WEIGHT,
+            conditions: Vec::new(),
+        })
+        .collect();
+    for layer in [ConnectV4, ConnectV6, AcceptV4, AcceptV6] {
+        rules.push(permit("homevpn permit loopback", layer, vec![Loopback]));
+    }
+    // DHCP가 막히면 주소 임대가 끝나 바깥 연결이 끊긴다(Linux M1에서 남긴 문제).
+    // 나가는 쪽은 브로드캐스트만 허용한다. 서버로 직접 보내는 갱신이 막히면 Windows는 브로드캐스트로 다시 받는다.
+    rules.push(permit(
+        "homevpn permit DHCPv4 out",
+        ConnectV4,
+        vec![
+            Protocol(UDP),
+            LocalPort(68),
+            RemotePort(67),
+            RemoteAddress(Ipv4Addr::BROADCAST),
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv4 in",
+        AcceptV4,
+        vec![Protocol(UDP), LocalPort(68), RemotePort(67)],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv6 out",
+        ConnectV6,
+        vec![
+            Protocol(UDP),
+            LocalPort(546),
+            RemotePort(547),
+            DHCPV6_SERVERS,
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit DHCPv6 in",
+        AcceptV6,
+        vec![Protocol(UDP), LocalPort(546), RemotePort(547), LINK_LOCAL],
+    ));
+    // 라우터 요청, 이웃 요청·광고는 나가고 라우터 광고, 이웃 요청·광고, 리디렉트는 들어온다.
+    rules.push(permit(
+        "homevpn permit NDP out",
+        ConnectV6,
+        vec![
+            Protocol(ICMPV6),
+            LocalPort(133),
+            LocalPort(135),
+            LocalPort(136),
+            LINK_MULTICAST,
+            LINK_LOCAL,
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit NDP in",
+        AcceptV6,
+        vec![
+            Protocol(ICMPV6),
+            LocalPort(134),
+            LocalPort(135),
+            LocalPort(136),
+            LocalPort(137),
+            LINK_LOCAL,
+        ],
+    ));
+    rules.push(permit(
+        "homevpn permit WireGuard to gateway",
+        ConnectV4,
+        vec![
+            OwnApplication,
+            Protocol(UDP),
+            RemoteAddress(*gateway.ip()),
+            RemotePort(gateway.port()),
+        ],
+    ));
+    rules
+}
+
+/// 터널 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다. LUID는 어댑터가 지워진 뒤 다른 어댑터가 받을 수 있으므로
+/// 영구 규칙(killswitch_rules)에 넣지 않는다.
+pub fn tunnel_rule(luid: u64) -> Rule {
+    permit(
+        "homevpn permit tunnel",
+        Layer::ConnectV4,
+        vec![Condition::LocalInterface(luid)],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules() -> Vec<Rule> {
+        killswitch_rules("203.0.113.10:51820".parse().unwrap())
+    }
+
+    /// 영구 규칙에 들어가면 연결이 끝난 뒤에도 남는다.
+    #[test]
+    fn tunnel_permit_is_ipv4_out_and_not_in_killswitch() {
+        assert!(!rules()
+            .iter()
+            .flat_map(|rule| &rule.conditions)
+            .any(|condition| matches!(condition, Condition::LocalInterface(_))));
+        let rule = tunnel_rule(77);
+        assert!(rule.permit);
+        assert_eq!(rule.weight, PERMIT_WEIGHT);
+        assert_eq!(rule.layer, Layer::ConnectV4);
+        assert_eq!(rule.conditions, vec![Condition::LocalInterface(77)]);
+    }
+
+    #[test]
+    fn blocks_come_first_and_cover_every_layer() {
+        let rules = rules();
+        assert!(rules.len() <= MAX_FILTERS);
+        let blocks: Vec<_> = rules.iter().filter(|rule| !rule.permit).collect();
+        assert_eq!(blocks.len(), BLOCK_RULES);
+        for (index, rule) in rules.iter().enumerate() {
+            assert_eq!(!rule.permit, index < BLOCK_RULES, "{index}");
+        }
+        for layer in [
+            Layer::ConnectV4,
+            Layer::ConnectV6,
+            Layer::AcceptV4,
+            Layer::AcceptV6,
+        ] {
+            assert!(blocks
+                .iter()
+                .any(|rule| rule.layer == layer && rule.conditions.is_empty()));
+        }
+    }
+
+    #[test]
+    fn boot_rules_are_blocks_and_loopback_only() {
+        let rules = rules();
+        assert!(rules.len() <= BOOT_KEY_START);
+        const { assert!(BOOT_KEY_START + BOOT_RULES <= TUNNEL_KEY) };
+        const { assert!(TUNNEL_KEY < MAX_FILTERS) };
+        for rule in &rules[BLOCK_RULES..BOOT_RULES] {
+            assert_eq!(rule.conditions, vec![Condition::Loopback]);
+        }
+        assert!(!rules[BOOT_RULES].conditions.contains(&Condition::Loopback));
+    }
+
+    #[test]
+    fn every_permit_is_narrow_and_outweighs_block() {
+        for rule in rules().iter().filter(|rule| rule.permit) {
+            assert!(!rule.conditions.is_empty(), "{}", rule.name);
+            assert!(rule.weight > BLOCK_WEIGHT, "{}", rule.name);
+        }
+    }
+
+    #[test]
+    fn gateway_permit_is_own_udp_to_endpoint_only() {
+        let rules = rules();
+        let gateway: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule.conditions.contains(&Condition::OwnApplication))
+            .collect();
+        assert_eq!(gateway.len(), 1);
+        assert_eq!(gateway[0].layer, Layer::ConnectV4);
+        assert_eq!(
+            gateway[0].conditions,
+            vec![
+                Condition::OwnApplication,
+                Condition::Protocol(UDP),
+                Condition::RemoteAddress("203.0.113.10".parse().unwrap()),
+                Condition::RemotePort(51820),
+            ]
+        );
+        // 게이트웨이 주소로 가는 다른 허용은 없다.
+        let to_gateway = rules.iter().filter(|rule| {
+            rule.conditions
+                .contains(&Condition::RemoteAddress("203.0.113.10".parse().unwrap()))
+        });
+        assert_eq!(to_gateway.count(), 1);
+    }
+
+    #[test]
+    fn dhcp_and_ndp_stay_on_the_link() {
+        let rules = rules();
+        let find = |suffix: &str| {
+            rules
+                .iter()
+                .find(|rule| rule.name.ends_with(suffix))
+                .unwrap()
+        };
+        let dhcp4_out = find("DHCPv4 out");
+        assert_eq!(dhcp4_out.layer, Layer::ConnectV4);
+        for condition in [
+            Condition::LocalPort(68),
+            Condition::RemotePort(67),
+            Condition::RemoteAddress(Ipv4Addr::BROADCAST),
+        ] {
+            assert!(dhcp4_out.conditions.contains(&condition));
+        }
+        assert!(find("DHCPv6 out").conditions.contains(&DHCPV6_SERVERS));
+        let ndp_out = find("NDP out");
+        assert_eq!(ndp_out.layer, Layer::ConnectV6);
+        assert!(ndp_out.conditions.contains(&Condition::Protocol(ICMPV6)));
+        assert!(!ndp_out.conditions.contains(&Condition::LocalPort(128)));
+        // 나가는 IPv6 허용은 모두 링크 안 주소로 묶여 있다.
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.permit && rule.layer == Layer::ConnectV6)
+            .filter(|rule| !rule.conditions.contains(&Condition::Loopback))
+        {
+            let networks: Vec<u16> = rule
+                .conditions
+                .iter()
+                .filter_map(|condition| match condition {
+                    Condition::RemoteNetworkV6(address, _) => Some(address.segments()[0]),
+                    _ => None,
+                })
+                .collect();
+            assert!(!networks.is_empty(), "{}", rule.name);
+            assert!(
+                networks
+                    .iter()
+                    .all(|first| *first == 0xfe80 || *first == 0xff02),
+                "{}",
+                rule.name
+            );
+        }
+    }
+}

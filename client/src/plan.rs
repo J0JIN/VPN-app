@@ -2,6 +2,7 @@
 
 use crate::config::Exit;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
@@ -78,7 +79,7 @@ pub struct Status {
 }
 
 pub const UNPROTECTED: &str =
-    "차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 nft 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
+    "차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
 
 /// 측정하지 않은 품질 값(RTT, 지터, 손실률, 중계 사용량)은 빈 값으로 둔다.
 pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: bool) -> Status {
@@ -186,9 +187,11 @@ pub fn killswitch_ruleset_marked(destinations: &[String]) -> String {
 }
 
 /// 앱이 쓴 resolv.conf의 첫 줄. 상태 파일이 없어도 앱이 쓴 내용인지 알아볼 수 있다.
+#[cfg(target_os = "linux")]
 pub const RESOLV_MARKER: &str =
     "# homevpn이 만든 파일. homevpn disconnect가 원래 내용으로 되돌린다.\n";
 
+#[cfg(target_os = "linux")]
 pub fn resolv_conf(exit: &Exit) -> String {
     let mut text = String::from(RESOLV_MARKER);
     for server in &exit.dns {
@@ -197,6 +200,7 @@ pub fn resolv_conf(exit: &Exit) -> String {
     text
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum DnsRestore {
     WriteOriginal,
@@ -205,6 +209,7 @@ pub enum DnsRestore {
     ChangedByOther,
 }
 
+#[cfg(target_os = "linux")]
 pub fn dns_restore(current: &str, original: &str) -> DnsRestore {
     if current == original {
         DnsRestore::AlreadyOriginal
@@ -263,12 +268,14 @@ mod tests {
         assert_eq!(rules.matches("accept").count(), 5);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolv_conf_lists_exit_dns() {
         let text = resolv_conf(&exit());
         assert!(text.ends_with("nameserver 10.66.0.1\nnameserver 10.66.0.3\n"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn dns_restore_keeps_foreign_changes() {
         let ours = resolv_conf(&exit());

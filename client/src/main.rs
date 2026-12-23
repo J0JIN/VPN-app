@@ -10,6 +10,7 @@
 #[cfg(target_os = "linux")]
 mod agent;
 mod config;
+mod egress;
 // 집 직접 연결(M2)은 Linux에서만 동작한다. Windows 집 모드는 따로 다룬다.
 #[cfg(target_os = "linux")]
 mod control;
@@ -20,7 +21,7 @@ mod ice;
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("homevpn은 Linux와 Windows만 지원한다");
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
-#[cfg_attr(windows, path = "platform/windows.rs")]
+#[cfg_attr(windows, path = "platform/windows/mod.rs")]
 mod net;
 #[cfg(target_os = "linux")]
 mod peer;
@@ -50,9 +51,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
+const DEFAULT_CONFIG: &str = "/etc/homevpn/config.json";
+/// 폴더는 관리자만 쓸 수 있게 만들어 둔다(docs/usage.md). ProgramData의 기본 권한으로는 일반 사용자도 새 폴더를 만들 수 있다.
+#[cfg(windows)]
+const DEFAULT_CONFIG: &str = r"C:\ProgramData\HomeVPN\config.json";
+
 fn load_config() -> Result<Config, String> {
-    let path =
-        std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| "/etc/homevpn/config.json".into());
+    let path = std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.into());
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
     config::parse(&text)
@@ -74,6 +80,7 @@ fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
 }
 
 /// 손으로 복구할 때 그대로 복사할 수 있도록 resolv.conf 원본은 상태 파일과 따로 둔다.
+#[cfg(target_os = "linux")]
 fn resolv_original_path(config: &Config) -> PathBuf {
     config.state_dir.join("resolv.conf.original")
 }
@@ -117,7 +124,7 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
         let attempt_timeout = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
-        match net::egress_ip(exit, attempt_timeout) {
+        match egress::egress_ip(exit, attempt_timeout) {
             Ok(seen) if seen == exit.expected_egress_ip => break,
             Ok(seen) => {
                 return Err(format!(
@@ -172,11 +179,16 @@ fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
     net::setup_tunnel(exit, &private_key)?;
     net::setup_routing(*exit.endpoint.ip())?;
     log("터널과 정책 라우팅 적용");
-    apply_dns(config, exit)?;
-    log("DNS 설정");
+    // Windows는 DNS를 터널 어댑터에만 넣으므로(setup_tunnel) 바꿀 시스템 파일이 없다.
+    #[cfg(target_os = "linux")]
+    {
+        apply_dns(config, exit)?;
+        log("DNS 설정");
+    }
     verify(exit, Duration::from_secs(config.connect_timeout_seconds))
 }
 
+#[cfg(target_os = "linux")]
 fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
     // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
@@ -211,6 +223,9 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         .exits
         .get(name)
         .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
+    // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 다른 connect가 있으면 건드리지 않는다.
+    #[cfg(windows)]
+    net::claim_connection()?;
     let mut saved = match load_saved(config)? {
         Some(saved) if saved.exit != name => {
             return Err(format!(
@@ -220,6 +235,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         }
         Some(saved) => saved,
         None => {
+            #[cfg(target_os = "linux")]
             refuse_other_connection(config, false)?;
             Saved {
                 exit: name.into(),
@@ -240,6 +256,13 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     store(config, &saved)?;
 
     let result = apply(config, exit);
+    // 연결하는 동안 disconnect가 왔으면 그쪽이 차단표와 상태 파일을 정리한다. 여기서 상태를 쓰면 지운 것을 되살린다.
+    #[cfg(windows)]
+    if net::disconnect_requested() {
+        net::remove_tunnel()?;
+        log(&format!("{name}: disconnect 요청으로 연결을 중단함"));
+        return Ok(ExitCode::from(1));
+    }
     saved.last_checked_unix = Some(now_unix());
     match result {
         Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
@@ -249,6 +272,14 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     match &saved.error {
         None => {
             log(&format!("{name}: CONNECTED"));
+            #[cfg(windows)]
+            {
+                log(
+                    "이 프로세스가 터널을 유지한다. 끊으려면 다른 관리자 창에서 homevpn disconnect",
+                );
+                net::hold_until_disconnect()?;
+                log(&format!("{name}: 터널을 내림(disconnect 요청)"));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some(error) if net::killswitch_present() => {
@@ -265,6 +296,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
 }
 
 /// 앱이 쓴 resolv.conf인데 이 설정의 상태 디렉터리에 상태도 원본도 없으면 다른 설정(state_dir)으로 연결 중이다.
+#[cfg(target_os = "linux")]
 fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), String> {
     if !has_state
         && !resolv_original_path(config).exists()
@@ -279,6 +311,7 @@ fn refuse_other_connection(config: &Config, has_state: bool) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn restore_dns(config: &Config) -> Result<(), String> {
     let managed_elsewhere = match fs::symlink_metadata(net::RESOLV_CONF) {
         Ok(metadata) => metadata.file_type().is_symlink(),
@@ -322,6 +355,7 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         None
     });
     // 그대로 정리하면 DNS를 되돌릴 수 없으므로 차단표를 남기고 멈춘다.
+    #[cfg(target_os = "linux")]
     refuse_other_connection(config, saved.is_some())?;
     match &saved {
         Some(saved) => net::remove_routing(Some(saved.gateway)),
@@ -334,7 +368,11 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
+    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다.
+    #[cfg(windows)]
+    net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 10))?;
     net::remove_tunnel()?;
+    #[cfg(target_os = "linux")]
     restore_dns(config)?;
     net::remove_killswitch()?;
     match fs::remove_file(state_path(config)) {
@@ -377,11 +415,9 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         }
         tunnel_dead = !alive;
     }
-    // 연결 시도 중에 죽은 집 출구 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    // 연결 시도 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
     if let Some(saved) = saved.as_mut().filter(|saved| {
-        saved.state == State::Connecting
-            && config.homes.contains_key(&saved.exit)
-            && !home_running(config)
+        saved.state == State::Connecting && connection_process_missing(config, &saved.exit)
     }) {
         saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
         saved.error = Some(
@@ -392,13 +428,12 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     if let Some(saved) = saved.as_mut().filter(|_| tunnel_dead) {
         // 이번 보고에만 반영하고 터널은 그대로 둔다. 차단표가 평문을 막고, 일시적 손실이면 다음 조회에서 회복된다.
         saved.state = plan::transition(saved.state, Event::CheckFailed)?;
-        saved.error = Some(
-            if config.homes.contains_key(&saved.exit) && !home_running(config) {
-                "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect".into()
-            } else {
-                "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into()
-            },
-        );
+        saved.error = Some(if connection_process_missing(config, &saved.exit) {
+            "연결 프로세스 없음(터널로 흐르지 않음, 차단표는 유지). 다시 connect하거나 disconnect"
+                .into()
+        } else {
+            "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED). 계속되면 disconnect 뒤 다시 connect".into()
+        });
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();
     let report = plan::status(saved.as_ref(), exit, killswitch_active);
@@ -433,23 +468,21 @@ fn home_alive(_config: &Config, _name: &str) -> bool {
     false
 }
 
+/// 터널을 유지해야 할 프로세스가 없는지. Linux의 클라우드 출구는 커널이 유지하므로 해당하지 않는다.
 #[cfg(target_os = "linux")]
-fn home_running(config: &Config) -> bool {
-    home::running_pid(config).is_some()
+fn connection_process_missing(config: &Config, name: &str) -> bool {
+    config.homes.contains_key(name) && home::running_pid(config).is_none()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn home_running(_config: &Config) -> bool {
-    false
+#[cfg(windows)]
+fn connection_process_missing(_config: &Config, _name: &str) -> bool {
+    net::holder_missing()
 }
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let run = || -> Result<ExitCode, String> {
-        if let Some(reason) = net::UNSUPPORTED {
-            return Err(reason.into());
-        }
         match arguments.as_slice() {
             // 출구까지의 경로. 지금은 direct뿐이다(집 중계는 M3).
             ["connect", name] | ["connect", name, "--path", "direct"] => {

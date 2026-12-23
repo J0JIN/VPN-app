@@ -25,7 +25,7 @@ flowchart LR
 | 외부 클라이언트(노트북, Linux) | 출구를 골라 연결. 터널 밖 트래픽 차단 | `client/`(Rust CLI `homevpn`). 집 출구 연결은 `home.rs`(ICE·어댑터·제어 서버 클라이언트는 `ice.rs`, `control.rs`). Linux 전용 |
 | 서울 서버 | ① 클라우드 출구 게이트웨이: WireGuard 종단, 인터넷 방향 전달과 송신 주소 변환 ② 제어 서버: 기기 승인·폐기, 세션 발급, 후보 교환. 계획서는 한 대에 함께 두는 것을 허용한다 | `scripts/gateway.sh`, `control/` |
 | 집 PC(Linux) | 집 출구(Home Agent). 개발 중에는 Linux 검증 기기(Target PC)도 겸한다 | `homevpn agent`(`client/src/agent.rs`). 실험망에서만 실행했다(7장) |
-| Windows 클라이언트 | 외부 클라이언트의 Windows판 | 준비 중. 빌드는 되지만 모든 명령이 "아직 지원하지 않음"(5.1, [m5-results.md](m5-results.md)) |
+| Windows 클라이언트 | 외부 클라이언트의 Windows판 | 서울 출구만, 가상 머신에서만 확인(5.1, [m5-results.md](m5-results.md)) |
 | 개발 PC | 저장소 편집. Linux 전용 검증은 SSH로 Linux 기기에서 한다 | - |
 
 서울 출구는 지금 제어 서버 없이 설정 파일만으로 동작한다. 제어 서버는 서울 서버에 배포되어 있고(6장), 집 직접 연결의 후보 교환과 Home Agent의 승인 조회에 쓰인다. 클라이언트의 `homevpn connect <집 이름> --path direct`는 실험망에서만 확인했다. 실제 회선에 필요한 STUN 응답기는 서울 서버에 설치했다(6.10). 남은 것은 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이다.
@@ -471,11 +471,11 @@ sudo apt-get remove -y python3-pyroute2
 3. `reach_check`는 필수다. 기본값이 없다. 권장안(사용자 확정 전)은 `<서울 서버 공인 IPv4>:8443`(제어 서버 포트), `dns`는 공용 DNS다(집 공유기 DNS는 사설 대역이라 Agent가 막는다).
 4. 연결은 `homevpn connect <집 이름> --path direct`. 명령이 앞에서 계속 돈다. 끝낼 때는 다른 터미널에서 `homevpn disconnect`(Ctrl+C는 해제가 아니라 BLOCKED). 상주시킬 systemd 유닛은 아직 없다.
 
-### 5.1 Windows 클라이언트 **[준비 중]**
+### 5.1 Windows 클라이언트 **[가상 머신에서 실행 확인]**
 
-Windows용은 개발 중이다(설계와 진행: [m5-results.md](m5-results.md)). 지금 `main`의 코드는 Windows에서 빌드되지만 `connect`, `status`, `disconnect`, `peer`가 모두 시스템을 바꾸지 않고 "아직 지원하지 않음"으로 종료 코드 2를 낸다. 집 직접 연결 모듈과 그 의존성은 Linux에서만 빌드한다.
+서울 출구의 `connect`, `status`, `disconnect`가 된다. 실제 Windows PC에서는 아직 실행하지 않았다. 설치, 폴더 권한, 한계는 [usage.md](usage.md#windows-클라이언트), 시험 결과는 [m5-results.md](m5-results.md). 집 직접 연결 모듈과 그 의존성은 Linux에서만 빌드한다.
 
-빌드에 쓴 도구(m5-results 기준, Windows 11): rustup의 `stable-x86_64-pc-windows-msvc`(rustc 1.100.1), Visual Studio Build Tools 2022의 C++ 워크로드(Windows SDK 10.0.26100 포함). `client`에서 `cargo build`, `cargo test`. 저장소가 동기화 폴더 아래에 있으면 빌드 산출물을 `CARGO_TARGET_DIR`로 그 밖에 둔다.
+빌드에 쓴 도구(m5-results 기준, Windows 11): rustup의 `stable-x86_64-pc-windows-msvc`(rustc 1.100.1), Visual Studio Build Tools 2022의 C++ 워크로드(Windows SDK 10.0.26100 포함). `client` 폴더 안에서 `cargo build`, `cargo test`(다른 폴더에서 `--manifest-path`로 빌드하면 `client/.cargo/config.toml`이 적용되지 않아 C 런타임이 정적으로 링크되지 않는다). 저장소가 동기화 폴더 아래에 있으면 빌드 산출물을 `CARGO_TARGET_DIR`로 그 밖에 둔다.
 
 ## 6. 제어 서버 설치
 

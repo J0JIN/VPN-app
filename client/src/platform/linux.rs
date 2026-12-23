@@ -6,7 +6,7 @@ use crate::plan::{
     RULE_PRIORITY_TUNNEL,
 };
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -16,9 +16,6 @@ use wireguard_uapi::set::{AllowedIp, Device, Peer, WgDeviceF};
 use wireguard_uapi::{DeviceInterface, WgSocket};
 
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
-
-/// 이 플랫폼에서 명령을 쓸 수 없을 때의 이유. Linux는 모두 지원한다.
-pub const UNSUPPORTED: Option<&str> = None;
 
 /// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
 /// 디렉터리는 0700, 파일은 0600으로 만든다.
@@ -238,46 +235,8 @@ pub fn ping(address: Ipv4Addr) -> bool {
     .is_ok()
 }
 
-/// 확인 서버가 본문으로 돌려주는 출발지 IP. 터널이 기본 경로이므로 터널 안으로 나간다.
-/// 연결과 읽기에 각각 timeout까지 쓴다. 응답이 조금씩 오면 읽기 호출마다 다시 기다리므로 합계가 조금 넘을 수 있다.
-pub fn egress_ip(exit: &Exit, timeout: Duration) -> Result<Ipv4Addr, String> {
-    egress_ip_at(exit.egress_check, timeout)
-}
-
-/// 확인 서버(check)가 본 이 기기의 출발지 IP. 경로는 라우팅이 정한다.
-pub fn egress_ip_at(check: SocketAddrV4, timeout: Duration) -> Result<Ipv4Addr, String> {
-    let mut stream = TcpStream::connect_timeout(&check.into(), timeout)
-        .map_err(|error| format!("확인 서버 연결 실패: {error}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|error| format!("확인 서버 시간 제한 설정 실패: {error}"))?;
-    let request = format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", check.ip());
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| format!("확인 서버 요청 실패: {error}"))?;
-    let mut response = Vec::new();
-    stream
-        .take(4096)
-        .read_to_end(&mut response)
-        .map_err(|error| format!("확인 서버 응답 읽기 실패: {error}"))?;
-    parse_egress_response(&String::from_utf8_lossy(&response))
-}
-
-fn parse_egress_response(response: &str) -> Result<Ipv4Addr, String> {
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .ok_or("확인 서버 응답 형식이 HTTP가 아님")?;
-    if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
-        return Err(format!(
-            "확인 서버 응답 코드가 200이 아님: {}",
-            head.lines().next().unwrap_or("")
-        ));
-    }
-    body.trim()
-        .parse()
-        .map_err(|_| "확인 서버 본문이 IPv4 주소가 아님".to_string())
-}
+// Home Agent는 확인 서버 주소를 직접 받는다. 공용 구현은 egress.rs에 있다.
+pub use crate::egress::egress_ip_at;
 
 /// 소켓에 표시(FWMARK)를 단다. 표시된 소켓은 터널 경로표를 거치지 않고 차단표의 허용 목록으로만 나간다.
 pub fn set_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> Result<(), String> {
@@ -526,18 +485,6 @@ pub fn set_ip_forward(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_egress_response() {
-        let ok = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n203.0.113.10\n";
-        assert_eq!(
-            parse_egress_response(ok),
-            Ok("203.0.113.10".parse().unwrap())
-        );
-        assert!(parse_egress_response("HTTP/1.0 404 Not Found\r\n\r\n203.0.113.10").is_err());
-        assert!(parse_egress_response("HTTP/1.0 200 OK\r\n\r\n<html>").is_err());
-        assert!(parse_egress_response("garbage").is_err());
-    }
 
     #[test]
     fn rules_are_fully_specified_for_deletion() {

@@ -17,12 +17,12 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). systemd 유닛과 설치 스크립트가 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
-| Windows 클라이언트 | 준비 중 | 앞당겨 개발 중. 지금은 빌드만 되고 모든 명령이 "아직 지원하지 않음"(종료 코드 2)이다. 진행: [m5-results.md](m5-results.md) |
+| Windows 클라이언트(서울 출구) | 가상 머신에서 동작 | CPU 1개짜리 Windows 11 가상 머신에서 연결, 해제, 강제 종료, 재부팅 뒤 차단을 확인했다. 실제 Windows PC에서는 아직 실행하지 않았다. 서비스와 화면은 없고 관리자 창에서 명령으로 쓴다. 아래 "Windows 클라이언트", 결과는 [m5-results.md](m5-results.md) |
 | 실제 노트북 적용(DHCP 예외, NetworkManager·systemd-resolved 연동) | 준비 중 | 실제 기기 적용 작업이 병합되면 채운다 |
 
 ## 설정 파일
 
-`homevpn`은 환경 변수 `HOMEVPN_CONFIG`가 가리키는 JSON 파일을 읽는다. 없으면 `/etc/homevpn/config.json`이다. 모르는 항목이 있으면 거부한다(오타 방지).
+`homevpn`은 환경 변수 `HOMEVPN_CONFIG`가 가리키는 JSON 파일을 읽는다. 없으면 `/etc/homevpn/config.json`이다(Windows는 `C:\ProgramData\HomeVPN\config.json`). 모르는 항목이 있으면 거부한다(오타 방지).
 
 ```json
 {
@@ -310,7 +310,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 `error`가 아래 문구이고 `killswitch_active`가 `false`이면, 상태 파일은 연결을 말하지만 앱의 차단표가 없다.
 
 ```
-차단표가 없어 트래픽이 보호되지 않음(재부팅, 외부의 nft 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
+차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것
 ```
 
 - 원인: 재부팅(nft 표는 재부팅하면 사라지지만 상태 파일과 바뀐 `resolv.conf`는 디스크에 남는다), 다른 프로그램의 `nft flush ruleset`, 또는 `connect` 중 차단표 적용 실패.
@@ -336,6 +336,49 @@ nft delete table inet homevpn
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
 - **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). `<게이트웨이>` 자리에는 `<state_dir>/state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
+
+## Windows 클라이언트
+
+가상 머신에서만 확인한 시험판이다. 클라우드 출구만 되고 집 출구는 아직 안 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
+
+**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 앱은 폴더 권한을 검사하지 않는다.
+
+1. 일반 창에서 빌드한다. `client` 폴더 안에서 해야 C 런타임이 정적으로 링크된다.
+
+   ```
+   cd client; cargo build --release --locked
+   ```
+
+2. 관리자 PowerShell에서 폴더를 새로 만든다. `C:\ProgramData` 아래에는 일반 사용자도 폴더를 만들 수 있으므로, 이미 있으면 멈추고 내용을 본 뒤 이름을 바꾸거나 지운다. 있는 폴더에 `icacls`만 실행하면 먼저 들어 있던 권한이 남는다.
+
+   ```
+   if (Test-Path C:\ProgramData\HomeVPN) { throw '이미 있음' }
+   mkdir C:\ProgramData\HomeVPN
+   icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544
+   icacls C:\ProgramData\HomeVPN /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   mkdir 'C:\Program Files\HomeVPN'
+   copy <빌드 폴더>\release\homevpn.exe 'C:\Program Files\HomeVPN\'
+   powershell -ExecutionPolicy Bypass -File scripts\fetch-wireguard-nt.ps1 -Destination 'C:\Program Files\HomeVPN'
+   powershell -ExecutionPolicy Bypass -File lab\windows\keygen.ps1
+   ```
+
+   마지막 줄은 개인키를 `C:\ProgramData\HomeVPN\private.key`에 만들고 공개키만 출력한다. 그 공개키를 게이트웨이에 등록한다.
+3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다. 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
+4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다.
+
+**다른 점**
+
+- 모든 명령은 관리자 창에서 실행한다. `connect`는 연결 뒤에도 끝나지 않고 터널을 유지한다. 끊을 때는 다른 관리자 창에서 `homevpn disconnect`를 쓴다.
+- 창을 닫거나 프로세스가 죽거나 재부팅하면 터널은 사라지고 차단은 남는다(`연결 프로세스 없음`). 다시 `connect`하거나 `disconnect`한다.
+- 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다.
+- 네트워크가 막혔고 `homevpn disconnect`가 안 되면 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 -StateDir <state_dir>`을 실행한다. 돌고 있는 homevpn을 끝내고 앱의 필터와 상태 파일만 지운다.
+
+**보호를 확인하지 못한 것**
+
+- **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
+- 시험은 SYSTEM 계정의 예약 작업으로 했다. 사용자가 관리자 창에서 직접 실행하는 것은 아직 확인하지 못했다.
+- 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 관리자 PowerShell에서 `Restart-NetAdapter -Name <어댑터 이름>`으로 바깥 어댑터를 껐다 켜면 돌아온다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
+- CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
 ## 집 PC의 Home Agent
 
