@@ -141,7 +141,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장(`reach_check` 없으면 CONNECTED, 있으면 BLOCKED)이 기대대로 끝나고 평문이 나가지 않는지. PR #21 결과: 48개 항목 통과 |
 | `make lab-control` | `lab-direct`의 망에서 후보 교환을 제어 서버로 하고, 폐기 뒤 활성 세션이 거부되기까지의 시간. 3회 |
 | `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`)로 `lab-fixed` 1회, `lab-control` 3회, `lab-blocked` 1회와 같은 판정. 후보 교환은 모두 제어 서버로 한다. 2026-12-22 실행: 5개 모두 합격, 47초 |
-| `make lab-agent` | home에 Home Agent를 띄우고 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 폐기 뒤 끊기까지의 시간, SIGKILL 뒤 다시 시작과 `agent cleanup`·`agent check`, 집 PC의 관리 포트·인터넷·기본 경로·DNS 보존. 3회. 2026-12-22 실행(PR #28 반영): 회차마다 59개 항목 통과. 결과 `.lab/results/agent-*.txt`, `agent-*.json` |
+| `make lab-agent` | home에 Home Agent를 띄우고 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 쌍 취소와 폐기 뒤 끊기까지의 시간, 다시 승인한 뒤의 재연결, SIGKILL 뒤 다시 시작과 `agent cleanup`·`agent check`, 집 PC의 관리 포트·인터넷·기본 경로·DNS 보존. 3회. 2026-12-23 실행: 회차마다 77개 항목 통과. 결과 `.lab/results/agent-*.txt`, `agent-*.json` |
 | `make lab-home` | cli에서 `homevpn connect home --path direct`, home에서 Home Agent. 연결, 송신 IP, 중계 0, DNS, 단계별 누수 캡처, Ctrl+C·강제 종료 뒤, 해제, 폐기. 1회. 2026-12-22 실행: 36개 항목 통과, 76초 |
 | `make lab-home-blocked` | 직접 UDP 차단, 집 PC의 전달 고장, 잘못된 Home Agent 공개키가 BLOCKED로 끝나는지, 검증 중 해제. 2026-12-22 실행: 30개 항목 통과, 59초 |
 | `make lab-stun` | 실험망의 STUN을 서울 서버용 응답기(`scripts/stun_responder.py`)와 nft 규칙(`stun-firewall.nft`)으로 바꿔 `lab-rust`, `lab-agent`(3회), `lab-home`을 돌린다. 후보 교환은 `lab/server.py --no-stun`이 맡는다. 2026-12-22 실행: lab-rust 5개 모두 합격, lab-agent 3회와 lab-home 모두 통과 36·실패 0, 222초 |
@@ -735,7 +735,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 - 클라이언트가 연결 시도마다 제어 서버에 새 세션을 연다. Agent는 세션을 만들지 않고, 2초마다 `GET /peers/<클라이언트>`로 쌍 승인과 활성 세션을 조회한다. 처음 보는 활성 세션이 생기면 후보를 교환하고 ICE와 어댑터로 터널을 잇는다.
 - 세션 만료는 후보 교환의 유효 기간일 뿐 터널 수명이 아니다. 터널은 같은 조회가 승인을 확인하는 동안 유지된다.
 - 끊는 조건: 조회가 거부(403, 폐기 또는 쌍 해제)되면 바로. 제어 서버에 닿지 않으면 마지막 확인 성공부터 유예(`control_unreachable_grace_seconds`, 기본 60초)가 지난 뒤. 끊으면 WireGuard 피어를 지우고 다음 시도를 기다린다.
-- 실험망 관측: 폐기 뒤 1.975~2.075초에 끊김, 유예 6초(실험값)에서 마지막 확인 성공 뒤 6.014~6.020초에 끊김.
+- 실험망 관측: 폐기 뒤 1.975~2.075초에 끊김, 유예 6초(실험값)에서 마지막 확인 성공 뒤 6.014~6.020초에 끊김. 쌍 취소 뒤 1.86~1.97초에 끊김, 다시 승인한 뒤 28.5~28.7초에 다시 연결을 받음(2026-12-23, 6회. 거부된 동안의 확인 간격이 30초다).
 - 거부된 동안은 30초마다 조회한다.
 
 ### 7.2 요구 사항
