@@ -36,7 +36,7 @@ foreach ($round in 1..5) {
     Stop-Capture "w3-edge$round"
     $senders.Stop()
     $later = @($sent.ToArray() | Where-Object { $_ -gt $applied }).Count
-    Check "$round 차단 적용 뒤에도 계속 보내려 함(시험이 유효함)" ($later -gt 20) "$later번"
+    Check "$round 차단 적용 뒤에도 계속 보내려 함(시험이 유효함)" ($later -gt 20) "${later}번"
     Check "$round 차단됨, 종료 코드 1" ($process.ExitCode -eq 1 -and (Get-OwnFilterCount) -eq $FiltersBlocked)
     "edge$round start=$started applied=$applied end=$finished 초당=$([Diagnostics.Stopwatch]::Frequency) 로그=$line"
 }

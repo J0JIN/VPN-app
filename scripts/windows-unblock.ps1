@@ -64,7 +64,7 @@ try {
 } finally {
     [void][HomeVpnWfp]::FwpmEngineClose0($engine)
 }
-"HomeVPN WFP 필터 $deleted개와 sublayer, provider를 지움(없던 것은 건너뜀)"
+"HomeVPN WFP 필터 ${deleted}개와 sublayer, provider를 지움(없던 것은 건너뜀)"
 
 if ($StateDir) {
     foreach ($name in 'state.json', 'state.tmp') {
