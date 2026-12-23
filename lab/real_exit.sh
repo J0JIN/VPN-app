@@ -8,7 +8,8 @@
 #   (없으면 공용 확인 서비스). 어느 쪽이든 아래 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다.
 #   HV_REACH_CHECK=<IPv4:포트>로 전달 확인 대상을 바꾼다(기본 1.1.1.1:443).
 #   HV_REVOKED=1을 더하면 게이트웨이에서 이 기기의 피어를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
-#   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)도 HV_REVOKED=1을 주고, HV_BLOCKED_LABEL에 결과에 적을 설명을 준다.
+#   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)도 HV_REVOKED=1을 주고, HV_BLOCKED_LABEL에 결과에 적을 설명을,
+#   HV_BLOCKED_REASON에 기대하는 오류 문구(예: "송신 IP")를 준다.
 #
 # 필요: unshare, slirp4netns, curl, dig, openssl, ping, ss, pgrep, bc, python3, client/target/release/homevpn.
 # 네임스페이스 안의 /run은 비우므로 클라이언트 키는 /run 밖에 둔다. 결과는 .lab/results/real-exit-*.txt.
@@ -151,7 +152,7 @@ connect_ms() { for i in 1 2 3 4 5; do curl -s -o /dev/null -m 3 -w '%{time_conne
 down_mbps() { curl -s -o /dev/null -m 60 -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=10000000' | awk '{printf "%.1f", $1*8/1e6}'; }
 up_mbps() { head -c 5000000 /dev/zero | curl -s -o /dev/null -m 60 -w '%{speed_upload}' --data-binary @- 'https://speed.cloudflare.com/__up' | awk '{printf "%.1f", $1*8/1e6}'; }
 
-blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트>
+blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트> <기대 오류 문구>
   capture_start $1
   local start exit_code elapsed
   start=$(date +%s.%N)
@@ -163,6 +164,7 @@ blocked_case() { # blocked_case <출구> <설명> <게이트웨이 UDP 포트>
   note "$2: connect 소요 ${elapsed}초(제한 ${TIMEOUT}초), 오류: $(hv status --json | grep -o '"error": *"[^"]*"')"
   blocked() { [ $exit_code = 1 ] && [ "$(echo "$elapsed < $TIMEOUT + 1" | bc)" = 1 ] && status_is BLOCKED "$1"; }
   check "$2: 종료 코드 1, BLOCKED, 출구 $1 유지, 제한 시간 + 1초 안" blocked $1
+  check "$2: 오류 원인에 '$4'" grep -q "$4" $R/status-last.json
   check "$2: BLOCKED 상태에서 hv0 없음" fails ip link show hv0
   check "$2: 캡처에 게이트웨이 UDP 말고 나간 패킷 없음" no_leak $1 $3
   report_capture $1 $3
@@ -184,7 +186,7 @@ fi
 check "연결 전: slirp DNS(10.0.2.3, ISP DNS 역할) 응답" test -n "$(dig +short +time=3 +tries=1 @10.0.2.3 example.com A)"
 # 게이트웨이의 PEERS에서 이 기기를 뺐을 때(폐기) 연결이 거부되는지만 본다.
 if [ "${HV_REVOKED:-}" = 1 ]; then
-  blocked_case seoul "${HV_BLOCKED_LABEL:-폐기한 피어(게이트웨이 PEERS에서 뺌)}" 51820
+  blocked_case seoul "${HV_BLOCKED_LABEL:-폐기한 피어(게이트웨이 PEERS에서 뺌)}" 51820 "${HV_BLOCKED_REASON:-핸드셰이크 시간 초과}"
   note "합계: 통과 $pass, 실패 $failed. 결과: $RESULTS"
   [ $failed = 0 ]; exit
 fi
@@ -225,8 +227,8 @@ hv disconnect
 check "disconnect: 종료 코드 0, 연결 전과 같음(경로, 규칙, 링크, 주소, nft, DNS)" same_as_before after-disconnect
 check "disconnect 뒤: 출발지가 연결 전 주소" test "$(egress)" = "$host_ip"
 
-blocked_case unreachable "게이트웨이 응답 없음(열리지 않은 포트 51821)" 51821
-blocked_case wrongkey "틀린 게이트웨이 공개키" 51820
+blocked_case unreachable "게이트웨이 응답 없음(열리지 않은 포트 51821)" 51821 "핸드셰이크 시간 초과"
+blocked_case wrongkey "틀린 게이트웨이 공개키" 51820 "핸드셰이크 시간 초과"
 
 note "합계: 통과 $pass, 실패 $failed. 결과: $RESULTS"
 [ $failed = 0 ]

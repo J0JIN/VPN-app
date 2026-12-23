@@ -45,8 +45,11 @@ home_json() { # home_json <이름> <Home Agent 공개키>
       "control_key": "$R/cli-control.key", "control_ca": "$C/ca.pem", "stun_server": "$SERVER:3478"}
 EOF
 }
+# 클라우드 출구 하나는 reach_check가 없는 옛 설정이다. 집 연결은 그것과 상관없이 돼야 한다.
 cat > $R/config.json << EOF
-{"private_key_file": "$R/cli.key", "state_dir": "$STATE_DIR", "connect_timeout_seconds": $TIMEOUT, "exits": {},
+{"private_key_file": "$R/cli.key", "state_dir": "$STATE_DIR", "connect_timeout_seconds": $TIMEOUT,
+  "exits": {"old": {"endpoint": "$SERVER:51820", "public_key": "$(cat $R/home.pub)", "tunnel_address": "10.66.0.2/32",
+    "tunnel_check_ip": "10.66.0.1", "dns": ["$DNS"], "egress_check": "10.66.0.1:8080", "expected_egress_ip": "$SERVER"}},
   "homes": {
 $(home_json home "$(cat $R/home.pub)"),
 $(home_json wrongkey "$(cat $R/cli.pub)")

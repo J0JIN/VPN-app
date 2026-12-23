@@ -410,7 +410,7 @@ HV_GATEWAY=<공인 IPv4> HV_GATEWAY_KEY=<게이트웨이 공개키> HV_CLIENT_KE
 
 - 결과는 `.lab/results/real-exit-*.txt`, 마지막 줄이 `합계: 통과 N, 실패 0`이면 합격이다. 종료 코드도 0이다.
 - `HV_EGRESS_CHECK=10.66.0.1:8080`을 더하면 클라이언트 설정의 `egress_check`를 게이트웨이의 확인 엔드포인트(4.8)로 한다. 없으면 공용 확인 서비스다. 어느 쪽이든 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다. 엔드포인트를 쓰면 "엔드포인트가 게이트웨이 공인 IP를 답함"과 "터널 밖에서 그 포트에 닿지 않음" 항목이 더해진다.
-- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다. 다른 이유로 BLOCKED를 기대할 때(엔드포인트가 송신 IP를 모름 등)도 `HV_REVOKED=1`을 주고, 결과에 적을 설명을 `HV_BLOCKED_LABEL`에 준다.
+- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다. 다른 이유로 BLOCKED를 기대할 때(엔드포인트가 송신 IP를 모름 등)도 `HV_REVOKED=1`을 주고, 결과에 적을 설명을 `HV_BLOCKED_LABEL`에, 기대하는 오류 문구를 `HV_BLOCKED_REASON`에 준다(기본은 `핸드셰이크 시간 초과`).
 - 확인 서비스는 `checkip.amazonaws.com`(평문 HTTP, 실행 때 DNS로 얻은 IPv4), DNS 확인은 터널 안 `1.1.1.1`의 `whoami.cloudflare`다. 인터넷이 필요하다.
 - "게이트웨이 제한" 항목은 연결이 안 되는 것만 본다. 게이트웨이 nft가 막았는지는 서버의 차단 카운터(4.9)로 따로 확인한다.
 - 강제 종료 뒤 정리, 손 복구, 전달 트래픽 등 서버와 무관한 클라이언트 동작은 격리 실험망(`make lab-exit`)에서 본다.

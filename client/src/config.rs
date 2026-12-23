@@ -77,13 +77,29 @@ pub struct Exit {
 
 impl Exit {
     pub fn required_reach_check(&self, name: &str) -> Result<SocketAddrV4, String> {
-        self.reach_check.ok_or_else(|| {
+        let target = self.reach_check.ok_or_else(|| {
             format!(
                 "exits.{name}.reach_check가 없어 연결하지 않음(지금의 연결과 차단은 그대로). \
                  출구가 트래픽을 실제로 내보내는지 확인할 대상이 필요하다. 설정의 {name}에 \
                  \"reach_check\": \"<늘 켜져 있는 바깥 서버의 IPv4>:443\"을 넣고 다시 연결할 것(게이트웨이 자신의 주소는 안 됨)"
             )
-        })
+        })?;
+        // 게이트웨이나 이 기기가 직접 답하는 주소는 전달이 고장 나도 닿으므로 확인이 되지 않는다.
+        let address = *target.ip();
+        if address.is_loopback()
+            || [
+                *self.endpoint.ip(),
+                self.tunnel_check_ip,
+                self.tunnel_address,
+            ]
+            .contains(&address)
+        {
+            return Err(format!(
+                "exits.{name}.reach_check({target})가 게이트웨이나 이 기기의 주소라 연결하지 않음(지금의 연결과 차단은 그대로). \
+                 게이트웨이가 전달해야 닿는 바깥 서버의 주소로 바꿀 것"
+            ));
+        }
+        Ok(target)
     }
 }
 
@@ -278,6 +294,21 @@ mod tests {
             Ok("192.0.2.20:443".parse().unwrap())
         );
         assert!(parse(&sample(r#", "reach_check": "example.com:443""#)).is_err());
+        // 송신 IP 확인 서비스가 바깥에 있으면 같은 서버를 써도 된다.
+        let mut shared = parse(&sample(r#", "reach_check": "192.0.2.10:80""#)).unwrap();
+        let exit = shared.exits.get_mut("seoul").unwrap();
+        exit.egress_check = "192.0.2.10:8080".parse().unwrap();
+        assert!(exit.required_reach_check("seoul").is_ok());
+        for own in [
+            "203.0.113.10:22",
+            "10.66.0.1:8080",
+            "10.66.0.2:80",
+            "127.0.0.1:80",
+        ] {
+            let config = parse(&sample(&format!(r#", "reach_check": "{own}""#))).unwrap();
+            let error = config.exits["seoul"].required_reach_check("seoul");
+            assert!(error.unwrap_err().contains(own));
+        }
     }
 
     fn with_home(home_override: &str) -> String {

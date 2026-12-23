@@ -402,10 +402,11 @@ else
   # 차단된 채 설정이 옛것이어도(새 버전으로 바꾼 경우) 풀 수 있어야 한다.
   hv connect endpoint
   old_status=$(CONFIG=$R/config-old.json status_is BLOCKED endpoint && echo yes)
+  snapshot blocked
   CONFIG=$R/config-old.json hv connect endpoint; rc=$?
-  still_blocked=$(status_is BLOCKED endpoint && echo yes)
+  snapshot blocked-refused
   check "차단 중 옛 설정: status는 BLOCKED, connect는 거부(종료 코드 2)하고 차단은 그대로" \
-    test "$old_status" = yes -a $rc = 2 -a "$still_blocked" = yes
+    test "$old_status" = yes -a $rc = 2 -a -z "$(diff $R/snap-blocked $R/snap-blocked-refused)" -a "$(grep -c 'table inet homevpn' $R/snap-blocked-refused)" -ge 1
   CONFIG=$R/config-old.json hv disconnect; rc=$?
   check "차단 중 옛 설정의 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before old-config-after)"
   ip netns exec gw sysctl -qw net.ipv4.ip_forward=1

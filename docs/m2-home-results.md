@@ -359,7 +359,7 @@ push 전에 분리된 맥락의 리뷰 에이전트로 브랜치 범위(`origin/
 |---|---|
 | `client/src/home.rs` | 집 출구 연결. 차단표 단계, 후보 교환, ICE, WireGuard·정책 라우팅·DNS, 어댑터와 검증, 연결 프로세스 관리 |
 | `client/src/main.rs` | `connect`가 `homes`의 이름이면 `home.rs`로 보낸다. `disconnect`는 연결 프로세스를 먼저 끝낸다. `status`는 집 출구면 연결 프로세스도 본다. `check_forwarding`(전달 확인)은 두 출구가 같이 쓴다 |
-| `client/src/config.rs` | `homes` 항목(선택), 출구의 `reach_check`(선택) |
+| `client/src/config.rs` | `homes` 항목(선택), 출구의 `reach_check`(이때는 선택, 2026-12-23부터 필수) |
 | `client/src/platform/linux.rs` | 소켓 표시(`SO_MARK`), 연결 전에 표시를 단 TCP 연결, WireGuard 수신 포트 조회 |
 | `lab/home.sh` | `make lab-home`, `make lab-home-blocked` |
 
