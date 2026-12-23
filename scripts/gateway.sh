@@ -94,7 +94,8 @@ EOF
 # 대가로 다시 올릴 때 연결이 잠깐 끊긴다.
 if wireguard_exists; then ip link del "$WG_INTERFACE"; fi
 ip link add "$WG_INTERFACE" type wireguard
-"$PYTHON" - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
+# -I: 손으로 부른 사람의 현재 폴더에 있는 pyroute2.py를 root로 읽지 않게 한다.
+"$PYTHON" -I - "$WG_INTERFACE" "$PRIVATE_KEY_FILE" "$LISTEN_PORT" $PEERS << 'EOF'
 import sys
 from pyroute2 import WireGuard
 interface, key_file, port, peers = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]

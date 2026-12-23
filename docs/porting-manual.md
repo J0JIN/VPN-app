@@ -145,7 +145,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-home` | cli에서 `homevpn connect home --path direct`, home에서 Home Agent. 연결, 송신 IP, 중계 0, DNS, 단계별 누수 캡처, Ctrl+C·강제 종료 뒤, 해제, 폐기. 1회. 2026-12-22 실행: 36개 항목 통과, 76초 |
 | `make lab-home-blocked` | 직접 UDP 차단, 집 PC의 전달 고장, 잘못된 Home Agent 공개키가 BLOCKED로 끝나는지, 검증 중 해제. 2026-12-22 실행: 30개 항목 통과, 59초 |
 | `make lab-stun` | 실험망의 STUN을 서울 서버용 응답기(`scripts/stun_responder.py`)와 nft 규칙(`stun-firewall.nft`)으로 바꿔 `lab-rust`, `lab-agent`(3회), `lab-home`을 돌린다. 후보 교환은 `lab/server.py --no-stun`이 맡는다. 2026-12-22 실행: lab-rust 5개 모두 합격, lab-agent 3회와 lab-home 모두 통과 36·실패 0, 222초 |
-| `make lab-revoke` | 기기 폐기 스크립트(`scripts/revoke_device.py`)가 제어 서버와 게이트웨이를 함께 다루는지. 정상, 재실행, 한쪽 고장, 같은 키, 동시 폐기, 빈 `PEERS`로 다시 올리기, 다른 기기의 터널 유지. 1회. 2026-12-23 실행: 33개 항목 통과 |
+| `make lab-revoke` | 기기 폐기 스크립트(`scripts/revoke_device.py`)가 제어 서버와 게이트웨이를 함께 다루는지. 정상, 재실행, 한쪽 고장, 같은 키, 동시 폐기, 빈 `PEERS`로 다시 올리기, 다른 기기의 터널 유지. 1회. 2026-12-23 실행: 35개 항목 통과 |
 | `make lab-real-home` | 임시 EC2에서 돌릴 실제 회선 시험(`lab/real_home.sh`)의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 미리 확인한다 |
 | `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
@@ -1016,7 +1016,7 @@ sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/ho
 
 **쌍 이력으로 DB 옮기기.** 새 코드가 DB를 처음 열 때(서비스 시작이나 관리 명령) 이력 표 `pair_history`를 만들고 이미 승인된 쌍을 넣는다. **새 코드의 관리 명령을 한 번 부르기만 해도 옮겨진다**(`list`처럼 읽는 명령도). 그래서 배포 순서는 이렇다.
 
-1. 이전 코드가 설치된 상태에서 아래 "DB 백업"을 한다.
+1. 이전 코드가 설치된 상태에서 위의 "DB 백업"을 한다.
 2. 6.2의 명령으로 새 코드를 설치한다(`--init` 없이). 서비스가 다시 시작하면서 옮긴다.
 3. `admin list`가 갱신 전과 같은 기기를, `admin pairs`가 승인된 쌍을 보이는지 확인한다.
 

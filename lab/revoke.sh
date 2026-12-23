@@ -161,8 +161,8 @@ check "빈 PEERS: 인터페이스와 차단표가 있고 피어는 없음" empty
 ip -n gw link del wg0
 check "인터페이스가 없음: 실패로 끝남" refuses phone
 gateway_up
-home_device() { revoke home && says '^확인  게이트웨이에서 찾은 피어: 원래 없는 기기'; }
-check "게이트웨이에 피어가 없는 집 역할 기기: 성공하고 원래 없다고 알림" home_device
+home_device() { revoke home && says '^확인  게이트웨이에서 찾은 피어: 등록된 공개키의 피어 없음\(집 역할'; }
+check "게이트웨이에 피어가 없는 집 역할 기기: 성공하고 없다고 알림" home_device
 mkdir $R/planted
 echo "open('$R/planted/loaded', 'w')" > $R/planted/pyroute2.py
 from_planted() {
@@ -183,10 +183,17 @@ store.approve_device("phone-2", "client", "fingerprint-phone-2", sys.argv[3])
 EOF
 sed -i "s|^PEERS=.*|PEERS=\"$LAPTOP $PHONE\"|" $CONF
 gateway_up
+# 다른 실행이 잠근 동안에는 설정도 DB도 바꾸지 않고 기다린다. 잠금을 부르지 않으면 여기서 드러난다.
+exec 9< $R
+flock 9
 both=""
 for n in laptop-2 phone-2; do
-  ip netns exec gw python3 scripts/revoke_device.py $n --dir $C --config $CONF --account "" > $R/$n.txt 2>&1 & both="$both $!"
+  ip netns exec gw python3 scripts/revoke_device.py $n --dir $C --config $CONF --account "" > $R/$n.txt 2>&1 9<&- & both="$both $!"
 done
+sleep 2
+waiting() { [ "$(peers_in_config)" = "$LAPTOP $PHONE" ] && ! revoked laptop-2 && ! revoked phone-2; }
+check "다른 실행이 잠근 동안: 2초가 지나도 설정과 DB가 그대로" waiting
+exec 9<&-
 both_rc=0
 for p in $both; do wait $p || both_rc=1; done
 both_removed() { [ $both_rc = 0 ] && [ -z "$(peers_in_config)" ]; }

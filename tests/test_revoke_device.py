@@ -83,10 +83,10 @@ class GatewayConfigTest(unittest.TestCase):
     def test_removed_before(self):
         self.write(f'PEERS="{TARGET},10.66.0.2/32"')
         gateway = Gateway(self.path)
-        self.assertFalse(gateway.removed_before("laptop", TARGET))
+        self.assertFalse(gateway.removed_before(TARGET))
         gateway.remove_from_config("laptop", TARGET)
-        self.assertTrue(gateway.removed_before("laptop", TARGET))
-        self.assertFalse(gateway.removed_before("laptop", OTHER))
+        self.assertTrue(gateway.removed_before(TARGET))
+        self.assertFalse(gateway.removed_before(OTHER))
 
     def test_unusual_shape_is_not_touched(self):
         self.write(f'KEY="{TARGET}"\nPEERS="$KEY,10.66.0.2/32 {OTHER},10.66.0.3/32"')
@@ -141,11 +141,11 @@ class FakeGateway:
         if not self.configured(key):
             return None
         self.config.remove(key)
-        self.removed.add((name, key))
+        self.removed.add(key)
         return "backup"
 
-    def removed_before(self, name, key):
-        return (name, key) in self.removed
+    def removed_before(self, key):
+        return key in self.removed
 
     def live(self, remove=None):
         if self.live_broken:
@@ -211,6 +211,24 @@ class RevokeTest(unittest.TestCase):
         # 그 기기까지 폐기하면 피어를 지운다
         self.assertTrue(self.revoke(control, gateway, "laptop2")[0])
         self.assertEqual(gateway.interface, [OTHER])
+        self.assertTrue(self.revoke(control, gateway)[0])  # 옛 이름으로 다시 실행해도 된다
+
+    def test_peer_only_on_interface(self):
+        control, gateway = FakeControl(), FakeGateway()
+        gateway.config.remove(TARGET)
+        self.assertTrue(self.revoke(control, gateway)[0])
+        self.assertEqual(gateway.interface, [OTHER])
+        # 지웠다는 기록이 없어 다시 실행하면 확인하지 못한다. 안내한 대로 알려 주면 된다.
+        passed, output = self.revoke(control, gateway)
+        self.assertFalse(passed)
+        self.assertIn("인터페이스에서만 지움", output)
+        self.assertTrue(self.revoke(control, gateway, no_gateway_peer=True)[0])
+
+    def test_without_lock_only_control_is_revoked(self):
+        control, gateway = FakeControl(), FakeGateway()
+        self.assertFalse(self.revoke(control, gateway, locked=False)[0])
+        self.assertIsNotNone(control.rows["laptop"]["revoked_at"])
+        self.assertEqual((gateway.config, gateway.interface), ([TARGET, OTHER], [TARGET, OTHER]))
 
 
 if __name__ == "__main__":

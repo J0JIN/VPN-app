@@ -12,6 +12,7 @@
 """
 import argparse
 import base64
+import glob
 import json
 import os
 import re
@@ -132,10 +133,10 @@ class Gateway:
     def backup(self, name):
         return f"{self.path}.before-revoke-{name}"
 
-    def removed_before(self, name, public_key):
-        """지난 실행이 이 피어를 설정에서 지웠는지. 그때 남긴 사본으로 안다."""
-        return os.path.exists(self.backup(name)) and any(
-            same_key(entry.split(",", 1)[0], public_key) for entry in self.read(self.backup(name))[0])
+    def removed_before(self, public_key):
+        """지난 실행이 이 피어를 설정에서 지웠는지. 그때 남긴 사본으로 안다. 같은 키를 쓰던 다른 이름의 사본도 본다."""
+        return any(same_key(entry.split(",", 1)[0], public_key)
+                   for path in glob.glob(glob.escape(self.path) + ".before-revoke-*") for entry in self.read(path)[0])
 
     def live(self, remove=None):
         """떠 있는 인터페이스의 피어 공개키. remove를 주면 그 피어를 먼저 지운다."""
@@ -165,8 +166,8 @@ class Control:
         run(*self.command, "revoke", name, cwd=self.code)
 
 
-def revoke(control, gateway, name, no_gateway_peer=False):
-    """모두 확인되면 True."""
+def revoke(control, gateway, name, no_gateway_peer=False, locked=True):
+    """모두 확인되면 True. 잠그지 못했으면(locked=False) 게이트웨이는 건드리지 않는다."""
     results, found = [], []
 
     def attempt(label, function):
@@ -227,12 +228,17 @@ def revoke(control, gateway, name, no_gateway_peer=False):
         return count == 0, f"{count}개"
 
     def peer_known():
-        if found or gateway.removed_before(name, public_key):
-            return True, "등록된 공개키의 피어를 찾아 지움"
-        if device["role"] == "home" or no_gateway_peer:
-            return True, "원래 없는 기기"
+        if found:
+            return True, "등록된 공개키의 피어가 있었음"
+        if gateway.removed_before(public_key):
+            return True, "등록된 공개키의 피어를 지난 실행이 설정에서 지움"
+        if device["role"] == "home":
+            return True, "등록된 공개키의 피어 없음(집 역할 기기)"
+        if no_gateway_peer:
+            return True, "등록된 공개키의 피어 없음(--no-gateway-peer로 알려 줌)"
         return False, ("등록된 공개키의 피어를 찾지 못함. 이 기기가 다른 키로 들어 있으면 그 피어를 손으로 지운다. "
-                       "서울 출구를 쓰지 않던 기기면 --no-gateway-peer를 준다")
+                       "아래의 남은 피어에 이 기기의 것이 없으면(서울 출구를 쓰지 않음, 이미 손으로 지움, "
+                       "지난 실행이 인터페이스에서만 지움) --no-gateway-peer를 붙여 다시 실행한다")
 
     def config_absent():
         left, rest = gateway.configured(public_key), gateway.read()[0]
@@ -244,7 +250,10 @@ def revoke(control, gateway, name, no_gateway_peer=False):
         return not left, f"{'남아 있음' if left else '없음'}. 지금 피어: {' '.join(keys) or '없음'}"
 
     attempt("제어 서버", revoke_in_control)
-    if sharing:
+    if not locked:
+        print("실패  게이트웨이: 다른 실행과 겹치지 않게 잠그지 못해 피어를 건드리지 않음")
+        results.append(False)
+    elif sharing:
         print(f"실패  게이트웨이: 폐기되지 않은 다른 기기({', '.join(sharing)})가 같은 공개키를 써서 피어를 건드리지 않음. "
               "인증서만 갱신해 이름이 바뀐 것이면 더 할 일이 없다")
         results.append(False)
@@ -253,7 +262,7 @@ def revoke(control, gateway, name, no_gateway_peer=False):
         attempt("게이트웨이 인터페이스", remove_from_interface)
     verify("제어 서버의 폐기", control_revoked)
     verify("제어 서버의 활성 세션", control_sessions)
-    if not sharing:
+    if locked and not sharing:
         verify("게이트웨이에서 찾은 피어", peer_known)
         verify("게이트웨이 설정의 피어", config_absent)
         verify("게이트웨이 인터페이스의 피어", interface_absent)
@@ -267,16 +276,16 @@ def main():
     parser.add_argument("--dir", default="/var/lib/homevpn-control")
     parser.add_argument("--config", default="/etc/homevpn-gateway/gateway.conf")
     parser.add_argument("--account", default="homevpn-control", help="제어 서버의 서비스 계정. 빈 값이면 지금 계정")
-    parser.add_argument("--no-gateway-peer", action="store_true", help="게이트웨이에 피어가 원래 없는 기기")
+    parser.add_argument("--no-gateway-peer", action="store_true", help="게이트웨이에 이 기기의 피어가 없는 것이 맞다고 알려 준다")
     args = parser.parse_args()
     gateway = Gateway(args.config)
     try:
         gateway.lock()
         locked = True
-    except OSError as error:  # 설정 폴더를 열 수 없어도 제어 서버의 폐기는 한다
-        print(f"실패  동시 실행 잠금: {error}")
+    except OSError as error:  # 설정 폴더를 잠글 수 없어도 제어 서버의 폐기는 한다
+        print(f"설정 폴더 잠금: 하지 못함({error})")
         locked = False
-    passed = revoke(Control(args.dir, args.account), gateway, args.name, args.no_gateway_peer) and locked
+    passed = revoke(Control(args.dir, args.account), gateway, args.name, args.no_gateway_peer, locked)
     print("결과: 모두 확인됨" if passed else "결과: 실패가 있음. 위의 '실패'와 '하지 못함'을 고치고 다시 실행한다")
     sys.exit(0 if passed else 1)
 
