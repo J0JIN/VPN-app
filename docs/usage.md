@@ -13,8 +13,8 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 | 서울 서버 출구(`homevpn connect <출구 이름>`) | 동작 | 격리 실험망과 실서버에서 검증. 실서버 검증(2026-12-21~22)은 실제 서울 게이트웨이(Lightsail)에 연결했지만, 클라이언트는 집 PC의 비특권 격리 네임스페이스였다(slirp4netns로 인터넷에 나감). 실제 노트북에서는 아직 실행하지 않았다 |
 | 서울 게이트웨이 운영(재부팅 뒤 자동 시작, 피어 폐기) | 동작 | 실서버에서 재부팅 1회, 폐기 1회 확인 |
 | 제어 서버(기기 승인, 폐기, 세션 발급, 후보 교환) | 동작 | 서울 서버에 상주 서비스로 배포(2026-12-22). 집 PC의 격리 네임스페이스에서 인터넷을 거쳐 Python 클라이언트로 검증했다(`lab/real_control.sh`). Rust 클라이언트(rustls)와의 상호 인증은 실험망에서만 확인 |
-| 집 출구(`homevpn connect <집 이름> --path direct`) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). **실제 회선에서는 아직 쓸 수 없다**: 서울 서버의 STUN 응답기는 설치했지만 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다 |
-| Home Agent(`homevpn agent`, 집 PC) | 실험망에서 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). systemd 유닛과 설치 스크립트가 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
+| 집 출구(`homevpn connect <집 이름> --path direct`) | 동작 | 격리 실험망의 두 NAT 뒤에서 Home Agent에 직접 경로로 연결하고, 송신 IP가 집 NAT 주소이며, 연결 중·실패·강제 종료·폐기 뒤 누수 0을 확인했다(`make lab-home`, `make lab-home-blocked`). 실제 회선에서는 2026-12-23에 집 PC와 임시 EC2 사이에서 3회 연결과 폐기를 확인했다. 클라이언트는 EC2의 격리 네임스페이스였다. 실제 노트북과 이동통신망에서는 아직 실행하지 않았다([m2-home-results.md](m2-home-results.md)의 ⑧) |
+| Home Agent(`homevpn agent`, 집 PC) | 동작 | 격리 실험망의 두 NAT 뒤에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고, 집 LAN·공유기·관리 포트·집 공인 주소를 막고, 폐기 뒤 약 2초에 끊고, 죽은 뒤 다시 시작과 정리(`agent cleanup`), 집 PC의 관리 포트·인터넷·경로·DNS 보존을 검증했다(`make lab-agent` 3회). 2026-12-23에 실제 집 PC에 systemd 유닛으로 설치해 실제 회선에서 확인했다. 재부팅 뒤 자동 시작은 아직 보지 않았다. 아래 "집 PC의 Home Agent", 설치는 [porting-manual.md](porting-manual.md) 7장 |
 | 집 중계(TURN), `--path auto`·`relay` | 없음 | M3 |
 | 품질 값(RTT, 지터, 손실률, 중계 사용량) | 없음 | `status`에서 항상 `null`. M4 |
 | Windows 클라이언트(서울 출구) | 가상 머신에서 동작 | CPU 1개짜리 Windows 11 가상 머신에서 연결, 해제, 강제 종료, 재부팅 뒤 차단을 확인했다. 실제 Windows PC에서는 아직 실행하지 않았다. 서비스와 화면은 없고 관리자 창에서 명령으로 쓴다. 아래 "Windows 클라이언트", 결과는 [m5-results.md](m5-results.md) |
@@ -169,7 +169,7 @@ homevpn: seoul: CONNECTED
 
 ### `homevpn connect <집 이름> [--path direct]`
 
-설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. **실험망에서만 확인했다**(`make lab-home`, `make lab-home-blocked`). 실제 회선에서는 아직 쓸 수 없다. 서울 서버의 STUN 응답기는 설치했고, 기기 등록과 쌍 승인, 집 PC의 Agent 설치, 두 회선 시험이 남았다.
+설정의 `homes`에 있는 이름이면 집 출구(Home Agent)로 연결한다. Linux 전용이다. 실험망(`make lab-home`, `make lab-home-blocked`)과 실제 회선(집 PC와 임시 EC2, 2026-12-23)에서 확인했다. 실제 노트북과 이동통신망에서는 아직 실행하지 않았다. 쓰려면 두 기기의 등록과 쌍 승인, 집 PC의 Agent 설치가 먼저 필요하다.
 
 - **연결 프로세스가 앞에서 계속 돈다.** 집 출구는 어댑터(루프백 UDP ↔ ICE 소켓)가 살아 있어야 터널이 흐르기 때문이다. CONNECTED를 출력한 뒤에도 명령이 끝나지 않는다. 다른 터미널에서 `status`를 본다. 서비스로 돌릴 때는 systemd 등이 이 명령을 그대로 띄운다(유닛은 아직 없다).
 - **끝낼 때는 `homevpn disconnect`.** 연결 프로세스에 SIGTERM을 보내고 끝날 때까지(최대 5초, 넘으면 SIGKILL) 기다린 뒤 클라우드 출구와 같은 순서로 정리한다. 연결 프로세스는 종료 코드 0으로 끝난다.
@@ -382,7 +382,7 @@ nft delete table inet homevpn
 
 ## 집 PC의 Home Agent
 
-집 PC에서 root로 돈다. 실험망에서만 실행했다. systemd 유닛과 설치 스크립트는 있지만 실제 집 PC에는 아직 설치하지 않았다(sudo 필요, 사용자와 함께 예정). 설치와 설정은 [porting-manual.md](porting-manual.md) 7장, 세부 명령과 설치 직후 확인 목록은 [home-agent-install.md](home-agent-install.md).
+집 PC에서 root로 돈다. 실험망에서 확인한 뒤 2026-12-23에 실제 집 PC에 systemd 유닛으로 설치했다. 다시 시작한 Agent는 직전 세션에 먼저 붙으므로 `WAITING`이 되기까지 최대 30초 기다린다. 설치와 설정은 [porting-manual.md](porting-manual.md) 7장, 세부 명령과 설치 직후 확인 목록은 [home-agent-install.md](home-agent-install.md).
 
 ```
 homevpn agent            # Agent 실행. 유닛이 띄운다(homevpn-agent.service)
@@ -539,7 +539,7 @@ sudo systemctl restart homevpn-gateway
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.
 - **서울 출구에 연결된 동안은 제어 서버에 닿지 않는다.** 게이트웨이가 터널에서 자기 공인 IP로 가는 것을 막기 때문이다(차단 대역). 지금은 서울 출구와 집 직접 연결을 함께 쓰지 않으므로 문제가 없다. 관리 명령도 서버 안에서 한다.
-- 집 출구는 실제 회선에서 아직 쓸 수 없다. 서울 서버의 제어 서버와 STUN 응답기는 배포했지만([porting-manual.md](porting-manual.md) 6장), 기기 등록과 쌍 승인(6.4), 집 PC의 Agent 설치(7장), 두 회선 시험이 남았다. 별도의 송신 IP 확인 서버는 필요 없다.
+- 집 출구는 실제 회선에서 집 PC와 임시 EC2 사이로만 확인했다. 집 PC 재부팅 뒤 자동 시작, 처리량, 장시간 유지, 이동통신망에서 WireGuard와 Agent를 거친 연결, 실제 노트북 클라이언트는 확인하지 않았다. Agent는 클라이언트 하나만 받으므로 기기를 바꾸면 `agent.json`의 `peer`와 `peer_public_key`도 바꾼다.
 - 집 출구: Agent가 집 공인 주소를 확인하지 못하면(STUN 무응답이고 직접 가진 공인 주소도 하나가 아닐 때) 연결되지 않는다. 그 주소를 막을 수 없어 터널을 열지 않는다.
 - 집 출구: Agent는 연결을 시작할 때 본 집 공인 주소를 터널에서 막는다. 연결 중에 집 공인 주소가 바뀌면 새 주소는 다음 연결부터 막힌다. 업링크가 둘인 집 PC에서는 한쪽 공인 주소를 막지 못할 수 있다(코드로 확인, 시험 안 함).
 - 집 출구: 진단 포트가 답하는 집 주소는 Agent가 STUN으로 본 주소다. 같은 내부 주소를 같은 공인 주소로 묶지 않는 NAT나 업링크가 둘인 집 PC에서는 터널 트래픽의 실제 송신 주소와 다를 수 있다(RFC 근거, 실측 아님).

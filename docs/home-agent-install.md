@@ -1,6 +1,6 @@
 # Home Agent 설치 (집 PC)
 
-집 PC에 Home Agent(`homevpn agent`)를 systemd 서비스로 설치하는 절차다. 설치는 sudo가 필요해 사용자와 함께 한다. 이 문서의 절차와 유닛은 실험망에서 유닛 없이 확인할 수 있는 부분만 확인했다(아래 "확인한 것과 하지 않은 것").
+집 PC에 Home Agent(`homevpn agent`)를 systemd 서비스로 설치하는 절차다. 설치는 sudo가 필요하다. 2026-12-23에 이 절차로 실제 집 PC에 설치했다. 확인한 범위는 아래 "확인한 것과 하지 않은 것"에 있다.
 
 집 PC는 원격 관리(SSH)로 쓰는 기기다. 설치 중 접속을 잃지 않게 다음 두 가지를 지킨다.
 
@@ -118,7 +118,7 @@ sudo bash scripts/install-agent.sh
 5. `sudo nft list table inet homevpn_agent`의 두 filter 체인이 `policy accept`이다. `sysctl net.ipv4.ip_forward`가 1, `ip_forward.original`이 설치 전 값이다.
 6. 집 PC의 다른 서비스(컨테이너 등)와 집 LAN의 다른 기기에서 집 PC로의 접속이 그대로 된다.
 7. 유닛 동작:
-   - `sudo systemctl kill -s KILL homevpn-agent` → 5초 뒤 다시 active, `WAITING`. 그 사이 ExecStopPost가 정리하고 다시 시작한다.
+   - `sudo systemctl kill -s KILL homevpn-agent` → 5초 뒤 다시 active. `WAITING`은 최대 30초 기다린다(직전 세션을 다시 시도하고, 상대가 없으면 약 15초 뒤 그만둔다). 그 사이 ExecStopPost가 정리하고 다시 시작한다.
    - `sudo systemctl stop homevpn-agent` → `nft list table inet homevpn_agent`가 없음, 터널 인터페이스 없음, `ip_forward`가 원래 값. 되돌림 예약이 남아 있을 때만(`systemctl is-active homevpn-agent-revert.timer`) `sudo systemctl start homevpn-agent`로 다시 켠다. 없으면 설치 명령을 다시 실행한다.
    - `systemd-analyze security homevpn-agent`의 노출 점수를 기록한다.
 8. `systemctl list-timers homevpn-agent-revert.timer`로 남은 시간을 본다. 2분 아래거나 이미 멈췄으면 설치 명령을 다시 실행해 10분을 새로 얻는다. 그다음 `sudo bash scripts/install-agent.sh --confirm`: 되돌림을 취소하고 자동 시작을 켠다. 20초 뒤 `systemctl is-active homevpn-agent`가 `inactive`면 확정과 되돌림이 겹친 것이니 설치부터 다시 한다. 그 뒤 재부팅을 할 수 있으면 재부팅 뒤 1~5번을 다시 본다.
@@ -149,7 +149,7 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 
 ## 7. 실제 회선 시험
 
-집 밖 회선에 있는 Linux 기기에서 한다. 집 LAN 안의 기기로는 시험이 되지 않는다(사설 주소 후보를 거르고, 집 공인 주소로 돌아오는 경로는 공유기에 달렸다). **아직 실제 회선에서 실행하지 않았다.** 실험망의 예행은 `make lab-real-home`이다.
+집 밖 회선에 있는 Linux 기기에서 한다. 집 LAN 안의 기기로는 시험이 되지 않는다(사설 주소 후보를 거르고, 집 공인 주소로 돌아오는 경로는 공유기에 달렸다). 2026-12-23에 임시 EC2로 1~3번을 실행했다([m2-home-results.md](m2-home-results.md)의 ⑧). 실험망의 예행은 `make lab-real-home`이다.
 
 먼저 시험 뒤 지울 임시 EC2에서 `lab/real_home.sh`로 자동 판정한다. 기본 경로를 바꾸면 SSH가 끊기므로 스크립트는 `connect`를 격리 네임스페이스에서 돌린다. EC2는 1:1 NAT라 이동통신망의 NAT는 확인하지 못한다. 그래서 다음으로 휴대폰 핫스팟에 붙인 Linux 노트북에서 연결을 확인한다. Agent는 외부 기기를 하나만 받으므로, 기기를 바꿀 때 `peer`와 `peer_public_key`를 바꾸고 다시 설치한다.
 
@@ -178,10 +178,10 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
   - 집 PC의 기본 경로, 정책 규칙, DNS는 바뀌지 않는다.
   - `agent check`는 실험망 설정을 통과시키고, 채우지 않은 예시는 거부한다.
 - Target PC에서 sudo 없이 확인: `bash -n scripts/install-agent.sh`. `systemd-analyze verify`(systemd 252)는 설치 전이라 바이너리가 없다는 것 말고 지적이 없다.
-- 실행하지 않음(sudo 필요):
-  - 유닛 실행. 샌드박스(CAP_NET_ADMIN만, ProtectSystem=strict 등) 아래에서 nft, `ip`, WireGuard netlink, `ip_forward` 쓰기가 되는지는 아직 모른다.
-  - 설치 스크립트 실행, firewalld 연동, 자동 되돌림 타이머, 재부팅 뒤 자동 시작.
-  - 위 "설치 직후 확인 목록"이 그 검증이다.
+- 실제 집 PC에서 확인(2026-12-23):
+  - 설치 스크립트와 `--confirm`, firewalld 연동. 유닛의 샌드박스 안에서 nft, `ip`, WireGuard netlink, `ip_forward` 쓰기가 된다.
+  - 설치 전후의 기본 경로, 규칙, DNS, `ip_forward`가 같다. 새 SSH 접속이 된다. SIGKILL 뒤 다시 뜨고, 멈추면 표와 인터페이스가 사라진다.
+- 실행하지 않음: 재부팅 뒤 자동 시작, 되돌림 타이머가 실제로 Agent를 멈추는 것, `--remove`.
 - 알려진 사항:
   - 정리 표시 파일(`interface.created`, `ip_forward.original`)은 `/var/lib`에 있어 정전·재부팅을 넘어 남는다. 유닛에서는 멈출 때마다 ExecStopPost가 지우므로, 남는 것은 Agent가 돌던 중 전원이 나간 경우뿐이다. 그 경우 다음 시작 때 이전 `ip_forward` 원래 값을 그대로 쓴다.
   - `listen_port`가 다른 프로그램과 겹쳐도 `agent check`는 거르지 않는다(Agent가 돌고 있을 때의 갱신과 구별할 수 없다). 설치 전 확인의 `ss -ulpn`으로 본다.
