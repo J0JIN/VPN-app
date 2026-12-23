@@ -145,6 +145,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-home` | cli에서 `homevpn connect home --path direct`, home에서 Home Agent. 연결, 송신 IP, 중계 0, DNS, 단계별 누수 캡처, Ctrl+C·강제 종료 뒤, 해제, 폐기. 1회. 2026-12-22 실행: 36개 항목 통과, 76초 |
 | `make lab-home-blocked` | 직접 UDP 차단, 집 PC의 전달 고장, 잘못된 Home Agent 공개키가 BLOCKED로 끝나는지, 검증 중 해제. 2026-12-22 실행: 30개 항목 통과, 59초 |
 | `make lab-stun` | 실험망의 STUN을 서울 서버용 응답기(`scripts/stun_responder.py`)와 nft 규칙(`stun-firewall.nft`)으로 바꿔 `lab-rust`, `lab-agent`(3회), `lab-home`을 돌린다. 후보 교환은 `lab/server.py --no-stun`이 맡는다. 2026-12-22 실행: lab-rust 5개 모두 합격, lab-agent 3회와 lab-home 모두 통과 36·실패 0, 222초 |
+| `make lab-revoke` | 기기 폐기 스크립트(`scripts/revoke_device.py`)가 제어 서버와 게이트웨이를 함께 다루는지. 정상, 재실행, 한쪽 고장, 같은 키, 동시 폐기, 빈 `PEERS`로 다시 올리기, 다른 기기의 터널 유지. 1회. 2026-12-23 실행: 33개 항목 통과 |
 | `make lab-real-home` | 임시 EC2에서 돌릴 실제 회선 시험(`lab/real_home.sh`)의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 미리 확인한다 |
 | `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
@@ -388,7 +389,7 @@ sudo systemctl restart homevpn-gateway          # nft에서 엔드포인트 규�
 
 - **손으로 `nft flush ruleset`을 했을 때:** 게이트웨이 필터와 주소 변환만 사라지고 wg0와 `ip_forward=1`은 남는다. 터널 트래픽이 필터 없이 전달될 수 있으므로 바로 `sudo systemctl restart homevpn-gateway`를 부른다.
 - **유닛이 failed일 때:** `journalctl -u homevpn-gateway`로 원인을 보고, 고친 뒤 `sudo systemctl restart homevpn-gateway`.
-- **기기 추가·폐기:** `/etc/homevpn-gateway/gateway.conf`의 `PEERS`를 고치고 `sudo systemctl restart homevpn-gateway`(9장 폐기 절차).
+- **기기 추가:** `/etc/homevpn-gateway/gateway.conf`의 `PEERS`를 고치고 `sudo systemctl restart homevpn-gateway`. **폐기:** 9장 폐기 절차.
 
 ### 4.10 실서버 검증(`lab/real_exit.sh`) **[실행 확인]**
 
@@ -503,7 +504,7 @@ sudo apt-get remove -y python3-pyroute2
 개발 PC의 저장소 루트에서 한 명령으로 필요한 파일만 서버의 새 임시 디렉터리에 보내고 `install-control.sh`를 돌린다. 처음 한 번만 `--init <서버 공인 IP 또는 도메인>`을 붙인다.
 
 ```bash
-tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft scripts/homevpn-control.service |
+tar cf - control/*.py scripts/install-control.sh scripts/control-firewall.nft scripts/homevpn-control.service scripts/revoke_device.py |
   ssh <서버> 'source=$(mktemp -d) && tar xf - -C "$source" && (cd "$source" && sudo bash scripts/install-control.sh --init <서버 공인 IPv4>); status=$?; rm -rf "$source"; exit $status'
 ```
 
@@ -557,7 +558,7 @@ openssl pkey -in device.key -pubout -outform DER | sha256sum
 | 명령 | 계정 | 이유 |
 |---|---|---|
 | `approve` | root(`sudo`) | `ca.key`가 root 0600이다 |
-| `register`, `pair`, `revoke`, `list`, `stats` | 서비스 계정(`sudo -u homevpn-control`) | 서비스 계정 소유 디렉터리의 SQLite를 root가 다루는 일을 줄인다 |
+| `register`, `pair`, `unpair`, `pairs`, `revoke`, `list`, `stats` | 서비스 계정(`sudo -u homevpn-control`) | 서비스 계정 소유 디렉터리의 SQLite를 root가 다루는 일을 줄인다 |
 
 ```bash
 work=$(mktemp -d)   # CSR을 여기에 올리고 인증서도 여기에 받는다
@@ -646,7 +647,7 @@ HV_CONTROL=<제어 서버 공인 IPv4> HV_CONTROL_DIR=<디렉터리> bash lab/re
 
 - 6.4의 "이전 뒤" 절차를 실서버에서 먼저 확인하고, 그 뒤에 서버의 `ca.key`를 지운다. 9장의 서버 인증서 갱신도 실서버에서 확인한다.
 - 집 직접 연결에 쓸 실제 클라이언트 기기의 등록과 쌍 승인(6.4). 2026-12-23의 시험에 쓴 클라이언트는 폐기했다.
-- 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업, 쌍 승인 해제 명령(제안: `admin unpair CLIENT HOME`). 지금은 9장의 수동 절차를 쓴다.
+- 미정: journald 보관 기간(전역 설정이라 사용자 결정), DB 자동 백업. 지금은 9장의 수동 절차를 쓴다.
 - 서버의 수신 대기열은 `socketserver` 기본값 5다. 정상 요청이 한꺼번에 몰리면 SYN 재전송이 생길 수 있다(관측하지 않음).
 
 ### 6.9 되돌리기 **[코드로만 확인]**
@@ -978,6 +979,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 연결 제한 카운터 | `sudo nft list table inet homevpn_control` | `counter packets N`은 제한에 걸려 버린 새 연결 수 |
 | 거부 수 | 등록 기기의 인증서로 `GET /stats`([usage.md](usage.md#쌍-승인-폐기-목록-집계)) | 서버 메모리 값. 서비스를 다시 시작하면 0부터 |
 | 등록 기기 | `admin list` | |
+| 쌍의 승인·취소 이력 | `admin pairs` | `approved`가 참인 줄이 지금 승인된 쌍 |
 
 **인증서 만료.** 서버 인증서와 기기 인증서는 825일, CA는 3650일이다. 만료일은 `openssl x509 -in <인증서> -noout -enddate`로 본다.
 
@@ -986,7 +988,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 1. 기기가 새 키와 CSR을 만든다(6.4).
 2. 새 이름(예: `<이름>-2`)으로 6.4의 절차(이전 전 `approve`, 이전 뒤 `sign` + `register`), 이어서 `pair`.
 3. 새 인증서로 동작을 확인한다.
-4. 옛 이름을 `revoke`.
+4. 옛 이름을 `admin revoke`. WireGuard 키가 그대로면 게이트웨이의 피어는 새 이름의 기기가 계속 쓰므로 지우지 않는다. 키도 바꿨으면 아래 폐기 절차로 옛 이름을 폐기한다.
 
 **서버 인증서 갱신.** 만료 전이나 고정 IP가 바뀔 때 한다. 새 키는 서버에서 서비스 계정으로 만들고, CSR만 CA 키가 있는 곳으로 가져가 `sign-server`로 서명한다. 서버는 새 인증서가 CA로 확인되고 새 키와 짝이 맞을 때만 옛 파일을 `.old`로 남기고 바꾼 뒤 다시 시작한다. 명령 블록은 [ca-offline.md](ca-offline.md)의 "서버 인증서 갱신"에 있다. Target PC에서 `ssh`와 `sudo -u`만 빼고 그대로 실행해 확인했다(실서버 미실행). 이 절차는 CA 키가 서버 밖에 있는 것을 전제로 한다. 되돌리기는 서비스 계정으로 `server.key.old`, `server.pem.old`를 원래 이름으로 되돌리고 다시 시작한다. 기기는 CA만 믿으므로 서버 인증서를 바꿔도 기기 설정은 그대로다.
 
@@ -1010,13 +1012,27 @@ sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/ho
 
 **로그 보관.** journald다. 보관 기간은 전역 설정이라 사용자가 정한다(미정).
 
-**쌍 승인 해제.** 명령이 없다(미정). 지금은 기기를 폐기해서 끊는다.
+**쌍 승인 취소.** `admin unpair <client 이름> <home 이름>`. 기기는 등록된 채로 두고 그 쌍의 승인, 활성 세션, 후보만 없앤다. Home Agent는 다음 조회에서 터널을 끊는다. 다시 승인하려면 `admin pair`. 이력은 `admin pairs`로 본다.
+
+**쌍 이력으로 DB 옮기기.** 새 코드가 DB를 처음 열 때(서비스 시작이나 관리 명령) 이력 표 `pair_history`를 만들고 이미 승인된 쌍을 넣는다. **새 코드의 관리 명령을 한 번 부르기만 해도 옮겨진다**(`list`처럼 읽는 명령도). 그래서 배포 순서는 이렇다.
+
+1. 이전 코드가 설치된 상태에서 아래 "DB 백업"을 한다.
+2. 6.2의 명령으로 새 코드를 설치한다(`--init` 없이). 서비스가 다시 시작하면서 옮긴다.
+3. `admin list`가 갱신 전과 같은 기기를, `admin pairs`가 승인된 쌍을 보이는지 확인한다.
+
+- 한 쓰기 트랜잭션에서 하고, 여러 번 열어도 결과가 같다. 기존 표의 모양은 바꾸지 않는다.
+- 이미 승인된 쌍의 승인 시각은 `null`(모름)이다.
+- 되돌리기: 이전 코드로 `install-control.sh`를 다시 돌린다. DB는 그대로 쓴다. 이전 코드는 `pairs` 표만 보는데 취소한 쌍은 그 표에서 지워져 있어, 되돌려도 다시 연결되지 않는다. **코드만 되돌리면 되고 DB 백업을 복원할 필요는 없다.**
+- DB 백업은 `control.db`가 깨졌거나 잃어버렸을 때만 복원한다. **백업 뒤에 폐기한 기기와 취소한 쌍이 되살아나고**, 그 뒤에 등록한 기기는 사라진다. 복원하면 서비스를 열기 전에 그동안의 폐기와 취소를 다시 한다.
+- 이전 코드로 돌아간 동안 승인한 쌍은 다시 새 코드로 올 때 승인 시각이 `null`이 된다.
+- 이전 코드에는 `list`의 공개키가 없어 폐기 스크립트가 아무것도 바꾸지 않고 실패한다. 그때는 아래의 손 절차로 폐기한다.
 
 **nftables와의 관계.** `nftables.service`를 켜거나 다시 읽게 하면 `/etc/nftables.conf`의 `flush ruleset`이 모든 표를 지운다. 제어 서버 유닛은 같이 다시 시작하거나 다시 읽으므로 연결 제한이 다시 걸린다. 게이트웨이 유닛은 다시 시작만 따라간다. 다시 읽기 뒤에는 `sudo systemctl restart homevpn-gateway`를 부른다.
 
 ### 폐기 절차
 
-1. 제어 서버: `admin revoke <이름>`(위 줄임, 서비스 계정). 개발 환경에서는 `.venv/bin/python -m control.admin --dir <디렉터리> revoke <이름>`. 새 세션과 기존 세션 요청이 바로 거부된다.
-2. 서울 게이트웨이: **제어 서버의 폐기만으로는 게이트웨이의 피어가 남는다**(자동화하지 않았다). 서버의 `/etc/homevpn-gateway/gateway.conf`에서 `PEERS`의 그 기기 항목을 지우고 `sudo systemctl restart homevpn-gateway`. 인터페이스를 다시 만들어 남은 피어만 두므로 폐기한 기기의 핸드셰이크는 거부되고, 다른 기기는 잠깐 끊겼다가 다시 붙는다. 실서버에서 확인했다(`HV_REVOKED=1 lab/real_exit.sh`가 BLOCKED로 끝남).
+1. 서울 서버에서 `sudo python3 /opt/homevpn-control/revoke_device.py <이름>`. 제어 서버의 폐기와 서울 게이트웨이의 피어 제거를 함께 하고 두 쪽의 상태를 다시 읽는다. `결과: 모두 확인됨`(종료 코드 0)이어야 끝난 것이다. 출력의 뜻과 실패했을 때 할 일은 [usage.md](usage.md#기기-폐기서울-서버). **실험망에서만 실행했고, 서울 서버에는 아직 설치하지 않았다. 설치 전에는 2의 손 절차를 쓴다.**
+   - 바꾸기 전 설정은 `/etc/homevpn-gateway/gateway.conf.before-revoke-<이름>`에 남는다. 게이트웨이 설정을 되돌리려면 이 파일을 `gateway.conf`로 복사하고 `sudo systemctl restart homevpn-gateway`. 그 뒤에 한 다른 변경도 함께 되돌아간다. 제어 서버의 폐기는 되돌릴 수 없고, 다시 쓰려면 새 이름으로 등록한다.
+2. 손 절차(스크립트가 없거나, 게이트웨이에만 있고 제어 서버에 등록되지 않은 피어일 때): 등록된 기기면 `admin revoke <이름>`(위 줄임, 서비스 계정). 새 세션과 기존 세션 요청이 바로 거부된다. **이것만으로는 게이트웨이의 피어가 남는다.** 서버의 `/etc/homevpn-gateway/gateway.conf`에서 `PEERS`의 그 기기 항목을 지우고 `sudo systemctl restart homevpn-gateway`. 인터페이스를 다시 만들어 남은 피어만 두므로 폐기한 기기의 핸드셰이크는 거부되고, 다른 기기는 잠깐 끊겼다가 다시 붙는다. 실서버에서 확인했다(`HV_REVOKED=1 lab/real_exit.sh`가 BLOCKED로 끝남).
 3. 기기를 잃어버렸다면 그 기기의 WireGuard 키와 TLS 키는 다시 쓰지 않는다. 새 기기는 새 키로 다시 승인한다.
 4. 집 출구: 제어 서버에서 클라이언트를 폐기하면 Home Agent가 다음 승인 조회(기본 2초 간격)에서 터널을 끊는다(실험망에서 1.975~2.075초). 집 PC 자체를 폐기하면 그 Agent의 조회가 `revoked_device`로 거부되어 BLOCKED가 된다.

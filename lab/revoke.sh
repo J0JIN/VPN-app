@@ -163,6 +163,13 @@ check "인터페이스가 없음: 실패로 끝남" refuses phone
 gateway_up
 home_device() { revoke home && says '^확인  게이트웨이에서 찾은 피어: 원래 없는 기기'; }
 check "게이트웨이에 피어가 없는 집 역할 기기: 성공하고 원래 없다고 알림" home_device
+mkdir $R/planted
+echo "open('$R/planted/loaded', 'w')" > $R/planted/pyroute2.py
+from_planted() {
+  local script=$PWD/scripts/revoke_device.py
+  (cd $R/planted && ip netns exec gw python3 $script home --dir $C --config $CONF --account "") > $OUT 2>&1 && [ ! -e $R/planted/loaded ]
+}
+check "현재 폴더에 pyroute2.py가 있어도 읽지 않고, 설정의 파이썬(가상 환경)으로 피어를 조회함" from_planted
 check "등록된 키의 피어를 찾지 못한 클라이언트(tablet): 실패로 끝남" refuses tablet
 check "tablet: 원래 피어가 없다고 알려 주면 성공" revoke tablet --no-gateway-peer
 

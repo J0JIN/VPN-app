@@ -19,7 +19,7 @@ fi
 id $ACCOUNT > /dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $ACCOUNT
 install -d -m 0755 $CODE $CODE/control
 # 원본이 없는 곳에서 실행해 설치된 코드만 지우는 일을 막는다.
-[ -f control/server.py ] && [ -f scripts/control-firewall.nft ] || { echo "저장소 사본의 최상위가 아님" >&2; exit 1; }
+[ -f control/server.py ] && [ -f scripts/control-firewall.nft ] && [ -f scripts/revoke_device.py ] || { echo "저장소 사본의 최상위가 아님" >&2; exit 1; }
 # 저장소에서 지운 모듈이 남지 않게 비우고 다시 넣는다.
 rm -f $CODE/control/*.py
 install -m 0644 control/*.py $CODE/control/

@@ -142,7 +142,8 @@ class Gateway:
         _, interface, python = self.read()
         if not run("ip", "-o", "link", "show", "dev", interface, "up").strip():
             raise Failed(f"인터페이스 {interface}가 내려가 있음")
-        return run(python, "-c", PEERS_SCRIPT, interface, *([remove] if remove else [])).split()
+        # -I: 부르는 사람의 현재 폴더에 있는 pyroute2.py 같은 파일을 root로 읽지 않게 한다
+        return run(python, "-I", "-c", PEERS_SCRIPT, interface, *([remove] if remove else [])).split()
 
 
 class Control:
