@@ -6,10 +6,17 @@
 
 mod ip;
 mod rules;
+mod socket;
 mod tunnel;
 mod wfp;
 
+pub use socket::{
+    bind_udp, host_addresses, keep_outside_tunnel, raw_socket, readable,
+    tcp_connect_outside_tunnel, RawSocket,
+};
+
 use crate::config::Exit;
+use crate::plan::{Destination, INTERFACE};
 use std::fs;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -35,7 +42,6 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
 };
 
-const ADAPTER_NAME: &str = "HomeVPN";
 /// 고정 GUID. 연결할 때마다 새 네트워크(프로필)로 잡히지 않게 한다.
 const ADAPTER_GUID: GUID = GUID::from_u128(0x189dd6bb_52a1_4bd9_b013_efa1e822bab4);
 /// 관리자 SID를 경계로 둔 private namespace. 일반 사용자는 이 이름을 먼저 만들거나 열 수 없다.
@@ -51,14 +57,19 @@ struct Tunnel {
 }
 
 static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
+static HOME_PERMITS: Mutex<Option<wfp::HomePermits>> = Mutex::new(None);
 /// 소유권을 얻은 뒤 만든 이벤트. 이것도 네임스페이스도 닫지 않는다. 프로세스가 끝날 때 닫혀야 다음 명령이
 /// 상태 파일 쓰기까지 끝난 것으로 볼 수 있다.
 static DISCONNECT: OnceLock<OwnedHandle> = OnceLock::new();
 
-fn tunnel() -> MutexGuard<'static, Option<Tunnel>> {
-    TUNNEL
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn tunnel() -> MutexGuard<'static, Option<Tunnel>> {
+    lock(&TUNNEL)
 }
 
 /// Win32에 넘기는 NUL로 끝나는 UTF-16 문자열.
@@ -202,6 +213,22 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
     wfp::apply(&rules::killswitch_rules(exit.endpoint))
 }
 
+/// 집 출구가 나갈 수 있는 곳을 destinations로 바꾼다. 처음 부를 때 차단표를 건다. 영구 차단표에는 바깥 허용을 두지 않으므로
+/// 프로세스가 죽거나 재부팅하면 허용만 사라진다. 바꾸지 못하면 이전 단계의 허용도 거둔다.
+pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
+    let mut permits = lock(&HOME_PERMITS);
+    let current = match permits.take() {
+        Some(current) => current,
+        None => {
+            wfp::apply(&rules::base_rules())?;
+            wfp::HomePermits::open()?
+        }
+    };
+    current.replace(&rules::home_rules(destinations))?;
+    *permits = Some(current);
+    Ok(())
+}
+
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
 pub fn killswitch_present() -> bool {
     wfp::present()
@@ -233,7 +260,7 @@ pub fn disconnect_requested() -> bool {
 /// 어댑터를 만들고 설정한 뒤, 터널 허용을 더하고 올린다. 주소, MTU, DNS는 이 어댑터에만 넣는다.
 /// 중간에 실패하면 어댑터가 놓이며 지워진다(그 위의 주소, DNS도 함께).
 pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
-    let adapter = tunnel::Adapter::create(ADAPTER_NAME, &ADAPTER_GUID)?;
+    let adapter = tunnel::Adapter::create(INTERFACE, &ADAPTER_GUID)?;
     adapter.configure(exit, private_key)?;
     let luid = adapter.luid();
     let permit = wfp::TunnelPermit::add(luid)?;
@@ -261,8 +288,9 @@ pub fn setup_routing(_gateway: Ipv4Addr) -> Result<(), String> {
 /// 경로는 터널 어댑터에만 있어서 어댑터가 지워지면 함께 사라진다.
 pub fn remove_routing(_gateway: Option<Ipv4Addr>) {}
 
-/// 이 프로세스가 쥔 터널을 놓는다. 다른 프로세스의 터널은 stop_holder로 끝낸다.
+/// 이 프로세스가 쥔 터널과 집 출구의 허용을 놓는다. 다른 프로세스의 터널은 stop_holder로 끝낸다.
 pub fn remove_tunnel() -> Result<(), String> {
+    lock(&HOME_PERMITS).take();
     tunnel().take();
     Ok(())
 }
@@ -326,10 +354,19 @@ pub fn handshake_done(exit: &Exit) -> Result<bool, String> {
     if holder_missing() {
         return Ok(false);
     }
-    match tunnel::Adapter::open(ADAPTER_NAME)? {
+    match tunnel::Adapter::open(INTERFACE)? {
         Some(adapter) => adapter.handshake_done(&exit.public_key),
         None => Ok(false),
     }
+}
+
+/// 터널의 WireGuard가 듣는 UDP 포트. 어댑터가 루프백에서 온 데이터그램의 출처를 확인하는 데 쓴다.
+pub fn tunnel_listen_port() -> Result<u16, String> {
+    tunnel()
+        .as_ref()
+        .ok_or("터널 어댑터가 없음")?
+        .adapter
+        .listen_port()
 }
 
 /// Windows ping은 "대상 호스트에 연결할 수 없음" 응답에도 종료 코드 0을 낼 수 있어 응답 줄(TTL=)로 판정한다.

@@ -2,16 +2,17 @@
 //! provider, sublayer, 필터를 모두 영구 객체로 만든다. 프로세스가 죽어도, 재부팅해도 남아 차단이 유지된다.
 //! 영구 필터는 BFE가 시작돼야 적용된다. 그 전(TCP/IP 시작~BFE 시작)은 같은 provider의 부팅용 필터가 막는다.
 //! 한 provider에 두 종류가 다 있으면 부팅용에서 영구 필터로 넘어가는 사이에 빈틈이 없다(Microsoft Learn, WFP Basic Operation).
-//! 터널 허용만 dynamic 세션에 둔다. 연결 프로세스가 끝나거나 죽으면 BFE가 지우므로, 같은 LUID를 받은 다른 어댑터로 새지 않는다.
+//! 터널 허용과 집 출구의 단계별 허용만 dynamic 세션에 둔다. 연결 프로세스가 끝나거나 죽으면 BFE가 지우므로, 같은 LUID를 받은 다른 어댑터로 새지 않는다.
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
 use super::rules::{
-    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_START, BOOT_RULES, MAX_FILTERS,
-    TUNNEL_KEY,
+    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_START, BOOT_RULES, HOME_KEYS,
+    MAX_FILTERS, TUNNEL_KEY,
 };
 use super::wide;
 use std::ffi::c_void;
 use std::mem::zeroed;
+use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
@@ -47,6 +48,9 @@ fn check_ignoring_missing(call: &str, code: u32, missing: i32) -> Result<(), Str
     }
 }
 
+/// 다른 프로그램이 WFP 트랜잭션을 쥐고 있을 때 기다리는 시간. 기본값에 맡겼더니 connect가 1분 가까이 멈췄다(가상 머신에서 확인).
+const TRANSACTION_WAIT_MILLISECONDS: u32 = 5000;
+
 struct Engine(HANDLE);
 
 // BFE와의 RPC 세션 핸들이라 스레드에 묶이지 않는다. 한 번에 한 스레드만 쓰도록 호출하는 쪽이 Mutex로 감싼다.
@@ -61,6 +65,7 @@ impl Engine {
     fn open_session(flags: u32) -> Result<Self, String> {
         let session = FWPM_SESSION0 {
             flags,
+            txnWaitTimeoutInMSec: TRANSACTION_WAIT_MILLISECONDS,
             ..Default::default()
         };
         let mut handle: HANDLE = null_mut();
@@ -321,9 +326,8 @@ fn add_provider_and_sublayer(engine: &Engine) -> Result<(), String> {
     })
 }
 
-/// 없는 객체는 건너뛴다. 필터를 먼저 지워야 sublayer와 provider를 지울 수 있다.
-fn remove_all(engine: &Engine) -> Result<(), String> {
-    for index in 0..MAX_FILTERS {
+fn remove_filters(engine: &Engine, keys: Range<usize>) -> Result<(), String> {
+    for index in keys {
         let key = filter_key(index);
         check_ignoring_missing(
             "FwpmFilterDeleteByKey0",
@@ -331,6 +335,12 @@ fn remove_all(engine: &Engine) -> Result<(), String> {
             FWP_E_FILTER_NOT_FOUND,
         )?;
     }
+    Ok(())
+}
+
+/// 없는 객체는 건너뛴다. 필터를 먼저 지워야 sublayer와 provider를 지울 수 있다.
+fn remove_all(engine: &Engine) -> Result<(), String> {
+    remove_filters(engine, 0..MAX_FILTERS)?;
     check_ignoring_missing(
         "FwpmSubLayerDeleteByKey0",
         unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER) },
@@ -372,6 +382,30 @@ impl TunnelPermit {
         let rule = tunnel_rule(luid);
         add_filter(&engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
         Ok(TunnelPermit(engine))
+    }
+}
+
+/// 집 출구의 단계별 허용. 놓으면 세션이 닫히며 지워진다. 차단표를 건 뒤에 연다.
+pub struct HomePermits(Engine);
+
+impl HomePermits {
+    pub fn open() -> Result<Self, String> {
+        Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC).map(HomePermits)
+    }
+
+    /// 이전 단계의 허용을 새 허용으로 한 번에 바꾼다. 차단 필터는 건드리지 않는다.
+    pub fn replace(&self, rules: &[Rule]) -> Result<(), String> {
+        if rules.len() > HOME_KEYS.len() {
+            return Err(format!("단계별 허용이 너무 많음({}개)", rules.len()));
+        }
+        let app_id = AppId::current()?;
+        self.0.transaction(|engine| {
+            remove_filters(engine, HOME_KEYS)?;
+            for (index, rule) in HOME_KEYS.zip(rules) {
+                add_filter(engine, index, rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
+            }
+            Ok(())
+        })
     }
 }
 

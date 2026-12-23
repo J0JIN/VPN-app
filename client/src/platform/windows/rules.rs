@@ -1,7 +1,9 @@
 //! WFP 차단표의 규칙 목록. OS를 부르지 않고 만들어 단위 시험한다.
 //! 차단 규칙은 앞에 두어 필터 키 번호(0..BLOCK_RULES)를 고정한다. 차단표가 있는지는 그 키로 확인한다.
 
+use crate::plan::Destination;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use std::ops::Range;
 
 /// 지울 때 시도하는 필터 키 수. 규칙이 이보다 많아지면 키가 남으므로 함께 올린다(복구 스크립트도).
 pub const MAX_FILTERS: usize = 64;
@@ -10,9 +12,12 @@ pub const BLOCK_RULES: usize = 4;
 pub const BOOT_RULES: usize = 8;
 /// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
 pub const BOOT_KEY_START: usize = 32;
+/// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 셋이다.
+pub const HOME_KEYS: Range<usize> = 60..63;
 /// 터널 허용의 키 번호.
 pub const TUNNEL_KEY: usize = 63;
 
+const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
 const PERMIT_WEIGHT: u8 = 10;
@@ -70,9 +75,9 @@ const LINK_MULTICAST: Condition =
 const DHCPV6_SERVERS: Condition =
     Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128);
 
-/// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP, 게이트웨이로 가는 WireGuard UDP만 허용한다.
+/// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP만 허용한다. 집 출구는 이것만 영구로 둔다.
 /// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
-pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
+pub fn base_rules() -> Vec<Rule> {
     use Condition::*;
     use Layer::*;
     let mut rules: Vec<Rule> = [ConnectV4, ConnectV6, AcceptV4, AcceptV6]
@@ -145,17 +150,56 @@ pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
             LINK_LOCAL,
         ],
     ));
-    rules.push(permit(
+    rules
+}
+
+/// 클라우드 출구의 차단표. 기본 규칙에 게이트웨이로 가는 WireGuard UDP만 더한다.
+pub fn killswitch_rules(gateway: SocketAddrV4) -> Vec<Rule> {
+    let mut rules = base_rules();
+    rules.push(own_application_to(
         "homevpn permit WireGuard to gateway",
-        ConnectV4,
-        vec![
-            OwnApplication,
-            Protocol(UDP),
-            RemoteAddress(*gateway.ip()),
-            RemotePort(gateway.port()),
-        ],
+        UDP,
+        gateway,
     ));
     rules
+}
+
+fn own_application_to(name: &'static str, protocol: u8, address: SocketAddrV4) -> Rule {
+    permit(
+        name,
+        Layer::ConnectV4,
+        vec![
+            Condition::OwnApplication,
+            Condition::Protocol(protocol),
+            Condition::RemoteAddress(*address.ip()),
+            Condition::RemotePort(address.port()),
+        ],
+    )
+}
+
+/// 집 출구의 단계별 허용. 연결 프로세스와 함께 사라지게 dynamic 세션에만 넣는다.
+pub fn home_rules(destinations: &[Destination]) -> Vec<Rule> {
+    destinations
+        .iter()
+        .filter_map(|destination| match destination {
+            Destination::Tcp(address) => {
+                Some(own_application_to("homevpn permit home TCP", TCP, *address))
+            }
+            Destination::Udp(address) => {
+                Some(own_application_to("homevpn permit home UDP", UDP, *address))
+            }
+            // 주소 조건이 하나도 없으면 모든 주소를 허용하는 필터가 된다.
+            Destination::UdpHosts(addresses) if addresses.is_empty() => None,
+            Destination::UdpHosts(addresses) => Some(permit(
+                "homevpn permit home candidates",
+                Layer::ConnectV4,
+                [Condition::OwnApplication, Condition::Protocol(UDP)]
+                    .into_iter()
+                    .chain(addresses.iter().copied().map(Condition::RemoteAddress))
+                    .collect(),
+            )),
+        })
+        .collect()
 }
 
 /// 터널 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다. LUID는 어댑터가 지워진 뒤 다른 어댑터가 받을 수 있으므로
@@ -215,7 +259,8 @@ mod tests {
     fn boot_rules_are_blocks_and_loopback_only() {
         let rules = rules();
         assert!(rules.len() <= BOOT_KEY_START);
-        const { assert!(BOOT_KEY_START + BOOT_RULES <= TUNNEL_KEY) };
+        const { assert!(BOOT_KEY_START + BOOT_RULES <= HOME_KEYS.start) };
+        const { assert!(HOME_KEYS.end <= TUNNEL_KEY) };
         const { assert!(TUNNEL_KEY < MAX_FILTERS) };
         for rule in &rules[BLOCK_RULES..BOOT_RULES] {
             assert_eq!(rule.conditions, vec![Condition::Loopback]);
@@ -255,6 +300,44 @@ mod tests {
                 .contains(&Condition::RemoteAddress("203.0.113.10".parse().unwrap()))
         });
         assert_eq!(to_gateway.count(), 1);
+    }
+
+    /// 집 출구의 영구 규칙에는 바깥으로 나가는 허용이 없어야 한다. 프로세스가 끝난 뒤에도 남기 때문이다.
+    #[test]
+    fn base_rules_have_no_outside_permit() {
+        let base = base_rules();
+        assert_eq!(base[..], rules()[..base.len()]);
+        assert_eq!(rules().len(), base.len() + 1);
+        for rule in &base {
+            assert!(!rule.conditions.contains(&Condition::OwnApplication));
+            assert!(!rule.conditions.iter().any(|condition| matches!(
+                condition,
+                Condition::RemoteAddress(address) if *address != Ipv4Addr::BROADCAST
+            )));
+        }
+    }
+
+    #[test]
+    fn home_rules_are_own_application_to_known_addresses() {
+        let address: SocketAddrV4 = "203.0.113.10:8443".parse().unwrap();
+        let hosts: Vec<Ipv4Addr> = (1..=32).map(|host| Ipv4Addr::new(10, 2, 0, host)).collect();
+        let rules = home_rules(&[
+            Destination::Tcp(address),
+            Destination::UdpHosts(hosts.clone()),
+            Destination::Udp(address),
+        ]);
+        assert_eq!(rules.len(), HOME_KEYS.len());
+        for rule in &rules {
+            assert!(rule.permit);
+            assert_eq!(rule.layer, Layer::ConnectV4);
+            assert_eq!(rule.conditions[0], Condition::OwnApplication);
+        }
+        assert_eq!(rules[0].conditions[1], Condition::Protocol(TCP));
+        assert_eq!(rules[1].conditions[1], Condition::Protocol(UDP));
+        assert_eq!(rules[1].conditions.len(), 2 + hosts.len());
+        assert_eq!(rules[2].conditions[3], Condition::RemotePort(8443));
+        // 쓸 수 있는 후보가 없으면 모든 주소로 열리는 대신 허용이 없다.
+        assert!(home_rules(&[Destination::UdpHosts(Vec::new())]).is_empty());
     }
 
     #[test]

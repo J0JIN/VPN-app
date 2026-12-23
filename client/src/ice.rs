@@ -5,6 +5,7 @@
 //! WireGuard에는 모든 패킷이 루프백에서 온 것으로 보여 출발지별 방어가 듣지 않으므로 출처는 여기서 거른다.
 
 use crate::control::Offer;
+use crate::net;
 use bytes::BytesMut;
 use rtc_ice::candidate::candidate_host::CandidateHostConfig;
 use rtc_ice::candidate::candidate_server_reflexive::CandidateServerReflexiveConfig;
@@ -20,7 +21,6 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,25 +64,6 @@ enum Received {
     Data(usize),
 }
 
-/// `ip -o -4 addr show up`에서 ICE host 후보로 쓸 주소를 고른다.
-/// 루프백, 호스트 범위 주소, 터널 인터페이스(제외 목록)는 뺀다. 터널 주소가 후보로 올라가면 안 된다(M0에서 관측).
-pub fn host_addresses(ip_output: &str, excluded_interfaces: &[&str]) -> Vec<Ipv4Addr> {
-    ip_output
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let interface = fields.get(1)?.split('@').next()?;
-            let address = fields.get(3)?.split('/').next()?.parse::<Ipv4Addr>().ok()?;
-            let scope_host = fields
-                .windows(2)
-                .any(|pair| pair[0] == "scope" && pair[1] == "host");
-            let excluded = interface == "lo" || excluded_interfaces.contains(&interface);
-            (fields.get(2) == Some(&"inet") && !scope_host && !excluded && !address.is_loopback())
-                .then_some(address)
-        })
-        .collect()
-}
-
 pub enum Ended {
     /// 멈춤 신호(SIGTERM, 폐기 등)를 받았다.
     Stopped,
@@ -106,37 +87,6 @@ fn ice_error(context: &str) -> impl Fn(rtc_shared::error::Error) -> String + '_ 
     move |error| format!("{context}: {error}")
 }
 
-fn readable(fds: &[i32], timeout: Duration) -> Result<Vec<bool>, String> {
-    let mut poll_fds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
-    // SAFETY: poll_fds는 길이가 맞는 유효한 배열이고 호출 동안 살아 있다.
-    let result = unsafe {
-        libc::poll(
-            poll_fds.as_mut_ptr(),
-            poll_fds.len() as libc::nfds_t,
-            milliseconds,
-        )
-    };
-    if result < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == ErrorKind::Interrupted {
-            return Ok(vec![false; fds.len()]);
-        }
-        return Err(format!("poll 실패: {error}"));
-    }
-    Ok(poll_fds
-        .iter()
-        .map(|poll_fd| poll_fd.revents != 0)
-        .collect())
-}
-
 /// 같은 소켓으로 STUN Binding을 보내 NAT가 붙인 바깥 주소(srflx)를 얻는다. 답이 없으면 None.
 fn reflexive_address(
     socket: &UdpSocket,
@@ -157,7 +107,7 @@ fn reflexive_address(
         }
         let deadline = Instant::now() + STUN_WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            if !readable(&[socket.as_raw_fd()], left)?[0] {
+            if !net::readable(&[net::raw_socket(socket)], left)?[0] {
                 break;
             }
             let (length, from) = match socket.recv_from(&mut buffer) {
@@ -184,15 +134,14 @@ fn reflexive_address(
 
 impl IceLink {
     /// host 주소마다 소켓을 하나씩 열고 host와 srflx 후보를 모은다. 후보를 상대에게 알리기 전이다.
-    /// mark가 있으면 소켓마다 표시를 단다(클라이언트의 차단표 아래에서 바깥으로 나가려면 필요하다).
+    /// outside_tunnel이면 소켓마다 터널을 거치지 않게 묶는다(클라이언트. 뒤에 전체 경로가 터널로 바뀐다).
     pub fn gather(
         stun_server: SocketAddrV4,
         excluded_interfaces: &[&str],
         controlling: bool,
-        mark: Option<u32>,
+        outside_tunnel: bool,
     ) -> Result<Self, String> {
-        let output = crate::net::ip_addresses()?;
-        let addresses = host_addresses(&output, excluded_interfaces);
+        let addresses = net::host_addresses(excluded_interfaces)?;
         if addresses.is_empty() {
             return Err("ICE 후보로 쓸 주소가 없음".into());
         }
@@ -208,13 +157,13 @@ impl IceLink {
             .map_err(ice_error("ICE 에이전트 생성 실패"))?;
         let mut sockets = Vec::new();
         for address in addresses {
-            let socket = UdpSocket::bind((address, 0))
+            let socket = net::bind_udp(address)
                 .map_err(|error| format!("ICE 소켓 바인드 실패({address}): {error}"))?;
             socket
                 .set_nonblocking(true)
                 .map_err(|error| format!("ICE 소켓 설정 실패: {error}"))?;
-            if let Some(mark) = mark {
-                crate::net::set_socket_mark(socket.as_raw_fd(), mark)?;
+            if outside_tunnel {
+                net::keep_outside_tunnel(&socket, address)?;
             }
             let local = socket
                 .local_addr()
@@ -348,10 +297,10 @@ impl IceLink {
         ])
     }
 
-    fn fds(&self) -> Vec<i32> {
+    fn raw_sockets(&self) -> Vec<net::RawSocket> {
         self.sockets
             .iter()
-            .map(|(socket, _)| socket.as_raw_fd())
+            .map(|(socket, _)| net::raw_socket(socket))
             .collect()
     }
 
@@ -457,7 +406,7 @@ impl IceLink {
                 .checked_duration_since(Instant::now())
                 .ok_or("ICE 연결성 검사 시간 초과")?;
             let wait = self.wait_time().min(left);
-            let ready = readable(&self.fds(), wait)?;
+            let ready = net::readable(&self.raw_sockets(), wait)?;
             for (index, _) in ready.into_iter().enumerate().filter(|(_, ready)| *ready) {
                 for _ in 0..READ_BURST {
                     match self.receive_one(index, &mut buffer) {
@@ -489,8 +438,8 @@ impl IceLink {
             self.deliver(loopback, wireguard, &data);
         }
         let mut buffer = vec![0u8; DATAGRAM_MAX];
-        let mut fds = self.fds();
-        fds.push(loopback.as_raw_fd());
+        let mut sockets = self.raw_sockets();
+        sockets.push(net::raw_socket(loopback));
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(Ended::Stopped);
@@ -499,7 +448,7 @@ impl IceLink {
                 return Ok(Ended::PathFailed);
             }
             on_tick(self);
-            let ready = readable(&fds, self.wait_time())?;
+            let ready = net::readable(&sockets, self.wait_time())?;
             let (ice_ready, loopback_ready) = ready.split_at(self.sockets.len());
             for (index, _) in ice_ready.iter().enumerate().filter(|(_, ready)| **ready) {
                 for _ in 0..READ_BURST {
@@ -553,24 +502,6 @@ impl IceLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_addresses_skip_loopback_and_tunnel() {
-        let output = "\
-1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
-2: eth0@if5    inet 10.1.0.2/24 brd 10.1.0.255 scope global eth0\\       valid_lft forever preferred_lft forever
-3: wg0    inet 10.99.0.1/24 scope global wg0\\       valid_lft forever preferred_lft forever
-4: hv0    inet 10.66.0.2/32 scope global hv0\\       valid_lft forever preferred_lft forever
-5: dummy0    inet 192.0.2.7/32 scope host dummy0\\       valid_lft forever preferred_lft forever
-6: eth1    inet 198.51.100.2/24 scope global eth1\\       valid_lft forever preferred_lft forever
-";
-        assert_eq!(
-            host_addresses(output, &["wg0", "hv0"]),
-            vec![Ipv4Addr::new(10, 1, 0, 2), Ipv4Addr::new(198, 51, 100, 2)]
-        );
-        assert_eq!(host_addresses(output, &[]).len(), 4);
-        assert!(host_addresses("garbage\n", &[]).is_empty());
-    }
 
     #[test]
     fn wireguard_messages_are_never_stun() {

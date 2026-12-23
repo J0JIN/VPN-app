@@ -4,10 +4,12 @@ use crate::config::Exit;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fmt::Write;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[cfg(target_os = "linux")]
 pub const INTERFACE: &str = "hv0";
+#[cfg(windows)]
+pub const INTERFACE: &str = "HomeVPN";
 /// WireGuard 소켓에 붙이는 표시이자 터널 경로표 번호. wg-quick 기본값(51820)과 겹치지 않게 고른다.
 #[cfg(target_os = "linux")]
 pub const FWMARK: u32 = 18518;
@@ -19,6 +21,15 @@ pub const RULE_PRIORITY_GATEWAY: u32 = 31999;
 pub const RULE_PRIORITY_SUPPRESS: u32 = 32000;
 #[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_TUNNEL: u32 = 32001;
+
+/// 집 출구의 연결 프로세스가 터널 밖으로 보낼 수 있는 곳.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Tcp(SocketAddrV4),
+    Udp(SocketAddrV4),
+    /// 이 주소들의 모든 UDP 포트
+    UdpHosts(Vec<Ipv4Addr>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

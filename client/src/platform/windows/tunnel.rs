@@ -194,6 +194,17 @@ impl Adapter {
 
     /// 이 공개키의 피어와 핸드셰이크한 적이 있는지.
     pub fn handshake_done(&self, public_key: &[u8; 32]) -> Result<bool, String> {
+        self.read_configuration(|bytes| peer_handshake_done(bytes, public_key))
+    }
+
+    /// WireGuard가 듣는 UDP 포트.
+    pub fn listen_port(&self) -> Result<u16, String> {
+        self.read_configuration(listen_port)?
+            .filter(|port| *port != 0)
+            .ok_or_else(|| "WireGuard 수신 포트를 알 수 없음".into())
+    }
+
+    fn read_configuration<T>(&self, read: impl Fn(&[u8]) -> T) -> Result<T, String> {
         // 8바이트 정렬을 맞추려고 u64 버퍼를 쓴다.
         let mut buffer = vec![0u64; 64];
         loop {
@@ -209,12 +220,12 @@ impl Adapter {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize)
                 };
-                let done = peer_handshake_done(bytes, public_key);
+                let result = read(bytes);
                 // 드라이버가 개인키도 채워 주므로 놓기 전에 지운다.
                 for word in buffer.iter_mut() {
                     unsafe { std::ptr::write_volatile(word, 0) };
                 }
-                return Ok(done);
+                return Ok(result);
             }
             let error = last_error();
             if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
@@ -275,6 +286,12 @@ fn configuration(exit: &Exit, private_key: &[u8; 32]) -> Configuration {
             flags: 0,
         },
     }
+}
+
+fn listen_port(bytes: &[u8]) -> Option<u16> {
+    let interface = bytes.get(..size_of::<Interface>())?;
+    let interface: Interface = unsafe { std::ptr::read_unaligned(interface.as_ptr().cast()) };
+    Some(interface.listen_port)
 }
 
 /// GetConfiguration이 돌려준 바이트에서 피어를 차례로 읽는다. 피어마다 허용 주소가 뒤따른다.
@@ -354,6 +371,15 @@ mod tests {
     fn bytes_of<T>(value: &T) -> Vec<u8> {
         unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
             .to_vec()
+    }
+
+    #[test]
+    fn reads_listen_port() {
+        let mut configuration = configuration(&exit(), &[0; 32]);
+        configuration.interface.listen_port = 51000;
+        let bytes = bytes_of(&configuration);
+        assert_eq!(listen_port(&bytes), Some(51000));
+        assert_eq!(listen_port(&bytes[..10]), None);
     }
 
     #[test]
