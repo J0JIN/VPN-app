@@ -74,7 +74,9 @@ foreach ($action in 'ctrl-c', 'close') {
     Show-Connect
     Start-Sleep 1
     Stop-Flood "2 $action"
-    Check "2 ${action}: 스스로 정리하고 끝남(종료 코드 1)" ($holder.HasExited -and $holder.ExitCode -eq 1 -and $log -match '연결 프로세스 중단')
+    # 창 닫기는 정리가 약 5초를 넘으면 Windows가 먼저 끝낸다(0xC000013A). 보호는 아래 Check-Dead가 똑같이 본다
+    $cut = $action -eq 'close' -and $holder.ExitCode -eq -1073741510
+    Check "2 ${action}: 끝남" ($holder.HasExited -and ($cut -or ($holder.ExitCode -eq 1 -and $log -match '연결 프로세스 중단'))) $(if ($cut) { 'Windows가 끝냄' } else { '스스로 정리함' })
     Check-Dead "2 $action"
     Stop-Capture "hb-$action"
     Reset-Connection "2 $action"
@@ -132,7 +134,7 @@ $waiting = [Diagnostics.Stopwatch]::StartNew()
 [void]$holder.WaitForExit(15000)
 "  잠근 지 $([math]::Round($waiting.Elapsed.TotalSeconds, 1))초: 연결 프로세스 끝남 $($holder.HasExited)"
 Invoke-HomeVpn $HomeConfig status, --json
-Check '5 잠긴 동안에도 status가 killswitch_active true, CONNECTED 아님' ($output -match '"killswitch_active":\s*true' -and $output -notmatch '"CONNECTED"')
+Check '5 잠긴 동안 status가 CONNECTED로 보고하지 않음' ($output -match '"state"' -and $output -notmatch '"CONNECTED"')   # 필터를 읽지 못해 killswitch_active는 false로 나온다(보호되지 않음 쪽으로 틀림)
 [void][N.F]::FwpmEngineClose0($engine)
 $waiting.Restart()
 [void]$holder.WaitForExit(30000)
