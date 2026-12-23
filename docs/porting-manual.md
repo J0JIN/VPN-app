@@ -1031,7 +1031,7 @@ sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/ho
 
 ### 폐기 절차
 
-1. 서울 서버에서 `sudo python3 /opt/homevpn-control/revoke_device.py <이름>`. 제어 서버의 폐기와 서울 게이트웨이의 피어 제거를 함께 하고 두 쪽의 상태를 다시 읽는다. `결과: 모두 확인됨`(종료 코드 0)이어야 끝난 것이다. 출력의 뜻과 실패했을 때 할 일은 [usage.md](usage.md#기기-폐기서울-서버). **실험망에서만 실행했고, 서울 서버에는 아직 설치하지 않았다. 설치 전에는 2의 손 절차를 쓴다.**
+1. 서울 서버에서 `sudo python3 /opt/homevpn-control/revoke_device.py <이름>`. 제어 서버의 폐기와 서울 게이트웨이의 피어 제거를 함께 하고 두 쪽의 상태를 다시 읽는다. `결과: 모두 확인됨`(종료 코드 0)이어야 끝난 것이다. 출력의 뜻과 실패했을 때 할 일은 [usage.md](usage.md#기기-폐기서울-서버). 2026-12-23에 서울 서버에 설치했다. 게이트웨이에 피어가 있는 실제 기기를 이 명령으로 폐기한 적은 아직 없다(확인한 범위: [control-deploy-results.md](control-deploy-results.md)의 "2026-12-23 갱신").
    - 바꾸기 전 설정은 `/etc/homevpn-gateway/gateway.conf.before-revoke-<이름>`에 남는다. 게이트웨이 설정을 되돌리려면 이 파일을 `gateway.conf`로 복사하고 `sudo systemctl restart homevpn-gateway`. 그 뒤에 한 다른 변경도 함께 되돌아간다. 제어 서버의 폐기는 되돌릴 수 없고, 다시 쓰려면 새 이름으로 등록한다.
 2. 손 절차(스크립트가 없거나, 게이트웨이에만 있고 제어 서버에 등록되지 않은 피어일 때): 등록된 기기면 `admin revoke <이름>`(위 줄임, 서비스 계정). 새 세션과 기존 세션 요청이 바로 거부된다. **이것만으로는 게이트웨이의 피어가 남는다.** 서버의 `/etc/homevpn-gateway/gateway.conf`에서 `PEERS`의 그 기기 항목을 지우고 `sudo systemctl restart homevpn-gateway`. 인터페이스를 다시 만들어 남은 피어만 두므로 폐기한 기기의 핸드셰이크는 거부되고, 다른 기기는 잠깐 끊겼다가 다시 붙는다. 실서버에서 확인했다(`HV_REVOKED=1 lab/real_exit.sh`가 BLOCKED로 끝남).
 3. 기기를 잃어버렸다면 그 기기의 WireGuard 키와 TLS 키는 다시 쓰지 않는다. 새 기기는 새 키로 다시 승인한다.

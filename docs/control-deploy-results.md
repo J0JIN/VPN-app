@@ -71,7 +71,7 @@ sudo -u homevpn-control PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir
 | 5. 세션 만료와 장애 때 유지 시간 | 사용자 결정: 폐기 확인 주기 2초, 제어 서버에 닿지 않을 때 유지 60초. 이 둘은 Home Agent의 동작이다(m2-home-direct). 서버는 세션 만료 600초(기본값)를 그대로 둔다. 2초 주기는 서버의 기기별 빈도 제한(10초에 100회) 안이다. 기기 하나가 분당 30회, 같은 NAT 뒤의 기기 둘이면 분당 60회라 nft 한도(분당 120회) 안이다. 서버는 `peer_status` 성공을 로그에 남기지 않는다(m2-home-direct가 넣음) |
 | 6. Rust 클라이언트 호환 | m2-home-direct가 rustls 0.23.49로 확인했다(그쪽 결과). 이 PR에서는 Python 클라이언트(`control/client.py`)로만 인터넷 경유를 확인했다 |
 | 7. 로그 보관과 DB 백업 | 로그는 journald다. 보관 기간은 정하지 않았다(호스트 전역 설정). 로그에는 IP 주소가 없다(검증 뒤 30분 로그에서 IPv4 형식 0줄). DB 백업은 자동화하지 않았다. 잃으면 모든 기기를 다시 승인해야 한다. 수동 백업: `sudo -u homevpn-control python3 -c "import sqlite3; sqlite3.connect('/var/lib/homevpn-control/control.db').backup(sqlite3.connect('/var/lib/homevpn-control/backup.db'))"` 뒤 서버 밖으로 옮긴다. DB에는 활성 세션 동안 후보 주소가 있다 |
-| 8. 쌍 승인 해제 | 이 배포 때는 명령이 없었다. 2026-12-23에 `admin unpair CLIENT HOME`을 만들었다([porting-manual.md](porting-manual.md) 9장). 서울 서버에는 아직 반영하지 않았다 |
+| 8. 쌍 승인 해제 | 이 배포 때는 명령이 없었다. 2026-12-23에 `admin unpair CLIENT HOME`을 만들었다([porting-manual.md](porting-manual.md) 9장). 같은 날 서울 서버에 설치했다(아래 "2026-12-23 갱신") |
 
 ## 연결 제한
 
@@ -163,3 +163,25 @@ sudo userdel homevpn-control
 ## 매뉴얼
 
 배포, 갱신, 기기 등록, 실서버 검증, 되돌리기는 [porting-manual.md](porting-manual.md) 6장으로, 인증서 갱신·DB 백업·로그·카운터는 9장의 "제어 서버 운영"으로, 서울 출구 연결 중 제어 서버에 닿지 않는 제약은 [usage.md](usage.md)의 "알려진 제약"으로 옮겼다.
+
+## 2026-12-23 갱신: 쌍 이력과 폐기 스크립트
+
+서울 서버에 PR #44의 코드(main `1ff9a08`)를 설치했다. DB 백업, 자동 되돌리기 예약(10분), `install-control.sh`, 확인, 예약 취소 순서로 했다. 제어 서버가 멈추기 시작해서 다시 받기까지 0.16초였다(서비스 로그, 1회). 게이트웨이는 다시 시작하지 않았다.
+
+실서버에서 확인한 것:
+
+| 항목 | 결과 |
+|---|---|
+| DB 백업 | 무결성 검사 통과, 내용이 원본과 같음 |
+| DB 옮기기 | 등록된 기기와 승인된 쌍이 갱신 전과 같음. 옮긴 쌍의 승인 시각은 `null` |
+| 서비스와 권한 | 네 유닛 active. `control.db`는 서비스 계정 0600, `ca.key`는 root 0600 |
+| 폐기 스크립트의 쓰는 경로 | 서버 안의 새 네트워크 네임스페이스와 임시 DB·설정에서 가짜 피어 둘 중 하나만 폐기됨. 서비스 계정 전환(`runuser`)과 배포판 pyroute2 0.7.11을 썼다 |
+| 폐기 스크립트의 읽는 경로 | 이미 폐기된 시험 기기로 실제 DB, 설정, 인터페이스에 실행. 피어가 없으면 `찾지 못함`과 종료 코드 1, `--no-gateway-peer`를 붙이면 `모두 확인됨`. `gateway.conf`는 그대로 |
+| 인터넷 경유 | 인증서 없는 접속은 TLS에서 거부. 등록된 기기의 요청은 재시작 뒤에도 이어지고, 상대가 폐기된 쌍은 403 `pair_not_approved` |
+
+실서버에서 확인하지 못한 것:
+
+- 만료된 인증서의 거부와, 이 갱신 뒤의 `revoked_device` 거부. 근거는 바뀐 코드로 통과한 `make test`다. 갱신 전 코드의 `revoked_device` 거부는 위에서 인터넷 경유로 확인했다.
+- 되돌리기의 실제 실행. 격리 네임스페이스의 예행에서만 돌렸다.
+- 새 `gateway.sh`로 게이트웨이를 올리는 것. 파일만 바꿨고, 다음에 `homevpn-gateway`를 다시 시작하거나 서버를 재부팅할 때 처음 실행된다. 바뀐 것은 python을 격리 모드(`-I`)로 부르는 것 하나다.
+- 실제 기기로 하는 쌍 취소와 재승인, 게이트웨이에 피어가 있는 실제 기기의 폐기. 실험망에서는 확인했다(`make lab-agent`, `make lab-revoke`).

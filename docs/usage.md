@@ -517,7 +517,7 @@ $ .venv/bin/python -m control.admin --dir <디렉터리> revoke homepc
 
 ### 기기 폐기(서울 서버)
 
-**제어 서버의 `revoke`만으로는 서울 게이트웨이의 피어가 남는다.** 서울 서버에서는 둘을 함께 하고 확인까지 하는 명령을 쓴다. 실험망(`make lab-revoke`)에서만 확인했고, 서울 서버에는 아직 설치하지 않았다.
+**제어 서버의 `revoke`만으로는 서울 게이트웨이의 피어가 남는다.** 서울 서버에서는 둘을 함께 하고 확인까지 하는 명령을 쓴다. 2026-12-23에 서울 서버에 설치했다. 실험망(`make lab-revoke`)과 서버 안의 격리된 임시 환경에서 확인했고, 게이트웨이에 피어가 있는 실제 기기를 이 명령으로 폐기한 적은 아직 없다([control-deploy-results.md](control-deploy-results.md)의 "2026-12-23 갱신").
 
 ```
 sudo python3 /opt/homevpn-control/revoke_device.py <기기 이름>
