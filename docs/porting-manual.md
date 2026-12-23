@@ -137,8 +137,8 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-direct` | 두 NAT 뒤에서 직접 연결, 양방향 ping 100개. 3회 연속 |
 | `make lab-blocked` | 피어 간 UDP만 막았을 때 제한 시간(기본 15초, `HV_TIMEOUT`) 안에 차단 상태로 끝나는지 |
 | `make lab-measure` | 어댑터 비용(RTT, 지연, 처리량, CPU), MTU, 루프백 접근 제한. 3회, 회차당 약 4분 30초. 같은 기기의 빌드가 끝나기를 기다린다 |
-| `make lab-exit` | 서울 출구(엔드포인트 + `reach_check` 설정): 연결, 송신 IP, 전달 확인, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. PR #21 결과: 54개 항목 통과 |
-| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장이 기대대로 BLOCKED로 끝나고 평문이 나가지 않는지, `reach_check` 없는 옛 설정을 `connect`가 거부하고 `status`와 `disconnect`는 되는지. PR #21 결과: 48개 항목 통과 |
+| `make lab-exit` | 서울 출구(엔드포인트 + `reach_check` 설정): 연결, 송신 IP, 전달 확인, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. 2026-12-23 실행: 55개 항목 통과 |
+| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장이 기대대로 BLOCKED로 끝나고 평문이 나가지 않는지, `reach_check` 없는 옛 설정을 `connect`가 거부하고 `status`와 `disconnect`는 되는지. 2026-12-23 실행: 52개 항목 통과 |
 | `make lab-control` | `lab-direct`의 망에서 후보 교환을 제어 서버로 하고, 폐기 뒤 활성 세션이 거부되기까지의 시간. 3회 |
 | `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`)로 `lab-fixed` 1회, `lab-control` 3회, `lab-blocked` 1회와 같은 판정. 후보 교환은 모두 제어 서버로 한다. 2026-12-22 실행: 5개 모두 합격, 47초 |
 | `make lab-agent` | home에 Home Agent를 띄우고 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 쌍 취소와 폐기 뒤 끊기까지의 시간, 다시 승인한 뒤의 재연결, SIGKILL 뒤 다시 시작과 `agent cleanup`·`agent check`, 집 PC의 관리 포트·인터넷·기본 경로·DNS 보존. 3회. 2026-12-23 실행: 회차마다 77개 항목 통과. 결과 `.lab/results/agent-*.txt`, `agent-*.json` |
