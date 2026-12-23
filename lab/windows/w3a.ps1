@@ -43,12 +43,12 @@ function Reset-Connection([string]$Name) {
     Compare-NetState "$Name 기준과 같음" $before
 }
 
-'== 1, 7, 8. 연결(reach_check 없음)'
+'== 1, 7, 8. 연결'
 Start-Connect $Good
 Start-CaptureAfterBlock w3-connected
 Wait-Connect
 Check-Connected '1'
-Check '8 전달 확인 생략 로그' ($log -match '전달 확인 생략')
+Check '8 전달 확인 로그' ($log -match '전달 확인')
 $count = Get-OwnFilterCount
 Check "1 필터 ${FiltersConnected}개" ($count -eq $FiltersConnected -and (Get-TunnelPermitCount) -eq 1) "$count"
 $plain = Test-Plain
@@ -139,12 +139,6 @@ foreach ($round in 1..3) { # 죽은 직후에는 BFE가 세션을 아직 정리�
 }
 
 '== 8. reach_check'
-New-Config "$Data\w3reach.json" $Key @{ reach_check = '1.1.1.1:443' }
-Start-Connect "$Data\w3reach.json"
-Wait-Connect
-Check-Connected '8 닿는 주소:'
-Check '8 전달 확인 로그' ($log -match '전달 확인' -and $log -notmatch '전달 확인 생략')
-Reset-Connection '8 닿는 주소:'
 New-Config "$Data\w3bad.json" $Key @{ reach_check = '192.0.2.1:9' }
 Start-Connect "$Data\w3bad.json"
 Wait-Connect

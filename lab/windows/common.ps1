@@ -94,9 +94,9 @@ function Stop-Capture([string]$Name) { # 판정은 호스트의 lab/windows/judg
 function New-Config([string]$Path, [string]$KeyFile, [hashtable]$Change = @{}) {
     $exit = [ordered]@{
         endpoint = "${Gateway}:51820"; public_key = (Get-Content "$Share\gateway.pub" -TotalCount 1).Trim(); tunnel_address = '10.66.0.3/32'
-        tunnel_check_ip = '10.66.0.1'; dns = @('1.1.1.1'); egress_check = '10.66.0.1:8080'; expected_egress_ip = $Gateway
+        tunnel_check_ip = '10.66.0.1'; dns = @('1.1.1.1'); egress_check = '10.66.0.1:8080'; expected_egress_ip = $Gateway; reach_check = '1.1.1.1:443'
     }
-    foreach ($name in $Change.Keys) { $exit[$name] = $Change[$name] }
+    foreach ($name in $Change.Keys) { if ($null -eq $Change[$name]) { $exit.Remove($name) } else { $exit[$name] = $Change[$name] } }   # $null이면 항목을 뺀다
     $config = [ordered]@{ private_key_file = $KeyFile; state_dir = "$Data\state"; connect_timeout_seconds = 10; exits = @{ seoul = $exit } }
     New-Item -ItemType Directory -Force (Split-Path $Path) | Out-Null
     [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json -Depth 5))

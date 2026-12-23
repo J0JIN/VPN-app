@@ -6,6 +6,7 @@
 #     bash lab/real_exit.sh
 #   HV_EGRESS_CHECK=10.66.0.1:8080을 더하면 클라이언트의 송신 IP 확인을 게이트웨이의 확인 엔드포인트로 한다
 #   (없으면 공용 확인 서비스). 어느 쪽이든 아래 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다.
+#   HV_REACH_CHECK=<IPv4:포트>로 전달 확인 대상을 바꾼다(기본 1.1.1.1:443).
 #   HV_REVOKED=1을 더하면 게이트웨이에서 이 기기의 피어를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다.
 #   다른 이유로 BLOCKED를 기대할 때(확인 엔드포인트가 송신 IP를 모름 등)도 HV_REVOKED=1을 주고, HV_BLOCKED_LABEL에 결과에 적을 설명을 준다.
 #
@@ -63,12 +64,14 @@ TIMEOUT=10
 RESULTS=.lab/results/real-exit-$(date +%Y%m%dT%H%M%S).txt
 CHECK_IP=$(dig +short checkip.amazonaws.com A | grep -E '^[0-9.]+$' | head -1)
 EGRESS_CHECK=${HV_EGRESS_CHECK:-$CHECK_IP:80}
+REACH_CHECK=${HV_REACH_CHECK:-1.1.1.1:443}
 openssl genpkey -algorithm X25519 -out $R/wrong.pem
 openssl pkey -in $R/wrong.pem -pubout -outform DER | tail -c 32 | base64 > $R/wrong.pub
 exit_json() { # exit_json <이름> <endpoint> <게이트웨이 공개키>
   cat << EOF
     "$1": {"endpoint": "$2", "public_key": "$3", "tunnel_address": "10.66.0.2/32",
-      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$EGRESS_CHECK", "expected_egress_ip": "$GATEWAY"}
+      "tunnel_check_ip": "10.66.0.1", "dns": ["1.1.1.1"], "egress_check": "$EGRESS_CHECK", "expected_egress_ip": "$GATEWAY",
+      "reach_check": "$REACH_CHECK"}
 EOF
 }
 cat > $R/config.json << EOF

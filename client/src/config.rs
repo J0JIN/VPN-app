@@ -71,8 +71,20 @@ pub struct Exit {
     pub egress_check: SocketAddrV4,
     pub expected_egress_ip: Ipv4Addr,
     /// 터널을 거쳐 TCP 연결만 맺어 볼 출구 밖의 대상. 출구의 전달(ip_forward, forward 규칙, NAT)이 동작하는지 본다.
-    /// 응답 내용은 보지 않는다. 없으면 확인하지 않는다(이 항목 전의 설정과 호환).
+    /// 응답 내용은 보지 않는다. connect에는 필수다. 없는 옛 설정으로도 disconnect와 status는 돼야 하므로 해석할 때는 거부하지 않는다.
     pub reach_check: Option<SocketAddrV4>,
+}
+
+impl Exit {
+    pub fn required_reach_check(&self, name: &str) -> Result<SocketAddrV4, String> {
+        self.reach_check.ok_or_else(|| {
+            format!(
+                "exits.{name}.reach_check가 없어 연결하지 않음(지금의 연결과 차단은 그대로). \
+                 출구가 트래픽을 실제로 내보내는지 확인할 대상이 필요하다. 설정의 {name}에 \
+                 \"reach_check\": \"<늘 켜져 있는 바깥 서버의 IPv4>:443\"을 넣고 다시 연결할 것(게이트웨이 자신의 주소는 안 됨)"
+            )
+        })
+    }
 }
 
 /// 집 출구(Home Agent). 후보 교환은 제어 서버로, 경로는 ICE로 정한다.
@@ -257,12 +269,13 @@ mod tests {
         assert_eq!(exit.public_key[31], 31);
         assert_eq!(exit.tunnel_prefix, 32);
         assert_eq!(exit.dns, vec![Ipv4Addr::new(10, 66, 0, 1)]);
-        assert_eq!(exit.reach_check, None);
+        let error = exit.required_reach_check("seoul").unwrap_err();
+        assert!(error.contains("exits.seoul.reach_check"));
         assert!(config.homes.is_empty());
         let with_reach = parse(&sample(r#", "reach_check": "192.0.2.20:443""#)).unwrap();
         assert_eq!(
-            with_reach.exits["seoul"].reach_check,
-            Some("192.0.2.20:443".parse().unwrap())
+            with_reach.exits["seoul"].required_reach_check("seoul"),
+            Ok("192.0.2.20:443".parse().unwrap())
         );
         assert!(parse(&sample(r#", "reach_check": "example.com:443""#)).is_err());
     }

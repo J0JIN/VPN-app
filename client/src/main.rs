@@ -100,8 +100,8 @@ fn read_private_key(path: &Path) -> Result<[u8; 32], String> {
     config::decode_key(&text).map_err(|error| format!("개인키 파일 {}: {error}", path.display()))
 }
 
-/// 피어 인증(핸드셰이크), 터널 내부 응답, 송신 IP를 차례로 확인한다. 셋 다 통과해야 연결 완료다.
-fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
+/// 피어 인증(핸드셰이크), 터널 내부 응답, 송신 IP, 터널을 거친 전달을 차례로 확인한다. 모두 통과해야 연결 완료다.
+fn verify(exit: &Exit, reach_check: SocketAddrV4, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let expired = || Instant::now() >= deadline;
     // 핸드셰이크는 보낼 트래픽이 있어야 시작되므로 터널 주소로 ping을 보낸다.
@@ -136,13 +136,8 @@ fn verify(exit: &Exit, timeout: Duration) -> Result<(), String> {
         }
     }
     log("송신 IP 확인");
-    match exit.reach_check {
-        Some(target) => {
-            check_forwarding(target, deadline, &|| false)?;
-            log("전달 확인");
-        }
-        None => log("전달 확인 생략(reach_check 없음)"),
-    }
+    check_forwarding(reach_check, deadline, &|| false)?;
+    log("전달 확인");
     Ok(())
 }
 
@@ -170,7 +165,7 @@ fn check_forwarding(
     }
 }
 
-fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
+fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), String> {
     // 차단표를 먼저 건다. 이후 어느 단계에서 실패하거나 죽어도 평문으로 나가지 않는다.
     net::apply_killswitch(exit)?;
     log("차단표 적용");
@@ -184,7 +179,11 @@ fn apply(config: &Config, exit: &Exit) -> Result<(), String> {
         apply_dns(config, exit)?;
         log("DNS 설정");
     }
-    verify(exit, Duration::from_secs(config.connect_timeout_seconds))
+    verify(
+        exit,
+        reach_check,
+        Duration::from_secs(config.connect_timeout_seconds),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -219,6 +218,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
         .exits
         .get(name)
         .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
+    let reach_check = exit.required_reach_check(name)?;
     // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 다른 connect가 있으면 건드리지 않는다.
     #[cfg(windows)]
     net::claim_connection()?;
@@ -251,7 +251,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
     saved.error = None;
     store(config, &saved)?;
 
-    let result = apply(config, exit);
+    let result = apply(config, exit, reach_check);
     // 연결하는 동안 disconnect가 왔으면 그쪽이 차단표와 상태 파일을 정리한다. 여기서 상태를 쓰면 지운 것을 되살린다.
     #[cfg(windows)]
     if net::disconnect_requested() {
