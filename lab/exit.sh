@@ -114,29 +114,31 @@ for i in $(seq 50); do
   sleep 0.1
 done
 
-exit_json() { # exit_json <이름> <게이트웨이 주소:포트> <게이트웨이 공개키 파일> <기대 송신 IP> [송신 IP 확인 서버] [추가 항목]
+exit_json() { # exit_json <이름> <게이트웨이 주소:포트> <게이트웨이 공개키 파일> <기대 송신 IP> [송신 IP 확인 서버] [전달 확인 대상]
   cat << EOF
     "$1": {"endpoint": "$2", "public_key": "$(cat $3)", "tunnel_address": "10.66.0.2/32",
       "tunnel_check_ip": "10.66.0.1", "dns": ["192.0.2.53"], "egress_check": "${5:-192.0.2.10:80}",
-      "expected_egress_ip": "$4"${6:-}}
+      "expected_egress_ip": "$4", "reach_check": "${6:-192.0.2.10:80}"}
 EOF
 }
-REACH=', "reach_check": "192.0.2.10:80"'
 cat > $R/config.json << EOF
 {"private_key_file": "$R/client.key", "state_dir": "$STATE_DIR", "connect_timeout_seconds": $CONNECT_TIMEOUT,
   "exits": {
-$(exit_json seoul $GW:51820 $R/gw.pub $GW 192.0.2.10:80 "$REACH"),
+$(exit_json seoul $GW:51820 $R/gw.pub $GW),
 $(exit_json endpoint $GW:51820 $R/gw.pub $GW 10.66.0.1:8080),
-$(exit_json endpointreach $GW:51820 $R/gw.pub $GW 10.66.0.1:8080 "$REACH"),
 $(exit_json backup 203.0.113.20:51820 $R/gw.pub 203.0.113.20),
 $(exit_json wrongkey $GW:51820 $R/wrong.pub $GW),
 $(exit_json wrongegress $GW:51820 $R/gw.pub 203.0.113.99)
   }}
 EOF
 
+# reach_check가 필수가 되기 전의 설정
+sed 's/, "reach_check": "[^"]*"//' $R/config.json > $R/config-old.json
+if grep -q reach_check $R/config-old.json; then echo "옛 설정을 만들지 못함" >&2; exit 1; fi
+
 set +e
 in_cli() { ip netns exec cli "$@"; }
-hv() { in_cli env HOMEVPN_CONFIG=$R/config.json "$BIN" "$@" 2>> $R/cli.log; }
+hv() { in_cli env HOMEVPN_CONFIG=${CONFIG:-$R/config.json} "$BIN" "$@" 2>> $R/cli.log; }
 fails() { ! "$@"; }
 check() { # check <설명> <명령...>
   local verdict=FAIL
@@ -272,8 +274,12 @@ sys.exit(not (s["path"] == "direct" and s["last_checked"] and s["error"] is None
   snapshot rejected-disconnect
   check "다른 상태 디렉터리 설정의 connect·disconnect는 거부(종료 코드 2)하고 차단표·터널·DNS·경로를 그대로 둠" test $connect_rc = 2 -a $rc = 2 -a -z "$(diff $R/snap-connected $R/snap-rejected-disconnect)"
 
-  hv disconnect; rc=$?
-  check "disconnect: 종료 코드 0, 경로·규칙·nft·DNS가 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-disconnect)"
+  CONFIG=$R/config-old.json hv connect seoul; rc=$?
+  snapshot old-config
+  check "연결 중 reach_check 없는 옛 설정: connect는 거부(종료 코드 2), 연결은 그대로, status는 CONNECTED" \
+    test $rc = 2 -a -z "$(diff $R/snap-connected $R/snap-old-config)" -a "$(CONFIG=$R/config-old.json status_is CONNECTED seoul && echo yes)" = yes
+  CONFIG=$R/config-old.json hv disconnect; rc=$?
+  check "옛 설정의 disconnect: 종료 코드 0, 경로·규칙·nft·DNS가 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-disconnect)"
   check "앱과 무관한 기존 설정(nft 표, blackhole 경로, ip rule) 보존" sh -c "grep -q 'table inet lab_existing' $R/snap-after-disconnect && grep -q 'blackhole 192.0.2.251' $R/snap-after-disconnect && grep -q 'from 198.51.100.99 lookup 100' $R/snap-after-disconnect"
   hv disconnect; rc=$?
   check "disconnect 반복 호출: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-disconnect-again)"
@@ -382,16 +388,29 @@ else
   block_gateway delete
   blocked_case wrong-gateway-key wrongkey "핸드셰이크 시간 초과"
   blocked_case wrong-egress wrongegress "송신 IP 불일치"
-  # 게이트웨이의 전달을 끊는다. 터널 안 엔드포인트는 게이트웨이 자신이 답하므로 송신 IP 확인만으로는 CONNECTED가 된다.
+  CONFIG=$R/config-old.json hv connect seoul; rc=$?
+  check "reach_check 없는 옛 설정: connect를 거부(종료 코드 2)하고 이유와 고칠 방법을 알림" \
+    sh -c "test $rc = 2 && tail -1 $R/cli.log | grep 'exits.seoul.reach_check가 없어' | grep -q '넣고 다시 연결'"
+  check "거부는 시스템을 바꾸기 전: 규칙·경로·DNS·nft가 연결 전과 같고 상태 파일도 없음" \
+    test -z "$(same_as_before old-config-refused)" -a ! -e $STATE_DIR/state.json
+  CONFIG=$R/config-old.json status_is DISCONNECTED null; rc=$?
+  check "옛 설정의 status: DISCONNECTED" test $rc = 0
+  # 게이트웨이의 전달을 끊는다. 터널 안 엔드포인트는 게이트웨이 자신이 답하므로 송신 IP 확인만으로는 잡지 못한다.
   ip netns exec gw sysctl -qw net.ipv4.ip_forward=0
-  hv connect endpoint; rc=$?
-  check "전달 고장 + reach_check 없는 설정(이전 설정과 호환): 엔드포인트 확인만 하고 CONNECTED(전달 확인 생략을 기록)" \
-    sh -c "test $rc = 0 && grep -q '전달 확인 생략' $R/cli.log"
-  check "전달 고장 + reach_check 없음: CONNECTED지만 실제로 터널 밖으로는 닿지 않음(이 확인이 필요한 이유)" fails egress
-  hv disconnect
-  blocked_case forward-broken endpointreach "전달 확인 실패"
+  blocked_case forward-broken endpoint "전달 확인 실패"
+  check "forward-broken: 송신 IP 확인은 통과했고 전달 확인이 잡음" sh -c "grep -A1 '송신 IP 확인\$' $R/cli.log | grep -q '전달 확인 실패'"
+  # 차단된 채 설정이 옛것이어도(새 버전으로 바꾼 경우) 풀 수 있어야 한다.
+  hv connect endpoint
+  old_status=$(CONFIG=$R/config-old.json status_is BLOCKED endpoint && echo yes)
+  snapshot blocked
+  CONFIG=$R/config-old.json hv connect endpoint; rc=$?
+  snapshot blocked-refused
+  check "차단 중 옛 설정: status는 BLOCKED, connect는 거부(종료 코드 2)하고 차단은 그대로" \
+    test "$old_status" = yes -a $rc = 2 -a -z "$(diff $R/snap-blocked $R/snap-blocked-refused)" -a "$(grep -c 'table inet homevpn' $R/snap-blocked-refused)" -ge 1
+  CONFIG=$R/config-old.json hv disconnect; rc=$?
+  check "차단 중 옛 설정의 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before old-config-after)"
   ip netns exec gw sysctl -qw net.ipv4.ip_forward=1
-  hv connect endpointreach; rc=$?
+  hv connect endpoint; rc=$?
   check "forward-broken: 전달을 되돌리면 같은 설정으로 CONNECTED" test $rc = 0
   hv disconnect
   # 피어를 설정에서 빼고 게이트웨이를 다시 올리면 그 기기는 더 연결되지 않아야 한다(기기 폐기).

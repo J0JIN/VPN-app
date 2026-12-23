@@ -204,7 +204,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
    - 차단 유지.
    - 그 뒤 `disconnect`로 기준과 같음.
 7. 차단표의 게이트웨이 허용(앱 ID 조건)이 커널 소켓인 WireGuardNT의 패킷에도 맞는지. 맞지 않으면 핸드셰이크 시간 초과로 드러난다.
-8. 터널을 거친 실제 전달 확인(출구 설정의 `reach_check`, 선택 항목). Windows도 같은 verify()를 지난다. 넣었을 때 "전달 확인" 로그 뒤 CONNECTED, 닿지 않는 주소면 BLOCKED, 빼면 "전달 확인 생략" 로그인지 본다.
+8. 터널을 거친 실제 전달 확인(출구 설정의 `reach_check`. 이 시험 때는 선택 항목이었고 2026-12-23에 필수가 됐다). Windows도 같은 verify()를 지난다. 넣었을 때 "전달 확인" 로그 뒤 CONNECTED, 닿지 않는 주소면 BLOCKED, 빼면 "전달 확인 생략" 로그인지 본다.
 9. 연결 중 재부팅
    - 터널은 없고 차단 유지.
    - `status`가 보호 상태를 맞게 보고.
@@ -254,6 +254,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir 
 - 6번: 보내는 중에 연결 프로세스를 강제로 끝내도 바깥 NIC로 나간 평문이 없다. 어댑터와 터널 허용은 사라지고 차단은 남았다.
 - 9번: 연결한 채 재부팅한 뒤 터널과 터널 허용은 없고 차단은 유지됐다. `status`는 "연결 프로세스 없음"으로 알렸다.
 - 연결 중 복구 스크립트: 연결 프로세스가 끝나고 필터가 0개가 됐다.
+- `reach_check` 필수화 뒤(2026-12-23, `lab/windows/reach.ps1`, 실패 0): 이 항목이 없거나 게이트웨이 자신의 주소인 설정은 `connect`가 종료 코드 2로 거부했고 필터는 0개였다. 연결 중이거나 차단된 채로도 이 항목이 없는 설정의 `status`와 `disconnect`가 됐다. 바깥 NIC 캡처는 이때 하지 않았다.
 
 차단이 걸리는 순간: ping과 UDP를 계속 보내는 중에 `connect`를 5회 했다. "차단표 적용" 로그를 읽은 뒤에 보낸 패킷은 0개다. 그 뒤에도 계속 보내려 한 것을 확인했다. 필터가 실제로 들어간 시각과 로그를 읽은 시각 사이는 구분하지 못한다.
 

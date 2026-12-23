@@ -137,8 +137,8 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-direct` | 두 NAT 뒤에서 직접 연결, 양방향 ping 100개. 3회 연속 |
 | `make lab-blocked` | 피어 간 UDP만 막았을 때 제한 시간(기본 15초, `HV_TIMEOUT`) 안에 차단 상태로 끝나는지 |
 | `make lab-measure` | 어댑터 비용(RTT, 지연, 처리량, CPU), MTU, 루프백 접근 제한. 3회, 회차당 약 4분 30초. 같은 기기의 빌드가 끝나기를 기다린다 |
-| `make lab-exit` | 서울 출구(엔드포인트 + `reach_check` 설정): 연결, 송신 IP, 전달 확인, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. PR #21 결과: 54개 항목 통과 |
-| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장(`reach_check` 없으면 CONNECTED, 있으면 BLOCKED)이 기대대로 끝나고 평문이 나가지 않는지. PR #21 결과: 48개 항목 통과 |
+| `make lab-exit` | 서울 출구(엔드포인트 + `reach_check` 설정): 연결, 송신 IP, 전달 확인, DNS 경로, 터널 밖 IPv6·LAN 차단, 게이트웨이 접근 제한, 바깥 인터페이스 캡처, 반복 호출, 해제 전후 비교, 강제 종료 뒤 정리, 손 복구, `gateway.sh` 반복 실행과 `down`. 2026-12-23 실행: 55개 항목 통과 |
+| `make lab-exit-blocked` | 게이트웨이 불가, 잘못된 키, 폐기한 피어, 송신 IP 불일치, 게이트웨이 전달 고장이 기대대로 BLOCKED로 끝나고 평문이 나가지 않는지, `reach_check` 없는 옛 설정을 `connect`가 거부하고 `status`와 `disconnect`는 되는지. 2026-12-23 실행: 52개 항목 통과 |
 | `make lab-control` | `lab-direct`의 망에서 후보 교환을 제어 서버로 하고, 폐기 뒤 활성 세션이 거부되기까지의 시간. 3회 |
 | `make lab-rust` | `lab/peer.py` 대신 Rust 피어(`homevpn peer`)로 `lab-fixed` 1회, `lab-control` 3회, `lab-blocked` 1회와 같은 판정. 후보 교환은 모두 제어 서버로 한다. 2026-12-22 실행: 5개 모두 합격, 47초 |
 | `make lab-agent` | home에 Home Agent를 띄우고 전달·NAT, 집 LAN·공인 주소·관리 포트 차단, 재연결, 제어 서버 불통 유예, 쌍 취소와 폐기 뒤 끊기까지의 시간, 다시 승인한 뒤의 재연결, SIGKILL 뒤 다시 시작과 `agent cleanup`·`agent check`, 집 PC의 관리 포트·인터넷·기본 경로·DNS 보존. 3회. 2026-12-23 실행: 회차마다 77개 항목 통과. 결과 `.lab/results/agent-*.txt`, `agent-*.json` |
@@ -329,7 +329,7 @@ sudo systemctl enable --now homevpn-gateway.service
 - 게이트웨이 터널 주소(`TUNNEL_ADDRESS`의 주소 부분)에만 바인드한다. `EGRESS_CHECK_PORT`가 있으면 `gateway.sh`가 nft `input`에 두 규칙을 더한다: 터널에서 터널 주소의 그 포트로 오는 TCP는 받고, 터널이 아닌 인터페이스에서 터널 주소로 오는 것은 포트와 상관없이 막는다. Lightsail 방화벽은 8080을 열지 않는다.
 - 응답 본문은 공인 IPv4 한 줄뿐이다. 요청자 주소는 응답에도 로그에도 남기지 않는다.
 
-**확인하는 것과 못 하는 것.** 이 엔드포인트는 "연결한 게이트웨이(WireGuard 피어 인증으로 확인)가 아는 자기 송신 공인 IP가 기대값이다"를 확인한다. 다른 서버의 키·주소를 넣었거나 고정 IP가 바뀐 경우를 잡는다. **"내 트래픽이 실제로 전달되어 그 주소로 나간다"는 확인하지 못한다.** 게이트웨이 자신이 답하므로 `ip_forward`가 꺼졌거나 forward 규칙이 막아도 CONNECTED가 된다. 그때는 통신이 안 될 뿐 평문으로 새지는 않는다(클라이언트 차단표). 공용 확인 서비스는 클라이언트 트래픽의 실제 출발지를 보므로 전달 고장도 잡지만 주소가 바뀌고 평문이다. 사용자 결정(2026-12-22): 기본은 이 엔드포인트이고, 클라이언트 설정의 `reach_check`(연결 전 전달 확인, 터널을 거친 TCP 연결)로 전달 고장을 잡는다. 실험망에서 `ip_forward=0`일 때 `reach_check` 없는 설정은 CONNECTED, 있는 설정은 BLOCKED였다(`make lab-exit-blocked`).
+**확인하는 것과 못 하는 것.** 이 엔드포인트는 "연결한 게이트웨이(WireGuard 피어 인증으로 확인)가 아는 자기 송신 공인 IP가 기대값이다"를 확인한다. 다른 서버의 키·주소를 넣었거나 고정 IP가 바뀐 경우를 잡는다. **"내 트래픽이 실제로 전달되어 그 주소로 나간다"는 확인하지 못한다.** 게이트웨이 자신이 답하므로 `ip_forward`가 꺼졌거나 forward 규칙이 막아도 이 확인은 통과한다. 공용 확인 서비스는 클라이언트 트래픽의 실제 출발지를 보므로 전달 고장도 잡지만 주소가 바뀌고 평문이다. 사용자 결정(2026-12-22): 기본은 이 엔드포인트이고, 클라이언트 설정의 `reach_check`(연결 전 전달 확인, 터널을 거친 TCP 연결)로 전달 고장을 잡는다. 그래서 `reach_check`는 필수다. 실험망에서 `ip_forward=0`이면 전달 확인이 잡아 BLOCKED가 된다(`make lab-exit-blocked`).
 
 설치(개발 PC에서 두 파일을 서버 `/tmp`로 옮긴 뒤, 4.2와 같은 방법):
 
@@ -410,7 +410,7 @@ HV_GATEWAY=<공인 IPv4> HV_GATEWAY_KEY=<게이트웨이 공개키> HV_CLIENT_KE
 
 - 결과는 `.lab/results/real-exit-*.txt`, 마지막 줄이 `합계: 통과 N, 실패 0`이면 합격이다. 종료 코드도 0이다.
 - `HV_EGRESS_CHECK=10.66.0.1:8080`을 더하면 클라이언트 설정의 `egress_check`를 게이트웨이의 확인 엔드포인트(4.8)로 한다. 없으면 공용 확인 서비스다. 어느 쪽이든 "송신 IP" 항목은 공용 확인 서비스가 본 실제 출발지로 따로 본다. 엔드포인트를 쓰면 "엔드포인트가 게이트웨이 공인 IP를 답함"과 "터널 밖에서 그 포트에 닿지 않음" 항목이 더해진다.
-- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다. 다른 이유로 BLOCKED를 기대할 때(엔드포인트가 송신 IP를 모름 등)도 `HV_REVOKED=1`을 주고, 결과에 적을 설명을 `HV_BLOCKED_LABEL`에 준다.
+- `HV_REVOKED=1`을 더하면 게이트웨이 `PEERS`에서 이 기기를 뺀 상태(폐기)에서 연결이 BLOCKED로 끝나는지만 본다. 다른 이유로 BLOCKED를 기대할 때(엔드포인트가 송신 IP를 모름 등)도 `HV_REVOKED=1`을 주고, 결과에 적을 설명을 `HV_BLOCKED_LABEL`에, 기대하는 오류 문구를 `HV_BLOCKED_REASON`에 준다(기본은 `핸드셰이크 시간 초과`).
 - 확인 서비스는 `checkip.amazonaws.com`(평문 HTTP, 실행 때 DNS로 얻은 IPv4), DNS 확인은 터널 안 `1.1.1.1`의 `whoami.cloudflare`다. 인터넷이 필요하다.
 - "게이트웨이 제한" 항목은 연결이 안 되는 것만 본다. 게이트웨이 nft가 막았는지는 서버의 차단 카운터(4.9)로 따로 확인한다.
 - 강제 종료 뒤 정리, 손 복구, 전달 트래픽 등 서버와 무관한 클라이언트 동작은 격리 실험망(`make lab-exit`)에서 본다.
@@ -442,7 +442,7 @@ sudo apt-get remove -y python3-pyroute2
 1. 빌드한다(3장 6단계). 실행 파일 `client/target/release/homevpn`을 root만 쓸 수 있는 경로에 둔다(예: `/usr/local/bin/homevpn`).
 2. 클라이언트 키를 만든다. 4.3과 같은 명령으로 `/etc/homevpn/private.key`(0600, root 소유)와 공개키를 만든다. 앱은 키 파일 권한을 검사하지 않으므로 직접 맞춘다.
 3. 서버의 `/etc/homevpn-gateway/gateway.conf`의 `PEERS`에 `<클라이언트 공개키>,<터널 주소>/32`를 더하고 `sudo systemctl restart homevpn-gateway`. 기기마다 터널 주소를 다르게 준다.
-4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. 권장 구성(사용자 결정, 2026-12-22): `egress_check`는 게이트웨이의 확인 엔드포인트(`"10.66.0.1:8080"`, 4.8), 그리고 `reach_check`(전달 확인, 선택이지만 권장)를 넣는다. `reach_check`는 애니캐스트로 운영되는 큰 공용 서비스의 `IPv4:443` 같은 바깥 대상이다. 그 대상이 막히면 BLOCKED가 된다. 두 확인 방식의 비교는 usage.md의 "설정 파일".
+4. 설정 파일 `/etc/homevpn/config.json`을 만든다. 항목은 [usage.md](usage.md#설정-파일). `endpoint`와 `expected_egress_ip`는 서버의 고정 공인 IPv4다. 권장 구성(사용자 결정, 2026-12-22): `egress_check`는 게이트웨이의 확인 엔드포인트(`"10.66.0.1:8080"`, 4.8), 그리고 `reach_check`(전달 확인, 필수)를 넣는다. `reach_check`는 애니캐스트로 운영되는 큰 공용 서비스의 `IPv4:443` 같은 바깥 대상이다. 그 대상이 막히면 BLOCKED가 된다. 두 확인 방식의 비교는 usage.md의 "설정 파일".
 5. `/etc/resolv.conf`가 일반 파일인지 확인한다(`ls -l /etc/resolv.conf`). 심볼릭 링크면 지금은 지원하지 않는다.
 6. root로 연결하고 확인한다.
 
@@ -913,7 +913,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 차단 대역 | `169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10` | 게이트웨이 `BLOCKED_DESTINATIONS` |
 | 터널 DNS | 공용 DNS IPv4 | 클라이언트 `dns` |
 | 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트, 권장), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라우드 출구의 `exits.<이름>.egress_check`만. Home Agent에는 없다 |
-| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(클라이언트 차단표가 게이트웨이 공인 주소로 가는 것을 터널 밖으로 보내 막는다) | `exits.<이름>.reach_check`(선택, 권장) |
+| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(클라이언트 차단표가 게이트웨이 공인 주소로 가는 것을 터널 밖으로 보내 막는다) | `exits.<이름>.reach_check`(필수) |
 | 전달 확인 대상(집 출구) | 권장안(사용자 확정 전): `<서울 서버 공인 IPv4>:8443`(제어 서버 포트) | `homes.<이름>.reach_check`(필수) |
 | 집 출구 DNS | 권장안(사용자 확정 전): 공용 DNS. 집 공유기 DNS는 사설 대역이라 Agent가 막는다 | `homes.<이름>.dns` |
 | 확인 엔드포인트 포트 | `8080` | 게이트웨이 `EGRESS_CHECK_PORT`, 클라이언트 `egress_check`의 포트 |
