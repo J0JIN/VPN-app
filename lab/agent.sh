@@ -307,6 +307,31 @@ switch_took=$(echo "$(date +%s.%N) - $switch_from" | bc)
 check "client3: 다시 양쪽 CONNECTED" test $rc = 0
 check "client3: 이전 세션의 제한 시간(${TIMEOUT}초)을 기다리지 않고 7초 안에 연결" test "$(echo "$switch_took < 7" | bc)" = 1
 check "Agent: 이전 세션의 ICE 검사를 '상대의 새 연결 시도'로 그만둠" test "$(agent_field 's["last_cut"]["reason"] == "상대의 새 연결 시도" and not s["last_cut"]["connected"]')" = True
+# 쌍만 취소: 기기는 등록된 채로 확인 간격 안에 끊기고, 다시 승인하면 다시 연결된다.
+admin() { ip netns exec pub "$PY" -m control.admin --dir $C "$@"; }
+start_ping unpair
+sleep 1
+unpaired_at=$(admin unpair cli home)
+wait_for 10 agent_state_is BLOCKED
+sleep 1
+stop_ping
+unpair_latency=$(echo "$(agent_field 's["last_cut"]["unix"]') - $unpaired_at" | bc)
+unpair_reply_latency=$(echo "$(last_reply unpair) - $unpaired_at" | bc)
+note "쌍 취소: 취소 → Agent가 터널을 끊음 ${unpair_latency}초, 취소 → 마지막 터널 응답 ${unpair_reply_latency}초, 끊은 이유: $(agent_field 's["last_cut"]["reason"]')"
+check "쌍 취소: 확인 간격 2초 + 1초 안에 Agent가 끊음" test "$(echo "$unpair_latency > 0 && $unpair_latency <= 3" | bc)" = 1
+check "쌍 취소: 끊은 뒤 터널 응답 없음" test "$(echo "$unpair_reply_latency <= $unpair_latency + 0.2" | bc)" = 1
+check "쌍 취소: 끊은 이유가 pair_not_approved" test "$(agent_field '"pair_not_approved" in s["last_cut"]["reason"]')" = True
+stop_client
+probe cli open --peer home > $R/unpaired-open.json 2>&1
+check "쌍 취소: 등록된 기기(cli)도 새 세션을 받지 못함(pair_not_approved)" grep -q pair_not_approved $R/unpaired-open.json
+admin pair cli home > /dev/null
+paired_at=$(date +%s.%N)
+check "다시 승인: Agent가 거부 때의 확인 간격(30초) 안에 BLOCKED에서 벗어남" wait_for 35 agent_up
+note "다시 승인: 승인 → Agent가 BLOCKED에서 벗어남 $(echo "$(date +%s.%N) - $paired_at" | bc)초"
+connect_client client4
+check "다시 승인: 다시 양쪽 CONNECTED" both_connected client4
+admin pairs > $R/pairs.json
+check "쌍 이력: 취소한 행과 다시 승인한 행이 모두 남음" test "$(field $R/pairs.json 'len(s) == 2 and s[0]["revoked_at"] > s[0]["approved_at"] and s[1]["approved_at"] > s[0]["revoked_at"] and s[1]["revoked_at"] is None')" = True
 start_ping revoke
 sleep 1
 ip netns exec pub "$PY" -m control.admin --dir $C revoke cli > $R/revoked_at

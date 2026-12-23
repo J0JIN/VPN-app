@@ -23,7 +23,7 @@ install -d -m 0755 $CODE $CODE/control
 # 저장소에서 지운 모듈이 남지 않게 비우고 다시 넣는다.
 rm -f $CODE/control/*.py
 install -m 0644 control/*.py $CODE/control/
-install -m 0644 scripts/control-firewall.nft $CODE/
+install -m 0644 scripts/control-firewall.nft scripts/revoke_device.py $CODE/
 install -m 0644 scripts/homevpn-control.service /etc/systemd/system/
 if [ "${1:-}" = --init ]; then
   (cd $CODE && PYTHONDONTWRITEBYTECODE=1 python3 -m control.admin --dir $DATA init --server-name "${2:?서버 이름이 필요하다}")

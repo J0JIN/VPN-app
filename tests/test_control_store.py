@@ -1,4 +1,7 @@
+import concurrent.futures
+import contextlib
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -112,6 +115,43 @@ class StoreTest(unittest.TestCase):
         stats = self.store.stats()
         self.assertEqual((stats["sessions_expired"], stats["sessions_ended_by_revoke"]), (1, 0))
 
+    def test_unpair_ends_sessions_and_keeps_devices_and_history(self):
+        self.store.approve_pair("other", "home")
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
+        kept = self.store.open_session("other", "home")["session"]
+        self.store.put_offer("other", kept, json.dumps(OFFER), OFFER)
+        self.now[0] = 1010.0
+        self.assertEqual(self.store.revoke_pair("cli", "home"), 1010.0)
+        self.assertRejected("session_expired", self.store.get_offer, "home", session)
+        self.assertRejected("pair_not_approved", self.store.open_session, "cli", "home")
+        self.assertRejected("pair_not_approved", self.store.peer_status, "home", "cli")
+        self.assertEqual(self.store.authenticate("aa"), "cli")
+        self.assertEqual(json.loads(self.store.get_offer("home", kept)), OFFER)  # 다른 쌍은 그대로다
+        self.assertEqual(self.store.db.execute("SELECT session_id FROM offers").fetchall(), [(kept,)])
+        with self.assertRaises(ValueError):
+            self.store.revoke_pair("cli", "home")
+        self.now[0] = 1020.0
+        self.store.approve_pair("cli", "home")
+        self.now[0] = 1030.0
+        self.store.approve_pair("cli", "home")  # 이미 승인된 쌍의 시각은 바뀌지 않는다
+        self.assertNotEqual(self.store.open_session("cli", "home")["session"], session)
+        self.assertEqual([tuple(pair.values()) for pair in self.store.pairs()],
+                         [("cli", "home", 1000.0, 1010.0), ("other", "home", 1000.0, None), ("cli", "home", 1020.0, None)])
+
+    def test_unpair_after_device_revocation(self):
+        self.store.revoke_device("cli")
+        self.store.revoke_pair("cli", "home")
+        self.assertEqual(self.store.pairs()[0]["revoked_at"], 1000.0)
+
+    def test_device_list_shows_key_and_active_sessions(self):
+        self.store.open_session("cli", "home")
+        devices = {device["name"]: device for device in self.store.devices()}
+        self.assertEqual(devices["cli"]["wg_pubkey"], KEY_A)
+        self.assertEqual([devices[name]["active_sessions"] for name in ("cli", "home", "other")], [1, 1, 0])
+        self.store.revoke_device("cli")
+        self.assertEqual([device["active_sessions"] for device in self.store.devices()], [0, 0, 0])
+
     def test_invalid_device_registration(self):
         with self.assertRaises(ValueError):
             self.store.approve_device("x", "client", "dd", "not-a-key")
@@ -124,6 +164,54 @@ class StoreTest(unittest.TestCase):
         self.store.reject("revoked_device")
         self.store.reject("revoked_device")
         self.assertEqual(self.store.stats()["rejections"], {"revoked_device": 2})
+
+
+# 쌍 이력이 생기기 전(031d09f)의 표와, 그 코드가 쌍 승인을 확인하던 질의
+OLD_SCHEMA = """
+CREATE TABLE devices (name TEXT PRIMARY KEY, role TEXT NOT NULL CHECK (role IN ('client', 'home')),
+    cert_sha256 TEXT NOT NULL UNIQUE, wg_pubkey TEXT NOT NULL, approved_at REAL NOT NULL, revoked_at REAL);
+CREATE TABLE pairs (client TEXT NOT NULL REFERENCES devices(name), home TEXT NOT NULL REFERENCES devices(name),
+    PRIMARY KEY (client, home));
+INSERT INTO devices VALUES ('cli', 'client', 'aa', 'A', 1, NULL), ('home', 'home', 'bb', 'B', 1, NULL);
+INSERT INTO pairs VALUES ('cli', 'home');
+"""
+OLD_PAIR_QUERY = "SELECT 1 FROM pairs WHERE client = 'cli' AND home = 'home'"
+
+
+class PairHistoryMigrationTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = f"{temporary.name}/control.db"
+        with contextlib.closing(sqlite3.connect(self.path)) as database:
+            database.executescript(OLD_SCHEMA)
+
+    def open(self):
+        store = Store(self.path, clock=lambda: 1000.0)
+        self.addCleanup(store.db.close)
+        return store
+
+    def test_existing_pair_has_unknown_time_and_reopening_changes_nothing(self):
+        expected = [{"client": "cli", "home": "home", "approved_at": None, "revoked_at": None}]
+        for _ in range(3):
+            self.assertEqual(self.open().pairs(), expected)
+        self.open().open_session("cli", "home")
+
+    def test_concurrent_first_open(self):
+        with concurrent.futures.ThreadPoolExecutor(8) as executor:
+            stores = [future.result() for future in [executor.submit(self.open) for _ in range(8)]]
+        self.assertEqual(len(stores[0].pairs()), 1)
+
+    def test_revoked_pair_stays_revoked_for_old_code_and_after_reopening(self):
+        self.open().revoke_pair("cli", "home")
+        with contextlib.closing(sqlite3.connect(self.path)) as database:
+            self.assertIsNone(database.execute(OLD_PAIR_QUERY).fetchone())
+            # 되돌린 동안 이전 코드가 다시 승인하면 시각은 모른다. 지난 이력은 남는다.
+            self.open()
+            database.execute("INSERT OR IGNORE INTO pairs (client, home) VALUES ('cli', 'home')")
+            database.commit()
+        self.assertEqual([(pair["approved_at"], pair["revoked_at"]) for pair in self.open().pairs()],
+                         [(None, 1000.0), (None, None)])
 
 
 class OfferValidationTest(unittest.TestCase):
@@ -170,9 +258,13 @@ class AdminCommandTest(unittest.TestCase):
             store.approve_device("cli", "client", "aa", KEY_A)
             store.approve_device("home", "home", "bb", KEY_B)
             store.db.close()
+            self.assertEqual(self.admin(directory, "pair", "cli", "home").returncode, 0)
+            self.assertGreater(float(self.admin(directory, "unpair", "cli", "home").stdout), 0)
+            self.assertIsNotNone(json.loads(self.admin(directory, "pairs").stdout)[0]["revoked_at"])
             self.assertEqual(self.admin(directory, "revoke", "cli").returncode, 0)
             cases = {
                 ("pair", "home", "cli"): "client 역할",
+                ("unpair", "cli", "home"): "승인된 쌍이 아님",
                 ("revoke", "nosuch"): "없거나 이미 폐기된 기기: nosuch",
                 ("revoke", "cli"): "없거나 이미 폐기된 기기: cli",
             }
