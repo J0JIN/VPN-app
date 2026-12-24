@@ -242,6 +242,7 @@ fn establish(
         &[INTERFACE],
         controlling,
         false,
+        crate::plan::PathMode::Direct,
     )?;
     status.step("후보 교환");
     let session = control

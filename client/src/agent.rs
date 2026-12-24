@@ -11,9 +11,10 @@
 //!   Agent 자신으로는 ping과 진단 포트(송신 IP 조회)만 받는다. 규칙은 scripts/gateway.sh와 같은 구조다.
 
 use crate::config::decode_key;
-use crate::control::{ControlClient, ControlError};
+use crate::control::{self, ControlClient, ControlError};
 use crate::ice::{Ended, IceLink};
 use crate::net;
+use crate::plan::PathMode;
 use crate::signals::{self, STATS_REQUESTED};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -574,8 +575,13 @@ impl Attempt<'_> {
     fn run(&self, report: &mut Report) -> (String, bool) {
         let config = self.config;
         let deadline = Instant::now() + config.connect_timeout;
-        let mut link = match IceLink::gather(config.stun_server, &[&config.interface], false, false)
-        {
+        let mut link = match IceLink::gather(
+            config.stun_server,
+            &[&config.interface],
+            false,
+            false,
+            PathMode::Auto,
+        ) {
             Ok(link) => link,
             Err(error) => return (error, false),
         };
@@ -597,6 +603,19 @@ impl Attempt<'_> {
         }
         *HOME_ADDRESS.lock().expect("집 주소 잠금") = address;
         report.set("home_address", json!(address));
+        // 중계 후보를 더하기 전의 후보로 집의 공인 주소를 정했다. 중계 주소는 집 주소가 아니다.
+        // 중계를 못 써도(옛 제어 서버, 한도 소진, 중계 서버 불통) 직접 연결은 그대로 한다.
+        let relay = self
+            .control
+            .relay_credentials(self.session)
+            .map_err(|error| control::relay_refusal(&error))
+            .and_then(|credentials| {
+                link.add_relay(&credentials, &|| {
+                    self.leave_reason(&self.verdict().1).is_some()
+                })
+            });
+        report.set("relay_error", json!(relay.err()));
+        let local_offer = link.local_offer();
         if let Err(error) = self.retry(deadline, || {
             self.control.put_offer(self.session, &local_offer)
         }) {
@@ -836,6 +855,7 @@ fn serve(config: Arc<Config>, control: Arc<ControlClient>) -> Result<(), String>
                     "refused_candidates",
                     "adapter",
                     "home_address",
+                    "relay_error",
                 ] {
                     report.set(key, Value::Null);
                 }

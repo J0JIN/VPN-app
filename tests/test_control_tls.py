@@ -167,6 +167,20 @@ class ControlTlsTest(unittest.TestCase):
         finally:
             self.server.relay = self.server.relay_usage = None
 
+    def test_relay_usage_is_reported_from_80_percent(self):
+        path = f"{self.dir}/usage-warn.json"
+        self.server.relay, self.server.relay_usage = "203.0.113.1:3479", path
+        try:
+            client = self.client("cli")
+            session = client.open_session("home")["session"]
+            for used, expected in ((79, None), (80, 80)):
+                with open(path, "w") as file:
+                    json.dump({"month": time.strftime("%Y-%m", time.gmtime(self.now[0])), "used": used,
+                               "exhausted": False, "limit": 100}, file)
+                self.assertEqual(client.request("GET", f"/sessions/{session}/relay").get("used_percent"), expected)
+        finally:
+            self.server.relay = self.server.relay_usage = None
+
     def test_expired_session(self):
         session = self.client("cli").open_session("home")["session"]
         self.now[0] += 61

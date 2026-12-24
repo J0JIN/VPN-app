@@ -2,7 +2,7 @@
 //! 시계가 기록된 달보다 과거면 오류를 내고, 부르는 쪽(relay.rs)이 중계를 닫는다.
 //!
 //! 한 단위를 먼저 쓴 것으로 기록(fsync)하고 그만큼 쓴다. 강제 종료돼도 적게 세지 않고, 재시작마다 최대 한 단위를 더 센다.
-//! 파일: {"month": "2026-12"(UTC), "used": 바이트, "exhausted": 참/거짓}. 제어 서버는 exhausted와 month만 읽는다.
+//! 파일: {"month": "2026-12"(UTC), "used": 바이트, "exhausted": 참/거짓, "limit": 바이트}. 제어 서버도 읽는다.
 
 use crate::log;
 use crate::net;
@@ -21,6 +21,9 @@ struct Record {
     month: String,
     used: u64,
     exhausted: bool,
+    /// 제어 서버가 사용률을 알리는 데만 쓴다. 판정은 늘 지금 설정의 한도로 한다.
+    #[serde(default)]
+    limit: u64,
 }
 
 #[derive(Debug)]
@@ -83,6 +86,7 @@ pub fn create(path: &Path, now: u64) -> Result<(), String> {
             month,
             used: 0,
             exhausted: false,
+            limit: 0,
         },
     )
 }
@@ -127,6 +131,7 @@ impl Quota {
             month,
             used: 0,
             exhausted: self.limit == 0,
+            limit: self.limit,
         };
         write(&self.path, &fresh)?;
         self.recorded = fresh;
@@ -186,6 +191,7 @@ impl Quota {
             month: self.recorded.month.clone(),
             used: recorded,
             exhausted: actual >= self.limit,
+            limit: self.limit,
         };
         write(&self.path, &next)?;
         if next.exhausted && !self.recorded.exhausted {

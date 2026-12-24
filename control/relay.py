@@ -13,6 +13,7 @@ import time
 
 REALM = "homevpn"
 WRITE_INTERVAL = 1.0
+WARN_PERCENT = 80  # 이만큼 썼으면 자격 증명과 함께 사용률을 알린다
 
 
 def turn_key(username, password):
@@ -20,14 +21,18 @@ def turn_key(username, password):
     return hashlib.md5(f"{username}:{REALM}:{password}".encode(), usedforsecurity=False).hexdigest()
 
 
-def quota_exhausted(path, now):
-    """중계 서버의 사용량 파일(client/src/quota.rs)을 보고 이번 달 한도를 다 썼는지. 읽지 못하면 거짓이다: 막는 일은 중계 서버가 한다."""
+def quota(path, now):
+    """중계 서버의 사용량 파일(client/src/quota.rs)을 보고 (이번 달 한도를 다 썼는지, 사용률 %)를 돌려준다.
+    읽지 못하면 다 쓰지 않은 것으로 본다: 막는 일은 중계 서버가 한다. 사용률은 미리 기록한 몫(최대 1%)만큼 클 수 있다."""
     try:
         with open(path) as file:
             usage = json.load(file)
-        return usage["exhausted"] is True and usage["month"] == time.strftime("%Y-%m", time.gmtime(now))
+        if usage["month"] != time.strftime("%Y-%m", time.gmtime(now)):
+            return False, 0
+        limit = usage.get("limit", 0)
+        return usage["exhausted"] is True, usage["used"] * 100 // limit if limit else 0
     except (OSError, ValueError, LookupError, TypeError):
-        return False
+        return False, 0
 
 
 def write_grants(path, grants, now):

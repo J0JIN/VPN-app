@@ -31,6 +31,44 @@ pub enum Destination {
     UdpHosts(Vec<Ipv4Addr>),
 }
 
+/// `--path`. Auto는 직접을 먼저 시도하고 안 되면 중계한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMode {
+    Auto,
+    Direct,
+    Relay,
+}
+
+impl PathMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "direct" => Some(Self::Direct),
+            "relay" => Some(Self::Relay),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    /// 이미 이어진 경로가 요청과 맞는지. 다르면 같은 출구라도 연결된 것으로 답하지 않는다.
+    pub fn accepts(self, path: Option<LinkPath>) -> bool {
+        match self {
+            Self::Auto => true,
+            // 경로를 적지 않던 판이 남긴 상태는 직접 연결뿐이다.
+            Self::Direct => path != Some(LinkPath::Relay),
+            Self::Relay => path == Some(LinkPath::Relay),
+        }
+    }
+}
+
+/// 실제로 이어진 경로.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkPath {
+    Direct,
+    Relay,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum State {
@@ -71,12 +109,15 @@ pub struct Saved {
     pub state: State,
     pub last_checked_unix: Option<u64>,
     pub error: Option<String>,
+    /// 집 출구에서 이어진(끊긴 뒤에는 마지막으로 이어졌던) 경로. 아직 없으면 None.
+    #[serde(default)]
+    pub path: Option<LinkPath>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Status {
     pub exit: Option<String>,
-    pub path: Option<&'static str>,
+    pub path: Option<LinkPath>,
     pub endpoint: Option<String>,
     pub state: State,
     /// 앱의 차단표가 지금 실제로 있는지. 없으면 상태와 무관하게 트래픽이 보호되지 않는다.
@@ -92,7 +133,7 @@ pub struct Status {
 pub const UNPROTECTED: &str =
     "차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
 
-/// 측정하지 않은 품질 값(RTT, 지터, 손실률, 중계 사용량)은 빈 값으로 둔다.
+/// 측정하지 않은 품질 값(RTT, 지터, 손실률)은 빈 값으로 둔다. 중계 사용량은 집 출구일 때 부르는 쪽이 채운다.
 pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: bool) -> Status {
     let empty = Status {
         exit: None,
@@ -111,8 +152,13 @@ pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: boo
         None => empty,
         Some(saved) => Status {
             exit: Some(saved.exit.clone()),
-            // 클라우드 출구는 중계 없이 게이트웨이에 바로 붙는다.
-            path: Some("direct"),
+            // 클라우드 출구(exit가 있음)는 중계 없이 게이트웨이에 바로 붙는다.
+            // 연결됐는데 경로 기록이 없으면 직접만 되던 옛 판이 남긴 상태다.
+            path: match exit {
+                Some(_) => Some(LinkPath::Direct),
+                None if saved.state == State::Connected => saved.path.or(Some(LinkPath::Direct)),
+                None => saved.path,
+            },
             endpoint: exit.map(|exit| exit.endpoint.to_string()),
             state: saved.state,
             last_checked: saved.last_checked_unix.map(format_utc),
@@ -310,6 +356,7 @@ mod tests {
             state: State::Connected,
             last_checked_unix: Some(1_798_000_000),
             error: None,
+            path: None,
         };
         let value = serde_json::to_value(status(Some(&saved), Some(&exit()), true)).unwrap();
         assert_eq!(value["killswitch_active"], true);
@@ -327,9 +374,33 @@ mod tests {
             assert!(value[key].is_null(), "{key}");
         }
 
+        assert_eq!(value["path"], "direct");
+        let relayed = Saved {
+            path: Some(LinkPath::Relay),
+            ..saved.clone()
+        };
+        let value = serde_json::to_value(status(Some(&relayed), None, true)).unwrap();
+        assert_eq!(value["path"], "relay");
+
         let unprotected = status(Some(&saved), Some(&exit()), false);
         assert_eq!(unprotected.state, State::Connected);
         assert_eq!(unprotected.error.as_deref(), Some(UNPROTECTED));
+    }
+
+    #[test]
+    fn saved_state_without_path_still_loads() {
+        let old = r#"{"exit": "home", "gateway": "203.0.113.20", "state": "CONNECTED",
+            "last_checked_unix": 1798000000, "error": null}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(saved.path, None);
+        assert_eq!(
+            status(Some(&saved), None, true).path,
+            Some(LinkPath::Direct)
+        );
+        assert!(PathMode::Auto.accepts(saved.path) && PathMode::Direct.accepts(saved.path));
+        assert!(!PathMode::Relay.accepts(saved.path));
+        assert!(!PathMode::Direct.accepts(Some(LinkPath::Relay)));
+        assert!(!PathMode::Relay.accepts(Some(LinkPath::Direct)));
     }
 
     #[test]

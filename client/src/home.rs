@@ -1,26 +1,30 @@
-//! 집 출구 연결(`homevpn connect <집 이름> [--path direct]`).
+//! 집 출구 연결(`homevpn connect <집 이름> [--path auto|direct|relay]`).
 //!
 //! 클라우드 출구와 달리 어댑터가 살아 있어야 터널이 흐르므로 connect가 앞에서 계속 돈다.
 //! disconnect는 그 프로세스를 끝낸 뒤 클라우드 출구와 같은 순서로 정리한다.
 //!
 //! 차단표는 처음에 건다. 이 프로세스의 소켓만(Linux는 표시 FWMARK, Windows는 실행 파일로 구별) 바깥으로 나갈 수 있고,
-//! 나갈 곳은 단계마다 좁힌다: 제어 서버와 STUN → 그에 더해 Home Agent가 알려 준 후보 → ICE가 고른 상대 하나.
+//! 나갈 곳은 단계마다 좁힌다: 제어 서버와 STUN → 그에 더해 중계 서버와 Home Agent가 알려 준 후보
+//! → ICE가 고른 상대 하나(중계면 중계 서버).
 //! Linux는 마지막 단계에도 제어 서버를 남긴다.
 
 use crate::config::{Config, Exit, Home};
-use crate::control::{ControlClient, ControlError, Offer};
+use crate::control::{self, ControlClient, ControlError, Offer};
 #[cfg(target_os = "linux")]
 use crate::holder;
 use crate::ice::{Ended, IceLink};
 use crate::net;
-use crate::plan::{self, Destination, Event, Saved, State, INTERFACE};
+use crate::plan::{self, Destination, Event, LinkPath, PathMode, Saved, State, INTERFACE};
 use crate::signals;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// 중계한 바이트를 status가 볼 수 있게 남기는 간격.
+const RELAY_BYTES_INTERVAL: Duration = Duration::from_secs(10);
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 /// 상대 후보 조회 간격. 실서버 제어 서버의 출발지별 연결 제한(분당 120회) 안에 머물게 한다(15초 시도에 최대 30회).
 const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -50,11 +54,37 @@ pub fn alive(home: &Home) -> bool {
         && (0..3).any(|_| net::ping(home.tunnel_check_ip))
 }
 
+fn relay_bytes_path(config: &Config) -> PathBuf {
+    config.state_dir.join("relay_bytes")
+}
+
+/// 상태 파일과 따로 두고 fsync하지 않는다. 어댑터와 같은 스레드라 디스크를 기다리면 그동안 온 패킷을 잃는다.
+fn store_relay_bytes(config: &Config, bytes: u64) {
+    let _ = std::fs::write(relay_bytes_path(config), bytes.to_string());
+}
+
+pub fn forget_relay_bytes(config: &Config) {
+    let _ = std::fs::remove_file(relay_bytes_path(config));
+}
+
+/// 이 연결에서 중계 서버와 주고받은 바이트(IP·UDP 헤더 포함). 직접이면 0, 모르면 None.
+pub fn relay_bytes(config: &Config, path: Option<LinkPath>) -> Option<u64> {
+    match path? {
+        LinkPath::Direct => Some(0),
+        LinkPath::Relay => std::fs::read_to_string(relay_bytes_path(config))
+            .ok()?
+            .parse()
+            .ok(),
+    }
+}
+
 /// 상대 후보의 IPv4 주소. 연결성 검사 동안 이 주소들로만 UDP를 내보낸다.
+/// 중계 후보로는 중계 서버를 거쳐서만 보내므로 넣지 않는다.
 fn candidate_addresses(offer: &Offer) -> Vec<Ipv4Addr> {
     let mut addresses: Vec<Ipv4Addr> = offer
         .candidates
         .iter()
+        .filter(|line| line.split_whitespace().nth(7) != Some("relay"))
         .filter_map(|line| line.split_whitespace().nth(4)?.parse().ok())
         .collect();
     addresses.sort();
@@ -66,17 +96,47 @@ fn control_error(error: ControlError) -> String {
     error.to_string()
 }
 
+/// 중계를 쓰다 경로가 끊겼을 때 제어 서버에 까닭을 묻는 데 쓴다.
+struct Relayed {
+    control: ControlClient,
+    session: String,
+}
+
 struct Tunnel {
     link: IceLink,
+    relayed: Option<Relayed>,
     loopback: UdpSocket,
     wireguard: SocketAddr,
     exit: Exit,
+}
+
+/// 자격 증명을 받아 중계 서버에 할당한다. 돌려주는 것은 중계 서버의 주소다.
+fn add_relay(
+    home: &Home,
+    control: &ControlClient,
+    session: &str,
+    link: &mut IceLink,
+) -> Result<SocketAddrV4, String> {
+    let credentials = control
+        .relay_credentials(session)
+        .map_err(|error| control::relay_refusal(&error))?;
+    if let Some(percent) = credentials.used_percent {
+        crate::log(&format!("이번 달 중계 한도의 {percent}%를 씀"));
+    }
+    net::apply_home_killswitch(&[
+        Destination::Tcp(home.control_server),
+        Destination::Udp(home.stun_server),
+        Destination::Udp(credentials.server),
+    ])?;
+    link.add_relay(&credentials, &signals::stopping)?;
+    Ok(credentials.server)
 }
 
 /// 차단표, 후보 교환, ICE, WireGuard, 정책 라우팅, DNS까지. 검증은 어댑터가 도는 동안 한다.
 fn establish(
     config: &Config,
     home: &Home,
+    mode: PathMode,
     saved: &mut Saved,
     deadline: Instant,
 ) -> Result<Tunnel, String> {
@@ -91,13 +151,22 @@ fn establish(
         &home.control_ca,
     )?
     .outside_tunnel();
-    let mut link = IceLink::gather(home.stun_server, &[INTERFACE], true, true)?;
+    let mut link = IceLink::gather(home.stun_server, &[INTERFACE], true, true, mode)?;
     // 연결 시도마다 새 세션을 연다. 지난 시도의 후보를 받지 않고, Agent는 새 세션을 보고 이 시도에 붙는다.
     let session = control
         .open_session(&home.peer, true)
         .map_err(control_error)?;
     if crate::config::decode_key(&session.peer_wg_pubkey) != Ok(home.public_key) {
         return Err("제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름".into());
+    }
+    let relay = match mode {
+        PathMode::Direct => Err("--path direct".to_string()),
+        PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link),
+    };
+    match (&relay, mode) {
+        (Err(error), PathMode::Relay) => return Err(error.clone()),
+        (Err(error), PathMode::Auto) => crate::log(&format!("중계 없이 직접 연결만 시도: {error}")),
+        _ => {}
     }
     control
         .put_offer(&session.session, &link.local_offer())
@@ -114,24 +183,34 @@ fn establish(
         }
         std::thread::sleep(OFFER_POLL_INTERVAL);
     };
-    net::apply_home_killswitch(&[
-        control_server.clone(),
-        Destination::UdpHosts(candidate_addresses(&offer)),
-        stun_server,
-    ])?;
+    let mut destinations = vec![control_server.clone()];
+    if mode != PathMode::Relay {
+        destinations.push(Destination::UdpHosts(candidate_addresses(&offer)));
+        destinations.push(stun_server);
+    }
+    if let Ok(server) = &relay {
+        destinations.push(Destination::Udp(*server));
+    }
+    net::apply_home_killswitch(&destinations)?;
     crate::log("후보 교환");
     link.start(&offer, true, &|_| true)?;
-    link.connect(deadline, &signals::stopping)?;
+    link.connect(deadline, &signals::stopping)
+        .map_err(|error| match (&relay, mode) {
+            (Err(reason), PathMode::Auto) => format!("{error}(중계 없음: {reason})"),
+            _ => error,
+        })?;
     // 여기부터 호스트의 경로와 DNS를 바꾼다. 그 사이 disconnect가 왔으면 바꾸지 않고 멈춘다.
     if signals::stopping() {
         return Err("중단됨".into());
     }
     let pair = link.pair().expect("연결되면 선택된 쌍이 있음");
-    let SocketAddr::V4(remote) = pair[1].1 else {
-        return Err("선택된 상대 주소가 IPv4가 아님".into());
+    let (path, remote) = match (link.relayed(), relay, pair[1].1) {
+        (true, Ok(server), _) => (LinkPath::Relay, server),
+        (false, _, SocketAddr::V4(remote)) if mode != PathMode::Relay => (LinkPath::Direct, remote),
+        _ => return Err("선택된 경로가 요청과 맞지 않음".into()),
     };
-    // 이제 나갈 곳은 선택된 상대 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
-    // 연결 뒤에는 제어 서버를 부르지 않아 Windows에서는 그 허용도 뺀다.
+    // 이제 나갈 곳은 선택된 상대(중계면 중계 서버) 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
+    // Windows에서는 제어 서버 허용도 뺀다. 그래서 중계가 끊긴 까닭(path_failure)은 아직 Linux에서만 알 수 있다.
     let mut destinations = vec![Destination::Udp(remote)];
     if cfg!(target_os = "linux") {
         destinations.insert(0, control_server);
@@ -143,6 +222,8 @@ fn establish(
     ));
     // 해제할 때 지울 경로 규칙(상대 주소는 main)을 알 수 있게 먼저 남긴다.
     saved.gateway = *remote.ip();
+    saved.path = Some(path);
+    store_relay_bytes(config, link.relay_bytes());
     crate::store(config, saved)?;
 
     // 어댑터 소켓을 WireGuard 설정보다 먼저 연다. 커널이 고른 포트라 다른 프로세스가 미리 잡을 수 없다.
@@ -167,6 +248,10 @@ fn establish(
     }
     Ok(Tunnel {
         link,
+        relayed: (path == LinkPath::Relay).then_some(Relayed {
+            control,
+            session: session.session,
+        }),
         loopback,
         wireguard,
         exit,
@@ -208,6 +293,17 @@ fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4
     Ok(home_ip)
 }
 
+/// 중계 중에 한도를 다 쓰면 중계 서버가 할당을 닫아 경로 단절로 보인다. 제어 서버에 물어 구분한다.
+fn path_failure(relayed: Option<&Relayed>) -> String {
+    let failure = "경로 단절(ICE 동의 확인 실패)";
+    match relayed.map(|relayed| relayed.control.relay_credentials(&relayed.session)) {
+        Some(Err(error)) if control::relay_refusal(&error) == control::RELAY_QUOTA_EXHAUSTED => {
+            format!("{}: {failure}", control::RELAY_QUOTA_EXHAUSTED)
+        }
+        _ => failure.into(),
+    }
+}
+
 enum Outcome {
     Stopped,
     Failed { event: Event, error: String },
@@ -235,7 +331,12 @@ fn run_tunnel(
     let stop_adapter = AtomicBool::new(false);
     let mut failure = None;
     let mut store_error = None;
-    let mut tick = |_: &IceLink| {
+    let mut next_relay_bytes = Instant::now();
+    let mut tick = |link: &IceLink| {
+        if link.relayed() && Instant::now() >= next_relay_bytes {
+            store_relay_bytes(config, link.relay_bytes());
+            next_relay_bytes = Instant::now() + RELAY_BYTES_INTERVAL;
+        }
         if signals::stopping() {
             stop_adapter.store(true, Ordering::Relaxed);
         }
@@ -252,7 +353,8 @@ fn run_tunnel(
                     store_error = Some(error);
                     stop_adapter.store(true, Ordering::Relaxed);
                 }
-                crate::log(&format!("{name}: CONNECTED (경로 direct)"));
+                let path = if link.relayed() { "relay" } else { "direct" };
+                crate::log(&format!("{name}: CONNECTED (경로 {path})"));
             }
             Some(Err(error)) => {
                 failure = Some(error);
@@ -265,6 +367,9 @@ fn run_tunnel(
         .forward(&tunnel.loopback, tunnel.wireguard, &stop_adapter, &mut tick);
     abandoned.store(true, Ordering::Relaxed);
     let _ = verifier.join();
+    if tunnel.link.relayed() {
+        store_relay_bytes(config, tunnel.link.relay_bytes());
+    }
     if signals::stopping() {
         return Outcome::Stopped;
     }
@@ -276,20 +381,34 @@ fn run_tunnel(
     };
     let error = match (failure, store_error, ended) {
         (Some(error), _, _) | (_, Some(error), _) => error,
-        (_, _, Ok(Ended::PathFailed)) => "경로 단절(ICE 동의 확인 실패)".into(),
+        (_, _, Ok(Ended::PathFailed)) => {
+            // 터널 경로가 남아 있으면 제어 서버의 TCP 응답이 역경로 검사에서 버려진다. 먼저 내린다.
+            // 실패하면 이어지는 block이 다시 내리고 알린다.
+            let _ = net::remove_tunnel();
+            path_failure(tunnel.relayed.as_ref())
+        }
         (_, _, Ok(Ended::Stopped)) => "어댑터 중단".into(),
         (_, _, Err(error)) => format!("어댑터 오류: {error}"),
     };
     Outcome::Failed { event, error }
 }
 
-pub fn connect(config: &Config, name: &str, home: &Home) -> Result<ExitCode, String> {
+pub fn connect(
+    config: &Config,
+    name: &str,
+    home: &Home,
+    mode: PathMode,
+) -> Result<ExitCode, String> {
     let previous = crate::load_saved(config)?;
     // Windows는 부르는 쪽(main)이 이미 소유권을 얻었다.
     #[cfg(target_os = "linux")]
     if let Some(pid) = holder::running_pid(config) {
         return match previous {
-            Some(saved) if saved.exit == name && saved.state == State::Connected => {
+            Some(saved)
+                if saved.exit == name
+                    && saved.state == State::Connected
+                    && mode.accepts(saved.path) =>
+            {
                 crate::log(&format!("{name}: 이미 연결됨(연결 프로세스 {pid})"));
                 Ok(ExitCode::SUCCESS)
             }
@@ -320,17 +439,20 @@ pub fn connect(config: &Config, name: &str, home: &Home) -> Result<ExitCode, Str
                 state: State::Disconnected,
                 last_checked_unix: None,
                 error: None,
+                path: None,
             }
         }
     };
     saved.state = plan::transition(saved.state, Event::ConnectRequested)?;
     saved.error = None;
+    saved.path = None;
+    forget_relay_bytes(config);
     crate::store(config, &saved)?;
     #[cfg(target_os = "linux")]
     let _pid_lock = holder::hold(config)?;
     signals::install();
     let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_seconds);
-    let outcome = match establish(config, home, &mut saved, deadline) {
+    let outcome = match establish(config, home, mode, &mut saved, deadline) {
         Ok(mut tunnel) => run_tunnel(config, &mut tunnel, &mut saved, name, deadline),
         Err(_) if signals::stopping() => Outcome::Stopped,
         Err(error) => Outcome::Failed {
@@ -393,6 +515,7 @@ mod tests {
                 "2 1 udp 1694498815 203.0.113.20 50000 typ srflx raddr 10.2.0.2 rport 40000".into(),
                 "3 1 udp 1694498815 203.0.113.20 50001 typ srflx raddr 10.2.0.3 rport 40001".into(),
                 "4 1 udp 2130706431 2001:db8::2 40002 typ host".into(),
+                "5 1 udp 16777215 203.0.113.1 49152 typ relay raddr 0.0.0.0 rport 0".into(),
                 "broken".into(),
             ],
         };

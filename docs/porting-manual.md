@@ -147,6 +147,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-stun` | 실험망의 STUN을 서울 서버용 응답기(`scripts/stun_responder.py`)와 nft 규칙(`stun-firewall.nft`)으로 바꿔 `lab-rust`, `lab-agent`(3회), `lab-home`을 돌린다. 후보 교환은 `lab/server.py --no-stun`이 맡는다. 2026-12-22 실행: lab-rust 5개 모두 합격, lab-agent 3회와 lab-home 모두 통과 36·실패 0, 222초 |
 | `make lab-revoke` | 기기 폐기 스크립트(`scripts/revoke_device.py`)가 제어 서버와 게이트웨이를 함께 다루는지. 정상, 재실행, 한쪽 고장, 같은 키, 동시 폐기, 빈 `PEERS`로 다시 올리기, 다른 기기의 터널 유지. 1회. 2026-12-23 실행: 35개 항목 통과 |
 | `make lab-relay` | 집 중계 서버(`homevpn relay`, 6.11): 두 NAT 뒤의 중계, 다른 쌍·주소·포트 거부, 잘못된 패킷, 인증 전 응답 제한, 월 한도와 재시작, 쌍 취소와 폐기 뒤 끊기까지의 시간, 제어 서버 불통. 3회. 2026-12-24 실행: 회차마다 41개 항목 통과 |
+| `make lab-home-relay` | 집 연결의 중계: `auto`(직접 가능, 직접 차단 3회), `relay`, 중계 차단, 둘 다 차단, 쓰는 중 한도 소진, 강제 종료 뒤 다시 연결, 중계를 켜지 않은 제어 서버. `HV_OLD=<중계가 없던 판의 저장소 폴더(빌드됨)>`를 주면 옛 제어 서버·클라이언트·Agent와의 조합도 본다. `HV_HOLD=<초>`를 주면 중계 연결을 그만큼 유지한다. 1회. 2026-12-25 실행(옛 판 조합 포함): 3회 모두 92개 항목 통과. 780초 유지에서 ping 780개 손실 0(할당 수명 600초) |
 | `make lab-real-home` | 임시 EC2에서 돌릴 실제 회선 시험(`lab/real_home.sh`)의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 미리 확인한다 |
 | `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
@@ -729,7 +730,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 
 ### 6.11 중계 서버(M3) **[실험망 실행 확인. 설치 스크립트와 실서버는 미실행]**
 
-직접 연결이 안 되는 클라이언트와 Home Agent를 잇는 별도 서비스 `homevpn relay`다. 프로토콜과 인증은 `rtc-turn` 0.21.4의 서버 모듈이 맡고, 소켓, 권한 판단, 집계는 `client/src/relay.rs`와 `quota.rs`가 한다. **이 서버에 접속하는 클라이언트와 Agent는 아직 없다**(다음 PR).
+직접 연결이 안 되는 클라이언트와 Home Agent를 잇는 별도 서비스 `homevpn relay`다. 프로토콜과 인증은 `rtc-turn` 0.21.4의 서버 모듈이 맡고, 소켓, 권한 판단, 집계는 `client/src/relay.rs`와 `quota.rs`가 한다. 클라이언트와 Agent는 `connect --path auto|relay`에서 이 서버를 쓴다([usage.md](usage.md), 실험망은 `make lab-home-relay`).
 
 | 항목 | 값(코드와 대조) |
 |---|---|
@@ -977,7 +978,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 차단 대역 | `169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10` | 게이트웨이 `BLOCKED_DESTINATIONS` |
 | 터널 DNS | 공용 DNS IPv4 | 클라이언트 `dns` |
 | 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트, 권장), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라우드 출구의 `exits.<이름>.egress_check`만. Home Agent에는 없다 |
-| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(클라이언트 차단표가 게이트웨이 공인 주소로 가는 것을 터널 밖으로 보내 막는다) | `exits.<이름>.reach_check`(필수) |
+| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(터널로 들어가도 게이트웨이가 자기 공인 주소로 가는 것을 막는다) | `exits.<이름>.reach_check`(필수) |
 | 전달 확인 대상(집 출구) | 권장안(사용자 확정 전): `<서울 서버 공인 IPv4>:8443`(제어 서버 포트) | `homes.<이름>.reach_check`(필수) |
 | 집 출구 DNS | 권장안(사용자 확정 전): 공용 DNS. 집 공유기 DNS는 사설 대역이라 Agent가 막는다 | `homes.<이름>.dns` |
 | 확인 엔드포인트 포트 | `8080` | 게이트웨이 `EGRESS_CHECK_PORT`, 클라이언트 `egress_check`의 포트 |
@@ -993,7 +994,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 제어 서버 공인 주소 | 서버의 고정 공인 IPv4 | `install-control.sh --init`의 인자(서버 인증서 IP SAN), 기기의 `control_server` |
 | 연결 제한 | 분당 120개, 몰아서 20개 | `scripts/control-firewall.nft` |
 | STUN 서버 | `<서울 서버 공인 IPv4>:3478` | Agent·클라이언트 `homes`의 `stun_server`. 출발지별 제한 초당 5개(몰아서 10개)는 `scripts/stun-firewall.nft`, 전체 상한 200개는 `--per-second` |
-| 연결 제한 시간 | `10` | 클라이언트 `connect_timeout_seconds` |
+| 연결 제한 시간 | `15` | 클라이언트 `connect_timeout_seconds` |
 | Agent 터널 인터페이스와 대역 | 예: `hvagent0`, Agent `10.99.0.2/24`, 클라이언트 `10.99.0.1` | Agent `interface`, `tunnel_address`, `peer_tunnel_address`(7.3) |
 | Agent 인터넷 방향 인터페이스 | 집 PC마다 다름 | Agent `wan_interface` |
 | 집 LAN이 사설 대역이 아닐 때 그 대역 | - | Agent `blocked_destinations` |

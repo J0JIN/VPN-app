@@ -4,10 +4,13 @@
 //! 이미 암호화된 데이터그램을 옮긴다. 암호화와 패킷 인증은 WireGuard가 한다.
 //! WireGuard에는 모든 패킷이 루프백에서 온 것으로 보여 출발지별 방어가 듣지 않으므로 출처는 여기서 거른다.
 
-use crate::control::Offer;
+use crate::control::{Offer, RelayCredentials};
 use crate::net;
+use crate::plan::PathMode;
+use crate::turn::Turn;
 use bytes::BytesMut;
 use rtc_ice::candidate::candidate_host::CandidateHostConfig;
+use rtc_ice::candidate::candidate_relay::CandidateRelayConfig;
 use rtc_ice::candidate::candidate_server_reflexive::CandidateServerReflexiveConfig;
 use rtc_ice::candidate::{unmarshal_candidate, Candidate, CandidateConfig, CandidateType};
 use rtc_ice::mdns::MulticastDnsMode;
@@ -32,6 +35,10 @@ const EARLY_DATA_LIMIT: usize = 64;
 const POLL_CAP: Duration = Duration::from_millis(200);
 /// 소켓 하나에서 한 번에 읽는 최대 개수. 한 방향 유입이 반대 방향 전달과 ICE 타이머(동의 확인)를 굶기지 않게 한다.
 const READ_BURST: usize = 64;
+/// auto에서 직접 경로를 이만큼 기다린 뒤에야 중계를 고른다.
+const DIRECT_WAIT: Duration = Duration::from_secs(5);
+/// 중계를 함께 볼 때 후보 쌍마다 확인을 되풀이하는 횟수(200ms 간격, 약 15초). 기본값 7은 약 1.6초라 직접 경로를 일찍 포기한다.
+const BINDING_REQUESTS: u16 = 75;
 const STUN_ATTEMPTS: u32 = 3;
 const STUN_WAIT: Duration = Duration::from_millis(500);
 
@@ -79,6 +86,10 @@ pub struct IceLink {
     selected_types: Option<(CandidateType, CandidateType)>,
     early_data: VecDeque<Vec<u8>>,
     failed: bool,
+    mode: PathMode,
+    /// 중계에 쓸 소켓. STUN 응답을 받은(바깥으로 나가는) 첫 소켓이다.
+    outward: usize,
+    relay: Option<Turn>,
     pub stats: AdapterStats,
 }
 
@@ -139,13 +150,24 @@ impl IceLink {
         excluded_interfaces: &[&str],
         controlling: bool,
         outside_tunnel: bool,
+        mode: PathMode,
     ) -> Result<Self, String> {
         let addresses = net::host_addresses(excluded_interfaces)?;
         if addresses.is_empty() {
             return Err("ICE 후보로 쓸 주소가 없음".into());
         }
         let config = AgentConfig {
-            candidate_types: vec![CandidateType::Host, CandidateType::ServerReflexive],
+            candidate_types: vec![
+                CandidateType::Host,
+                CandidateType::ServerReflexive,
+                CandidateType::Relay,
+            ],
+            max_binding_requests: (mode != PathMode::Direct).then_some(BINDING_REQUESTS),
+            relay_acceptance_min_wait: Some(if mode == PathMode::Relay {
+                Duration::ZERO
+            } else {
+                DIRECT_WAIT
+            }),
             multicast_dns_mode: MulticastDnsMode::Disabled,
             is_controlling: controlling,
             ..Default::default()
@@ -155,6 +177,7 @@ impl IceLink {
         let mut agent = Agent::new(Instant::now(), Arc::new(config), provider)
             .map_err(ice_error("ICE 에이전트 생성 실패"))?;
         let mut sockets = Vec::new();
+        let mut outward = None;
         for address in addresses {
             let socket = net::bind_udp(address)
                 .map_err(|error| format!("ICE 소켓 바인드 실패({address}): {error}"))?;
@@ -167,6 +190,15 @@ impl IceLink {
             let local = socket
                 .local_addr()
                 .map_err(|error| format!("ICE 소켓 주소 확인 실패: {error}"))?;
+            let mapped = reflexive_address(&socket, stun_server)?;
+            if mapped.is_some() && outward.is_none() {
+                outward = Some(sockets.len());
+            }
+            sockets.push((socket, local));
+            // 중계만 쓸 때는 직접 후보를 만들지도 알리지도 않는다.
+            if mode == PathMode::Relay {
+                continue;
+            }
             let host = CandidateHostConfig {
                 base_config: CandidateConfig {
                     network: "udp".into(),
@@ -182,9 +214,7 @@ impl IceLink {
             agent
                 .add_local_candidate(host)
                 .map_err(ice_error("host 후보 추가 실패"))?;
-            if let Some(mapped) =
-                reflexive_address(&socket, stun_server)?.filter(|mapped| *mapped != local)
-            {
+            if let Some(mapped) = mapped.filter(|mapped| *mapped != local) {
                 let reflexive = CandidateServerReflexiveConfig {
                     base_config: CandidateConfig {
                         network: "udp".into(),
@@ -203,7 +233,6 @@ impl IceLink {
                     .add_local_candidate(reflexive)
                     .map_err(ice_error("srflx 후보 추가 실패"))?;
             }
-            sockets.push((socket, local));
         }
         let mut link = Self {
             agent,
@@ -212,6 +241,9 @@ impl IceLink {
             selected_types: None,
             early_data: VecDeque::new(),
             failed: false,
+            mode,
+            outward: outward.unwrap_or(0),
+            relay: None,
             stats: AdapterStats::default(),
         };
         // 후보를 알리기 전에 온 데이터는 상대가 보낸 것일 수 없다. 남은 것을 버린다.
@@ -226,6 +258,54 @@ impl IceLink {
             }
         }
         Ok(link)
+    }
+
+    /// 중계 서버에 할당하고 중계 후보를 더한다. 후보를 상대에게 알리기 전에 부른다.
+    pub fn add_relay(
+        &mut self,
+        credentials: &RelayCredentials,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let turn = Turn::allocate(&self.sockets[self.outward].0, credentials, cancelled)?;
+        let candidate = CandidateRelayConfig {
+            base_config: CandidateConfig {
+                network: "udp".into(),
+                address: turn.relayed.ip().to_string(),
+                port: turn.relayed.port(),
+                component: 1,
+                ..Default::default()
+            },
+            // 실제 소켓 주소를 적으면 rtc-ice가 그 소켓으로 바로 온 패킷도 중계 후보의 것으로 본다.
+            rel_addr: Ipv4Addr::UNSPECIFIED.to_string(),
+            rel_port: 0,
+            url: None,
+        }
+        .new_candidate_relay()
+        .map_err(ice_error("중계 후보 생성 실패"))?;
+        self.relay = Some(turn);
+        self.agent
+            .add_local_candidate(candidate)
+            .map(drop)
+            .map_err(ice_error("중계 후보 추가 실패"))
+    }
+
+    /// 고른 경로가 중계인지. 중계는 두 기기의 할당 사이로만 이어지므로 내 쪽만 봐도 된다.
+    pub fn relayed(&self) -> bool {
+        matches!((&self.relay, self.selected), (Some(turn), Some((local, _))) if local == turn.relayed)
+    }
+
+    /// 중계 서버와 주고받은 바이트. 직접 경로면 0이다.
+    pub fn relay_bytes(&self) -> u64 {
+        self.relay
+            .as_ref()
+            .filter(|_| self.relayed())
+            .map_or(0, |turn| turn.bytes)
+    }
+
+    fn release_relay(&mut self) {
+        if let Some(mut turn) = self.relay.take() {
+            turn.release(&self.sockets[self.outward].0);
+        }
     }
 
     pub fn local_offer(&self) -> Offer {
@@ -264,6 +344,8 @@ impl IceLink {
                                 || address.is_multicast()
                                 || address.is_broadcast())
                                 && allowed(address)
+                                && (self.mode != PathMode::Relay
+                                    || candidate.candidate_type() == CandidateType::Relay)
                         }
                         std::net::IpAddr::V6(_) => false,
                     });
@@ -307,10 +389,8 @@ impl IceLink {
     fn flush(&mut self) {
         while let Some(transmit) = self.agent.poll_write() {
             let local = transmit.transport.local_addr;
-            if let Some((socket, _)) = self.sockets.iter().find(|(_, address)| *address == local) {
-                // 송신 버퍼가 차서 못 보낸 STUN은 rtc-ice가 다시 보낸다.
-                let _ = socket.send_to(&transmit.message, transmit.transport.peer_addr);
-            }
+            // 송신 버퍼가 차서 못 보낸 STUN은 rtc-ice가 다시 보낸다.
+            self.send_from(local, &transmit.message, transmit.transport.peer_addr);
         }
         while let Some(tagged) = self.agent.poll_event() {
             match tagged.event {
@@ -332,25 +412,60 @@ impl IceLink {
                 .map_err(ice_error("ICE 타이머 처리 실패"))?;
         }
         self.flush();
+        if let Some(turn) = &mut self.relay {
+            turn.handle_timeout();
+            turn.flush(&self.sockets[self.outward].0);
+        }
         Ok(())
     }
 
     fn wait_time(&mut self) -> Duration {
-        self.agent
+        let ice = self
+            .agent
             .poll_timeout()
-            .map(|due| due.saturating_duration_since(Instant::now()))
-            .unwrap_or(POLL_CAP)
-            .min(POLL_CAP)
+            .map(|due| due.saturating_duration_since(Instant::now()));
+        let turn = self.relay.as_mut().and_then(Turn::wait_time);
+        ice.into_iter()
+            .chain(turn)
+            .fold(POLL_CAP, |shortest, wait| shortest.min(wait))
+    }
+
+    /// local(소켓 주소나 중계 주소)에서 상대에게 보낸다.
+    fn send_from(&mut self, local: SocketAddr, data: &[u8], peer: SocketAddr) -> bool {
+        if let Some(turn) = self.relay.as_mut().filter(|turn| turn.relayed == local) {
+            return turn.send(&self.sockets[self.outward].0, data, peer);
+        }
+        self.sockets
+            .iter()
+            .find(|(_, address)| *address == local)
+            .is_some_and(|(socket, _)| socket.send_to(data, peer).is_ok())
     }
 
     /// 소켓 하나에서 데이터그램 하나를 읽는다. STUN이면 rtc-ice에 넣고, 상대의 데이터면 길이를 돌려준다.
     fn receive_one(&mut self, index: usize, buffer: &mut [u8]) -> Received {
         let (socket, local) = &self.sockets[index];
-        let local = *local;
-        let (length, from) = match socket.recv_from(buffer) {
+        let mut local = *local;
+        let (mut length, mut from) = match socket.recv_from(buffer) {
             Ok(received) => received,
             Err(_) => return Received::Nothing,
         };
+        let relayed = self.relayed();
+        match &mut self.relay {
+            // 중계를 거친 것은 중계 주소로 받은 것으로 바꿔 아래의 같은 판정을 거친다.
+            Some(turn) if turn.is_server(from) => {
+                let Some((peer, data)) = turn.read(&buffer[..length]) else {
+                    return Received::Stun;
+                };
+                (local, from, length) = (turn.relayed, peer, data.len());
+                buffer[..length].copy_from_slice(&data);
+            }
+            // 중계만 쓰거나 중계를 골랐으면 바로 온 것은 받지 않는다.
+            _ if self.mode == PathMode::Relay || relayed => {
+                self.stats.dropped_foreign_packets += 1;
+                return Received::Dropped;
+            }
+            _ => {}
+        }
         let data = &buffer[..length];
         if !is_wireguard(data) && is_stun_message(data) {
             // 무결성 검사에 실패한 STUN과 모르는 상대의 요청은 rtc-ice가 거른다.
@@ -396,6 +511,10 @@ impl IceLink {
                     ConnectionState::Connected | ConnectionState::Completed
                 )
             {
+                // 직접 경로를 골랐으면 할당을 바로 반납한다.
+                if !self.relayed() {
+                    self.release_relay();
+                }
                 return Ok(());
             }
             if cancelled() {
@@ -488,13 +607,16 @@ impl IceLink {
         let Some((local, remote)) = self.selected else {
             return;
         };
-        let Some((socket, _)) = self.sockets.iter().find(|(_, address)| *address == local) else {
-            return;
-        };
-        if socket.send_to(data, remote).is_ok() {
+        if self.send_from(local, data, remote) {
             self.stats.to_peer_packets += 1;
             self.stats.to_peer_bytes += data.len() as u64;
         }
+    }
+}
+
+impl Drop for IceLink {
+    fn drop(&mut self) {
+        self.release_relay();
     }
 }
 

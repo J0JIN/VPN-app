@@ -59,6 +59,33 @@ pub struct Offer {
     pub candidates: Vec<String>,
 }
 
+/// 이 세션에서만 쓰는 중계(TURN) 자격 증명. 비밀번호가 로그에 섞이지 않게 Debug를 만들지 않는다.
+#[derive(Deserialize)]
+pub struct RelayCredentials {
+    pub server: SocketAddrV4,
+    pub username: String,
+    pub password: String,
+    /// 이번 달 중계 한도의 사용률. 많이 썼을 때만 온다.
+    pub used_percent: Option<u64>,
+}
+
+/// 중계를 쓸 수 없는 이유. 중계를 모르는 옛 제어 서버는 404 not_found로 답한다.
+pub fn relay_refusal(error: &ControlError) -> String {
+    match error {
+        ControlError::Rejected { reason, .. } if reason == "relay_quota_exhausted" => {
+            RELAY_QUOTA_EXHAUSTED.into()
+        }
+        ControlError::Rejected { reason, .. }
+            if reason == "relay_unavailable" || reason == "not_found" =>
+        {
+            "제어 서버에 중계가 없음".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+pub const RELAY_QUOTA_EXHAUSTED: &str = "이번 달 중계 한도를 다 씀";
+
 pub struct ControlClient {
     address: SocketAddrV4,
     config: Arc<ClientConfig>,
@@ -175,6 +202,12 @@ impl ControlClient {
             .map_err(|_| ControlError::Unreachable("상대 조회 응답 형식이 다름".into()))
     }
 
+    pub fn relay_credentials(&self, session: &str) -> Result<RelayCredentials, ControlError> {
+        let value = self.request("GET", &format!("/sessions/{session}/relay"), None)?;
+        serde_json::from_value(value)
+            .map_err(|_| ControlError::Unreachable("중계 응답 형식이 다름".into()))
+    }
+
     pub fn put_offer(&self, session: &str, offer: &Offer) -> Result<(), ControlError> {
         let body = serde_json::to_value(offer).expect("후보는 항상 JSON으로 바뀜");
         self.request("PUT", &format!("/sessions/{session}/offer"), Some(&body))
@@ -237,6 +270,24 @@ fn parse_response(received: &[u8]) -> Result<Option<(u16, Vec<u8>)>, ControlErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_refusals_are_told_apart() {
+        let refusal = |status, reason: &str| {
+            relay_refusal(&ControlError::Rejected {
+                status,
+                reason: reason.into(),
+            })
+        };
+        assert_eq!(refusal(503, "relay_quota_exhausted"), RELAY_QUOTA_EXHAUSTED);
+        // 옛 제어 서버(경로를 모름)와 중계를 켜지 않은 새 제어 서버
+        assert_eq!(refusal(404, "not_found"), "제어 서버에 중계가 없음");
+        assert_eq!(refusal(503, "relay_unavailable"), "제어 서버에 중계가 없음");
+        assert_eq!(
+            refusal(403, "not_approved"),
+            "제어 서버 거부 403 not_approved"
+        );
+    }
 
     #[test]
     fn parses_complete_response_only() {
