@@ -217,15 +217,18 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
 /// 프로세스가 죽거나 재부팅하면 허용만 사라진다. 바꾸지 못하면 이전 단계의 허용도 거둔다.
 pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
     let mut permits = lock(&HOME_PERMITS);
-    let current = match permits.take() {
-        Some(current) => current,
-        None => {
-            // 복구 중 허용을 바꾸다 실패한 뒤에도 여기로 온다. 그때는 차단표가 걸려 있고, 터널 허용이 남아 있어 다시 걸 수도 없다.
-            if tunnel().is_none() {
-                wfp::apply(&rules::base_rules())?;
-            }
-            wfp::HomePermits::open()?
+    let current = permits.take();
+    // 터널이 떠 있으면(복구) 그 허용이 남아 있어 차단표를 다시 걸 수 없다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
+    if tunnel().is_some() {
+        if !wfp::present() {
+            return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
         }
+    } else if current.is_none() {
+        wfp::apply(&rules::base_rules())?;
+    }
+    let current = match current {
+        Some(current) => current,
+        None => wfp::HomePermits::open()?,
     };
     current.replace(&rules::home_rules(destinations))?;
     *permits = Some(current);

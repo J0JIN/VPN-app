@@ -103,11 +103,6 @@ Stop-Capture hb-nic
 Reset-Connection '4'
 
 '== 5. 단계 전환 실패(다른 프로그램이 WFP 트랜잭션을 쥐고 놓지 않음)'
-Add-Type -Namespace N -Name F -MemberDefinition @"
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr s, uint a, IntPtr i, IntPtr x, out IntPtr e);
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr e);
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmTransactionBegin0(IntPtr e, uint f);
-"@
 Send-Request udp-off   # 후보 교환 뒤 연결성 검사에서 멈추지 않게 전환 전에 잠근다
 $engine = [IntPtr]::Zero
 [void][N.F]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)

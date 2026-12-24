@@ -59,6 +59,26 @@ try {
     Send-Request udp-on
     Check-Recovered '3'
 
+    '== 3-1. 복구 중 다른 프로그램이 WFP 트랜잭션을 20초 쥠'
+    $engine = [IntPtr]::Zero
+    [void][N.F]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+    Start-Capture hf-locked
+    Start-Flood
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovering '3-1'
+    $locked = [N.F]::FwpmTransactionBegin0($engine, 0)
+    Start-Sleep 20
+    [void][N.F]::FwpmEngineClose0($engine)
+    # 허용을 놓는 것도 잠금을 기다리므로 실패는 풀린 뒤에 적힐 수 있다
+    $refused = { @((Get-ConnectLog) -split 'home: RECOVERING')[-1] -match '복구 시도 실패\((WFP|차단표를 확인하지 못함)' }
+    for ($i = 0; $i -lt 50 -and -not (& $refused); $i++) { Start-Sleep -Milliseconds 200 }
+    Check '3-1 잠긴 동안 허용을 바꾸지 못함(시험이 유효함)' ($locked -eq 0 -and (& $refused)) "$locked"
+    Send-Request udp-on
+    Check-Recovered '3-1' direct 120
+    Stop-Flood '3-1'
+    Stop-Capture hf-locked
+
     '== 4. 복구 중 disconnect'
     Start-Cut
     Send-Request udp-off

@@ -103,3 +103,8 @@ function Check-Recovered([string]$Name, [string]$Path = 'direct', [int]$Seconds 
     $seen = "$(& curl.exe -4 -s -m 5 http://1.1.1.1/)".Trim()
     Check "$Name 복구 뒤 송신 IP가 집" ($seen -eq $HomeAddress) $seen
 }
+Add-Type -Namespace N -Name F -MemberDefinition @"
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr s, uint a, IntPtr i, IntPtr x, out IntPtr e);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr e);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmTransactionBegin0(IntPtr e, uint f);
+"@
