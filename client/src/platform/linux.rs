@@ -174,10 +174,12 @@ pub fn remove_tunnel() -> Result<(), String> {
 fn tunnel_rules(gateway: Option<Ipv4Addr>) -> Vec<String> {
     let mut rules = Vec::new();
     // 게이트웨이에서 오는 WireGuard UDP의 역경로 검사(rp_filter)가 터널 경로표로 계산돼 버려지지 않게
-    // 게이트웨이 주소는 main을 본다. 이 주소로 가는 WireGuard 외 평문은 차단표가 막는다.
+    // 게이트웨이 주소로 가는 UDP는 main을 본다. 표시 없는 UDP 평문은 차단표가 막는다.
+    // TCP까지 넣으면 중계 서버와 같은 주소로 하는 전달 확인이 터널 밖으로 나가 막힌다.
+    // 포트로 더 좁히지 않는다: 나뉜 IP 조각에는 포트가 없어 역경로 검사에서 버려진다.
     if let Some(gateway) = gateway {
         rules.push(format!(
-            "pref {RULE_PRIORITY_GATEWAY} to {gateway} table main"
+            "pref {RULE_PRIORITY_GATEWAY} to {gateway} ipproto udp table main"
         ));
     }
     // 터널 경로표의 기본 경로보다 main의 구체적인 경로(연결된 대역 등)를 먼저 본다.
@@ -201,8 +203,10 @@ fn ip_rule(action: &str, rule: &str) -> Result<String, String> {
 /// 규칙은 같은 내용으로 여러 번 추가될 수 있어 남은 것이 없을 때까지 지운다.
 /// 우선순위만이 아니라 내용 전체로 지정하므로 다른 프로그램의 규칙은 지우지 않는다.
 /// 게이트웨이 주소를 모르면(상태 파일 없음) 그 규칙은 건너뛴다.
+/// 게이트웨이 규칙은 프로토콜을 빼고 지정한다. 커널은 빠진 조건을 비교하지 않아 옛 판이 만든(프로토콜 없는) 규칙도 지워진다.
 pub fn remove_routing(gateway: Option<Ipv4Addr>) {
     for rule in tunnel_rules(gateway) {
+        let rule = rule.replace(" ipproto udp", "");
         while ip_rule("del", &rule).is_ok() {}
     }
 }
@@ -585,7 +589,7 @@ mod tests {
         assert_eq!(
             rules,
             [
-                "pref 31999 to 203.0.113.10 table main".to_string(),
+                "pref 31999 to 203.0.113.10 ipproto udp table main".to_string(),
                 "pref 32000 table main suppress_prefixlength 0".into(),
                 format!("pref 32001 not fwmark {FWMARK} table {FWMARK}"),
             ]

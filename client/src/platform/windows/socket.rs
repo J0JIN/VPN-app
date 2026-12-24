@@ -91,7 +91,7 @@ pub fn keep_outside_tunnel(socket: &UdpSocket, address: Ipv4Addr) -> Result<(), 
     Ok(())
 }
 
-/// 제어 서버는 터널을 만들기 전에만 부르므로 따로 묶지 않는다.
+/// 터널을 만들기 전에만 닿는다. 연결 뒤에는 차단표가 제어 서버를 막아 따로 묶지 않는다.
 pub fn tcp_connect_outside_tunnel(
     address: SocketAddrV4,
     timeout: Duration,

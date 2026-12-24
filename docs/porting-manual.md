@@ -978,7 +978,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 차단 대역 | `169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10` | 게이트웨이 `BLOCKED_DESTINATIONS` |
 | 터널 DNS | 공용 DNS IPv4 | 클라이언트 `dns` |
 | 확인 서버 | `10.66.0.1:8080`(게이트웨이 엔드포인트, 권장), `checkip.amazonaws.com`의 IPv4:80(공용), `192.0.2.10:80`(실험망) | 클라우드 출구의 `exits.<이름>.egress_check`만. Home Agent에는 없다 |
-| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(클라이언트 차단표가 게이트웨이 공인 주소로 가는 것을 터널 밖으로 보내 막는다) | `exits.<이름>.reach_check`(필수) |
+| 전달 확인 대상(클라우드 출구) | 큰 공용 서비스의 `IPv4:443`(예시값 없음, 고른다). 서울 서버 자신은 안 된다(터널로 들어가도 게이트웨이가 자기 공인 주소로 가는 것을 막는다) | `exits.<이름>.reach_check`(필수) |
 | 전달 확인 대상(집 출구) | 권장안(사용자 확정 전): `<서울 서버 공인 IPv4>:8443`(제어 서버 포트) | `homes.<이름>.reach_check`(필수) |
 | 집 출구 DNS | 권장안(사용자 확정 전): 공용 DNS. 집 공유기 DNS는 사설 대역이라 Agent가 막는다 | `homes.<이름>.dns` |
 | 확인 엔드포인트 포트 | `8080` | 게이트웨이 `EGRESS_CHECK_PORT`, 클라이언트 `egress_check`의 포트 |
@@ -994,7 +994,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 | 제어 서버 공인 주소 | 서버의 고정 공인 IPv4 | `install-control.sh --init`의 인자(서버 인증서 IP SAN), 기기의 `control_server` |
 | 연결 제한 | 분당 120개, 몰아서 20개 | `scripts/control-firewall.nft` |
 | STUN 서버 | `<서울 서버 공인 IPv4>:3478` | Agent·클라이언트 `homes`의 `stun_server`. 출발지별 제한 초당 5개(몰아서 10개)는 `scripts/stun-firewall.nft`, 전체 상한 200개는 `--per-second` |
-| 연결 제한 시간 | `10` | 클라이언트 `connect_timeout_seconds` |
+| 연결 제한 시간 | `15` | 클라이언트 `connect_timeout_seconds` |
 | Agent 터널 인터페이스와 대역 | 예: `hvagent0`, Agent `10.99.0.2/24`, 클라이언트 `10.99.0.1` | Agent `interface`, `tunnel_address`, `peer_tunnel_address`(7.3) |
 | Agent 인터넷 방향 인터페이스 | 집 PC마다 다름 | Agent `wan_interface` |
 | 집 LAN이 사설 대역이 아닐 때 그 대역 | - | Agent `blocked_destinations` |

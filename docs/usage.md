@@ -28,7 +28,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 {
   "private_key_file": "/etc/homevpn/private.key",
   "state_dir": "/var/lib/homevpn",
-  "connect_timeout_seconds": 10,
+  "connect_timeout_seconds": 15,
   "exits": {
     "seoul": {
       "endpoint": "<게이트웨이 공인 IPv4>:51820",
@@ -68,7 +68,7 @@ HomeVPN은 외부 노트북의 인터넷 트래픽을 사용자가 고른 출구
 |---|---|---|
 | `private_key_file` | 이 기기의 WireGuard 개인키 파일 | base64 32바이트 한 줄. 차단표를 건 뒤에 읽는다 |
 | `state_dir` | 상태 파일(`state.json`)과 DNS 원본(`resolv.conf.original`)을 두는 디렉터리 | 필수. 재부팅 뒤에도 남는 디스크(예: `/var/lib/homevpn`). 앱이 0700으로 만든다 |
-| `connect_timeout_seconds` | 핸드셰이크, 터널 응답, 송신 IP 확인, 전달 확인을 모두 마쳐야 하는 시간(초). 집 출구는 후보 교환과 ICE도 이 안에 | 1 이상 |
+| `connect_timeout_seconds` | 핸드셰이크, 터널 응답, 송신 IP 확인, 전달 확인을 모두 마쳐야 하는 시간(초). 집 출구는 후보 교환과 ICE도 이 안에. `auto`가 중계로 넘어가는 데 실험망에서 7~8초가 걸렸으므로 집 출구를 쓰면 15 이상을 권한다 | 1 이상 |
 | `exits` | 클라우드 출구 이름 → 출구 설정. 이름은 자유(코드에 없다) | `homes`도 비어 있으면 거부 |
 | `endpoint` | 게이트웨이의 WireGuard 주소 | `IPv4:포트`. 도메인과 IPv6는 받지 않는다(터널 전에 DNS를 쓰지 않으려고) |
 | `public_key` | 게이트웨이의 WireGuard 공개키 | base64 32바이트 |
@@ -150,7 +150,7 @@ homevpn: 사용법: homevpn connect <출구 이름> [--path auto|direct|relay] |
 1. `state_dir/state.json`에 CONNECTING을 먼저 쓴다.
 2. 차단표: nft `table inet homevpn`. 출력과 전달 모두 기본 차단. 허용은 루프백, `hv0`의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP뿐이다.
 3. 터널: 커널 WireGuard 인터페이스 `hv0`(fwmark 18518, keepalive 25초, 허용 대역 0.0.0.0/0).
-4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
+4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이로 가는 UDP는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
 5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 처음 한 번만 저장하고, 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
 6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지 → 전달 확인(`reach_check`). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
 
@@ -192,6 +192,7 @@ homevpn: seoul: CONNECTED
   | `direct` | 직접 연결만. 안 되면 BLOCKED |
   | `relay` | 중계로만. 직접 연결은 시도하지 않는다. 안 되면 BLOCKED |
 
+- `auto`와 `relay`는 중계 할당이 끝나야 후보를 교환하므로 연결이 그만큼 늦게 시작된다. 중계 서버에 닿지 않는 망에서는 최대 3초를 기다린 뒤 직접만 시도한다. 중계가 필요 없으면 `--path direct`를 쓴다. 집 PC의 Agent도 같은 할당을 하므로 그쪽 지연은 남는다.
 - 정해진 경로는 그 연결 동안 바뀌지 않는다. 중계로 연결된 뒤 직접으로 돌아가려면 `disconnect`하고 다시 `connect`한다. 연결된 경로와 다른 `--path`로 다시 부르면 거부한다(종료 코드 2).
 - 중계는 서울 서버의 한 달 전송량(송신과 수신의 합, 기본 100GB)을 쓴다. 80%를 넘으면 연결할 때 알린다. 다 쓰면 중계만 막히고 직접 연결과 클라우드 출구는 그대로 된다. 다음 달(UTC)에 풀린다.
 - 집 PC의 Agent도 중계를 아는 판이어야 중계로 연결된다. 한쪽이 옛 판이면 직접으로만 연결된다.

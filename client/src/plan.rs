@@ -393,7 +393,10 @@ mod tests {
             "last_checked_unix": 1798000000, "error": null}"#;
         let saved: Saved = serde_json::from_str(old).unwrap();
         assert_eq!(saved.path, None);
-        assert_eq!(status(Some(&saved), None, true).path, Some(LinkPath::Direct));
+        assert_eq!(
+            status(Some(&saved), None, true).path,
+            Some(LinkPath::Direct)
+        );
         assert!(PathMode::Auto.accepts(saved.path) && PathMode::Direct.accepts(saved.path));
         assert!(!PathMode::Relay.accepts(saved.path));
         assert!(!PathMode::Direct.accepts(Some(LinkPath::Relay)));

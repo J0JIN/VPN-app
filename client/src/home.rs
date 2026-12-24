@@ -210,7 +210,7 @@ fn establish(
         _ => return Err("선택된 경로가 요청과 맞지 않음".into()),
     };
     // 이제 나갈 곳은 선택된 상대(중계면 중계 서버) 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
-    // 연결 뒤에는 제어 서버를 부르지 않아 Windows에서는 그 허용도 뺀다.
+    // Windows에서는 제어 서버 허용도 뺀다. 그래서 중계가 끊긴 까닭(path_failure)은 아직 Linux에서만 알 수 있다.
     let mut destinations = vec![Destination::Udp(remote)];
     if cfg!(target_os = "linux") {
         destinations.insert(0, control_server);
@@ -381,7 +381,12 @@ fn run_tunnel(
     };
     let error = match (failure, store_error, ended) {
         (Some(error), _, _) | (_, Some(error), _) => error,
-        (_, _, Ok(Ended::PathFailed)) => path_failure(tunnel.relayed.as_ref()),
+        (_, _, Ok(Ended::PathFailed)) => {
+            // 터널 경로가 남아 있으면 제어 서버의 TCP 응답이 역경로 검사에서 버려진다. 먼저 내린다.
+            // 실패하면 이어지는 block이 다시 내리고 알린다.
+            let _ = net::remove_tunnel();
+            path_failure(tunnel.relayed.as_ref())
+        }
         (_, _, Ok(Ended::Stopped)) => "어댑터 중단".into(),
         (_, _, Err(error)) => format!("어댑터 오류: {error}"),
     };

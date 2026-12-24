@@ -1,5 +1,6 @@
 # M3 집 중계 실험(home-relay): 자동 선택, 강제 중계, 막힘, 한도 소진, 재연결, 옛 판과의 조합.
 # lab/home.sh가 Agent를 띄우고 스냅숏을 찍은 뒤 불러온다(직접 실행하지 않는다). 함수와 변수는 home.sh의 것을 쓴다.
+# HV_HOLD=<초>를 주면 중계 연결을 그만큼 유지해 할당과 권한의 갱신을 본다.
 # HV_OLD에 M3 전 저장소 폴더(빌드된 client/target/release/homevpn 포함)를 주면 옛 판과의 조합도 본다.
 RELAY_USAGE=$R/relay/usage.json
 start_relay() { # start_relay [중계 서버 추가 인자...]
@@ -36,6 +37,12 @@ connect_with() { # connect_with <클라이언트 실행 파일> <경로 인자..
   connect_pid=$!
 }
 # 죽은 연결이 남긴 BLOCKED를 새 연결의 결과로 읽지 않는다: 연결됐거나 새 연결 프로세스가 끝났을 때만 결과로 본다.
+reach_server() { # 제어 서버, 중계 서버, 전달 확인 대상이 모두 같은 주소(서울 서버의 구성)
+  cp $R/config.json $R/config.keep
+  sed -i "s/\"reach_check\": \"$CHECK:80\"/\"reach_check\": \"$SERVER:$CONTROL_PORT\"/" $R/config.json
+  check "시험 조건: 전달 확인 대상을 서버 주소로 바꿈" grep -q "\"reach_check\": \"$SERVER:$CONTROL_PORT\"" $R/config.json
+}
+reach_default() { cp $R/config.keep $R/config.json; }
 arrived() { status_is CONNECTED home || ! kill -0 $connect_pid; }
 connected_by() { # connected_by <설명> <direct|relay> <실행 파일> <경로 인자...>
   local label=$1 path=$2 start
@@ -71,6 +78,15 @@ outside_relay() {
   grep -Ev "^(arp|ipv4 tcp 10\.1\.0\.2 [0-9]+ $SERVER $CONTROL_PORT|ipv4 udp 10\.1\.0\.2 [0-9]+ $SERVER (3478|3479))\$" $R/$1.capture
 }
 outside_relayed() { grep -Ev "^(arp|ipv4 udp 10\.1\.0\.2 [0-9]+ $SERVER 3479)\$" $R/$1.capture; }
+remember_secrets() { # 지금 세션의 두 기기의 TURN 비밀번호와 키. 다음 세션이 열리면 DB에서 지워지므로 연결 중에 모은다.
+  python3 - $RELAY_GRANTS $C/control.db >> $R/secrets <<'PY'
+import json, sqlite3, sys
+for grant in json.load(open(sys.argv[1]))["grants"]:
+    print(*(member["key"] for member in grant["members"]), sep="\n")
+for row in sqlite3.connect(sys.argv[2]).execute("SELECT password FROM relay_credentials"):
+    print(*row)
+PY
+}
 pings() { in_cli ping -q -c 100 -i 0.02 -W 1 10.99.0.2 | grep -q ' 100 received'; }
 
 # 1. 직접이 되면 auto는 직접이고, 데이터가 중계로 가지 않는다.
@@ -110,6 +126,7 @@ for round in 1 2 3; do  # i는 capture_start가 쓴다
     check "중계로 연결된 동안 --path direct: 거부(종료 코드 2)" test $rc = 2
     hv connect home; rc=$?
     check "중계로 연결된 동안 경로 생략: 이미 연결됨(종료 코드 0)" test $rc = 0; }
+  remember_secrets
   leave "auto, 직접 차단 $round/3"
 done
 sleep 1
@@ -122,6 +139,13 @@ capture_start killed; attempt_traffic; capture_stop killed
 check "중계 중 연결 프로세스 강제 종료 뒤 누수 없음" no_leak killed outside_relayed
 connected_by "강제 종료 직후 다시 연결" relay "$BIN"
 leave "강제 종료 직후 다시 연결"
+if [ -n "${HV_HOLD:-}" ]; then
+  connected_by "중계 유지 ${HV_HOLD}초" relay "$BIN"
+  in_cli ping -q -c $HV_HOLD -i 1 -W 1 10.99.0.2 > $R/hold.log
+  note "중계 유지 ${HV_HOLD}초: $(grep received $R/hold.log)"
+  check "중계 유지 ${HV_HOLD}초: ping 손실 0" grep -q ' 0% packet loss' $R/hold.log
+  leave "중계 유지 ${HV_HOLD}초"
+fi
 unblock direct
 
 # 4. relay는 직접이 돼도 중계로만 간다.
@@ -132,6 +156,25 @@ capture_stop forced
 check "relay, 직접 가능: 집이나 집 후보로 직접 나간 패킷 없음" no_leak forced outside_relay
 report_capture forced outside_relay
 leave "relay, 직접 가능"
+# 전달 확인 대상이 중계 서버와 같은 주소여도(문서의 권장값) 확인은 터널로 가야 한다. 역경로 검사가 strict일 때 본다.
+check "시험 조건: cli의 역경로 검사가 strict" test "$(in_cli sysctl -n net.ipv4.conf.eth0.rp_filter)" = 1
+reach_server
+capture_start same_address
+connected_by "relay, 전달 확인 대상이 중계 서버와 같은 주소" relay "$BIN" --path relay
+# 표시 없는 UDP는 경로 규칙을 따라 바깥으로 향하므로 차단표가 막아야 한다(중계 서버 포트 포함).
+for port in 3478 $CONTROL_PORT 3479; do
+  check "표시 없는 UDP가 중계 서버 주소의 $port로 못 나감(EPERM)" in_cli python3 -c '
+import socket, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sock.bind(("10.1.0.2", 5555))
+try: sock.sendto(b"x", (sys.argv[1], int(sys.argv[2])))
+except PermissionError: sys.exit(0)
+sys.exit(1)' $SERVER $port
+done
+capture_stop same_address
+check "표시 없는 UDP가 캡처에 없음" sh -c "test -s $R/same_address.capture && ! grep -q ' 5555 ' $R/same_address.capture"
+check "relay, 전달 확인 대상이 중계 서버와 같은 주소: 누수 없음" no_leak same_address outside_relay
+leave "relay, 전달 확인 대상이 중계 서버와 같은 주소"
+reach_default
 
 # 5. 중계 서버로 가는 길이 막힌 경우
 block relay
@@ -146,6 +189,7 @@ unblock relay
 stop_relay
 rm $RELAY_USAGE; "$BIN" relay init $RELAY_USAGE
 start_relay --limit-bytes 3000000
+reach_server
 connected_by "한도 3MB, 직접 차단" relay "$BIN"
 capture_start exhausted
 in_cli ping -q -c 3000 -i 0.002 -s 1200 -W 1 10.99.0.2 > /dev/null 2>&1
@@ -161,6 +205,7 @@ relayed_then_control() { outside_relayed $1 | grep -Ev "^ipv4 tcp 10\.1\.0\.2 [0
 check "쓰는 중 소진: 누수 없음" no_leak exhausted relayed_then_control
 report_capture exhausted relayed_then_control
 hv disconnect
+reach_default
 blocked_by "소진 뒤 relay" outside_relay "이번 달 중계 한도를 다 씀" --path relay
 blocked_by "소진 뒤 auto, 직접 차단" outside_auto "이번 달 중계 한도를 다 씀" --path auto
 unblock direct
@@ -198,8 +243,14 @@ if [ -n "${HV_OLD:-}" ]; then
   rm $RELAY_USAGE; "$BIN" relay init $RELAY_USAGE
   start_relay
   sleep 1
+  foreign="pref 31999 to 198.51.100.9 table main"  # 다른 프로그램의 규칙 역할
+  ip -n cli -4 rule add $foreign
   connected_by "새 Agent, 옛 클라이언트" direct "$OLD_BIN"
-  hv disconnect; wait $connect_pid
+  check "시험 조건: 옛 판의 경로 규칙(프로토콜 없음)이 있음" sh -c "ip -n cli -4 rule | grep 'to $HOME_IP ' | grep -qv ipproto"
+  hv disconnect; rc=$?; wait $connect_pid
+  check "옛 판이 만든 연결을 새 판이 해제: 다른 프로그램의 규칙은 남음" sh -c "ip -n cli -4 rule | grep -q 'to 198.51.100.9 '"
+  ip -n cli -4 rule del $foreign
+  check "옛 판이 만든 연결을 새 판이 해제: 옛 규칙까지 지워 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after)"
   restart_agent "$OLD_BIN"
   connected_by "옛 Agent, 새 클라이언트(auto)" direct "$BIN"
   leave "옛 Agent, 새 클라이언트(auto)"
@@ -208,9 +259,5 @@ if [ -n "${HV_OLD:-}" ]; then
 else
   note "HV_OLD가 없어 옛 판과의 조합은 하지 않음"
 fi
-check "로그에 TURN 비밀번호와 키 없음" python3 - $RELAY_GRANTS $R/cli.log $R/agent.log $R/relay.log $R/control.log $R/agent/status.json <<'PY'
-import json, sys
-grants, *logs = sys.argv[1:]
-keys = [member["key"] for grant in json.load(open(grants))["grants"] for member in grant["members"]]
-sys.exit(any(key in open(log, errors="replace").read() for log in logs for key in keys + ["password"]))
-PY
+check "로그에 TURN 비밀번호와 키 없음(비교한 값 $(wc -l < $R/secrets)개)" sh -c \
+  "test \$(wc -l < $R/secrets) -ge 12 && ! grep -aFq -f $R/secrets $R/cli.log $R/agent.log $R/relay.log $R/control.log $R/agent/status.json"

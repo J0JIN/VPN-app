@@ -40,7 +40,11 @@ impl Turn {
             let started = Instant::now();
             match turn.establish(socket, deadline, cancelled) {
                 Ok(()) => return Ok(turn),
-                Err(error) => last_error = error,
+                Err(error) => {
+                    last_error = error;
+                    // 할당은 됐는데 권한에서 실패했을 수 있다. 남겨 두면 같은 소켓의 다음 시도가 거부된다.
+                    turn.release(socket);
+                }
             }
             std::thread::sleep(RETRY_INTERVAL.saturating_sub(started.elapsed()));
         }
