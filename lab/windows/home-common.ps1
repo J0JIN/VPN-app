@@ -25,10 +25,10 @@ function Send-Request([string]$Command) { # 호스트의 home_lab.py에 시키�
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ("$(Get-Content "$Share\home\ack" -ErrorAction SilentlyContinue)" -ne $number) { if ($watch.Elapsed.TotalSeconds -gt 20) { throw "호스트가 답하지 않음: $Command" }; Start-Sleep -Milliseconds 200 }
 }
-function Start-Connect([string]$Config = $HomeConfig, [string]$Exit = 'home') {
+function Start-Connect([string]$Config = $HomeConfig, [string]$Exit = 'home', [string[]]$Options = @()) {
     $env:HOMEVPN_CONFIG = $Config
     $script:watch = [Diagnostics.Stopwatch]::StartNew()
-    $script:holder = Start-Process $Exe -ArgumentList connect, $Exit -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\connect.txt" -RedirectStandardOutput "$Local\connect-out.txt"
+    $script:holder = Start-Process $Exe -ArgumentList (@('connect', $Exit) + $Options) -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\connect.txt" -RedirectStandardOutput "$Local\connect-out.txt"
     $null = $holder.Handle
 }
 function Get-ConnectLog { (Get-Content "$Local\connect.txt", "$Local\connect-out.txt" -Encoding utf8 -ErrorAction SilentlyContinue) -join "`n" }

@@ -125,7 +125,7 @@ Add-Type -Namespace N -Name F -MemberDefinition @"
 Send-Request udp-off   # 후보 교환 뒤 연결성 검사에서 멈추지 않게 전환 전에 잠근다
 $engine = [IntPtr]::Zero
 [void][N.F]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
-Start-Connect
+Start-Connect -Options '--path', 'direct'
 Wait-Log '차단표 적용'
 $locked = [N.F]::FwpmTransactionBegin0($engine, 0)
 Check '5 첫 단계 뒤에 잠금(시험이 유효함)' ($locked -eq 0 -and (Get-ConnectLog) -notmatch '후보 교환') "$locked"

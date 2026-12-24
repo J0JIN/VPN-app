@@ -3,7 +3,7 @@
 # 유닉스 소켓(.lab/w/*.sock)으로만 밖과 잇는다. 호스트의 네트워크와 실제 Agent는 건드리지 않는다.
 # 개발 PC의 lab/windows/home_lab.py가 ssh로 실행하고, 그 ssh가 끊기면 네임스페이스와 함께 모두 끝난다.
 #
-#   pub(10.0.2.2 제어·STUN, 1.1.1.1 인터넷 역할) - home(203.0.113.20 Home Agent)
+#   pub(10.0.2.2 제어·STUN·중계, 1.1.1.1 인터넷 역할) - home(203.0.113.20 Home Agent)
 #
 # 10.0.2.2는 VirtualBox NAT 안의 게스트가 보는 호스트 주소다. 게스트와 Agent가 같은 주소로 제어 서버를 부르게 한다.
 # 입력(.lab/w): windows.csr, windows.fingerprint, windows.pub. 출력: windows.pem, ca.pem, home.pub
@@ -44,7 +44,11 @@ admin sign windows "$W/windows.csr" --expect "$(cat "$W/windows.fingerprint")" -
 admin register windows client "$W/windows.pem" "$(cat "$W/windows.pub")" > /dev/null
 admin pair windows home > /dev/null
 cp $C/ca.pem "$W/ca.pem"
-ip netns exec pub python3 -m control.server --dir $C --port 8443 2> "$W/control.log" &
+mkdir $R/relay
+ip netns exec pub python3 -m control.server --dir $C --port 8443 --relay $SERVER:3479 \
+  --relay-grants $R/relay/grants.json --relay-usage $R/relay/usage.json 2> "$W/control.log" &
+"$BIN" relay init $R/relay/usage.json
+ip netns exec pub "$BIN" relay --public $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json 2> "$W/turn.log" &
 ip netns exec pub python3 lab/exit_servers.py http 80 "$W/http.log" &
 ip netns exec pub python3 lab/exit_servers.py http 443 "$W/https.log" &
 ip netns exec pub python3 lab/exit_servers.py dns 1.1.1.1 example.com 192.0.2.80 "$W/dns.log" &

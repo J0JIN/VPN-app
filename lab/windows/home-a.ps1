@@ -46,7 +46,7 @@ Reset-Connection '2'
 
 '== 3. 상대 UDP가 막힘'
 Send-Request udp-off
-Start-Connect
+Start-Connect -Options '--path', 'direct'
 Wait-Log '차단표 적용'
 Start-Capture ha-no-udp
 Wait-Log '후보 교환'
@@ -74,7 +74,7 @@ Reset-Connection '5'
 
 '== 6. 연결 도중 disconnect'
 Send-Request udp-off
-Start-Connect
+Start-Connect -Options '--path', 'direct'
 Wait-Log '후보 교환'
 Reset-Connection '6'
 Check '6 connect가 CONNECTED를 쓰지 않음' ((Get-ConnectLog) -notmatch '(?<!DIS)CONNECTED')
