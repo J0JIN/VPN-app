@@ -147,7 +147,7 @@ Linux 실험 기기에서 일반 사용자로 한다. Target PC에서 2026-12-21
 | `make lab-stun` | 실험망의 STUN을 서울 서버용 응답기(`scripts/stun_responder.py`)와 nft 규칙(`stun-firewall.nft`)으로 바꿔 `lab-rust`, `lab-agent`(3회), `lab-home`을 돌린다. 후보 교환은 `lab/server.py --no-stun`이 맡는다. 2026-12-22 실행: lab-rust 5개 모두 합격, lab-agent 3회와 lab-home 모두 통과 36·실패 0, 222초 |
 | `make lab-revoke` | 기기 폐기 스크립트(`scripts/revoke_device.py`)가 제어 서버와 게이트웨이를 함께 다루는지. 정상, 재실행, 한쪽 고장, 같은 키, 동시 폐기, 빈 `PEERS`로 다시 올리기, 다른 기기의 터널 유지. 1회. 2026-12-23 실행: 35개 항목 통과 |
 | `make lab-relay` | 집 중계 서버(`homevpn relay`, 6.11): 두 NAT 뒤의 중계, 다른 쌍·주소·포트 거부, 잘못된 패킷, 인증 전 응답 제한, 월 한도와 재시작, 쌍 취소와 폐기 뒤 끊기까지의 시간, 제어 서버 불통. 3회. 2026-12-24 실행: 회차마다 41개 항목 통과 |
-| `make lab-home-relay` | 집 연결의 중계: `auto`(직접 가능, 직접 차단 3회), `relay`, 중계 차단, 둘 다 차단, 쓰는 중 한도 소진, 강제 종료 뒤 다시 연결, 중계를 켜지 않은 제어 서버. `HV_OLD=<중계가 없던 판의 저장소 폴더(빌드됨)>`를 주면 옛 제어 서버·클라이언트·Agent와의 조합도 본다. 1회 |
+| `make lab-home-relay` | 집 연결의 중계: `auto`(직접 가능, 직접 차단 3회), `relay`, 중계 차단, 둘 다 차단, 쓰는 중 한도 소진, 강제 종료 뒤 다시 연결, 중계를 켜지 않은 제어 서버. `HV_OLD=<중계가 없던 판의 저장소 폴더(빌드됨)>`를 주면 옛 제어 서버·클라이언트·Agent와의 조합도 본다. `HV_HOLD=<초>`를 주면 중계 연결을 그만큼 유지한다. 1회. 2026-12-25 실행(옛 판 조합 포함): 3회 모두 92개 항목 통과. 780초 유지에서 ping 780개 손실 0(할당 수명 600초) |
 | `make lab-real-home` | 임시 EC2에서 돌릴 실제 회선 시험(`lab/real_home.sh`)의 흐름, 누수 판정, 호스트 되돌리기를 실험망에서 미리 확인한다 |
 | `make lab-measure-rust` | `lab-measure`와 같은 방법으로 Rust 어댑터 비용(루프백 시나리오 제외). 3회, 회차당 약 3분. 결과 `.lab/results/measure-rust-*.json` |
 | `make lab-clean` | 실행 중인 실험을 끝내고, 시작 때와 호스트의 기본 경로·DNS가 같은지 비교. 여러 번 실행해도 된다 |
