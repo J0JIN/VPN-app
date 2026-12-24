@@ -131,11 +131,16 @@ fn start_connect(local: Ipv4Addr, address: SocketAddrV4) -> std::io::Result<TcpS
 }
 
 /// 터널이 떠 있어도 바깥 NIC로 연결한다. 어느 NIC에 길이 있는지 모르므로 모두 함께 시작해 먼저 된 것을 쓴다.
+/// 이미 이어진 적이 있는 주소(local)를 알면 그것만 쓴다. 요청마다 모든 NIC로 보내면 제어 서버의 연결 제한에 닿는다.
 pub fn tcp_connect_outside_tunnel(
     address: SocketAddrV4,
+    local: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> std::io::Result<TcpStream> {
-    let locals = host_addresses(&[INTERFACE]).map_err(std::io::Error::other)?;
+    let locals = match local {
+        Some(local) => vec![local],
+        None => host_addresses(&[INTERFACE]).map_err(std::io::Error::other)?,
+    };
     connect_from_any(&locals, address, timeout)
 }
 
