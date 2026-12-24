@@ -1,6 +1,6 @@
 //! homevpn: 클라우드 출구에 연결하는 CLI.
 //!
-//!   homevpn connect <출구 이름> [--path direct]
+//!   homevpn connect <출구 이름> [--path auto|direct|relay]
 //!   homevpn status [--json]
 //!   homevpn disconnect
 //!
@@ -31,9 +31,10 @@ mod quota;
 mod relay;
 #[cfg_attr(windows, path = "platform/windows/signals.rs")]
 mod signals;
+mod turn;
 
 use config::{Config, Exit};
-use plan::{Event, Saved, State};
+use plan::{Event, PathMode, Saved, State};
 use std::fs;
 use std::net::{SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str =
-    "사용법: homevpn connect <출구 이름> [--path direct] | status [--json] | disconnect";
+    "사용법: homevpn connect <출구 이름> [--path auto|direct|relay] | status [--json] | disconnect";
 
 fn log(message: &str) {
     eprintln!("homevpn: {message}");
@@ -212,16 +213,19 @@ fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
     Ok(())
 }
 
-fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
+fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
     if let Some(home) = config.homes.get(name) {
         #[cfg(windows)]
         net::claim_connection()?;
-        return home::connect(config, name, home);
+        return home::connect(config, name, home, mode);
     }
     let exit = config
         .exits
         .get(name)
         .ok_or_else(|| format!("설정에 없는 출구: {name}"))?;
+    if mode == PathMode::Relay {
+        return Err(format!("클라우드 출구 {name}에는 중계가 없음"));
+    }
     let reach_check = exit.required_reach_check(name)?;
     // Windows의 터널은 그것을 만든 프로세스가 살아 있는 동안만 있다. 다른 connect가 있으면 건드리지 않는다.
     #[cfg(windows)]
@@ -243,6 +247,7 @@ fn connect(config: &Config, name: &str) -> Result<ExitCode, String> {
                 state: State::Disconnected,
                 last_checked_unix: None,
                 error: None,
+                path: None,
             }
         }
     };
@@ -381,6 +386,7 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
         _ => {}
     }
+    home::forget_relay_bytes(config);
     log(if saved.is_some() {
         "DISCONNECTED"
     } else {
@@ -439,7 +445,10 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         });
     }
     let killswitch_active = saved.is_some() && net::killswitch_present();
-    let report = plan::status(saved.as_ref(), exit, killswitch_active);
+    let mut report = plan::status(saved.as_ref(), exit, killswitch_active);
+    if exit.is_none() {
+        report.relay_bytes = home::relay_bytes(config, report.path);
+    }
     if json {
         println!(
             "{}",
@@ -474,9 +483,10 @@ fn main() -> ExitCode {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let run = || -> Result<ExitCode, String> {
         match arguments.as_slice() {
-            // 출구까지의 경로. 지금은 direct뿐이다(집 중계는 M3).
-            ["connect", name] | ["connect", name, "--path", "direct"] => {
-                connect(&load_config()?, name)
+            ["connect", name] => connect(&load_config()?, name, PathMode::Auto),
+            ["connect", name, "--path", path] => {
+                let mode = PathMode::parse(path).ok_or(USAGE)?;
+                connect(&load_config()?, name, mode)
             }
             // 실험망 전용(lab.sh). 설정 파일을 쓰지 않는다.
             #[cfg(target_os = "linux")]

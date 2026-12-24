@@ -22,7 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from control.relay import REALM, WRITE_INTERVAL, quota_exhausted, write_grants
+from control.relay import REALM, WARN_PERCENT, WRITE_INTERVAL, quota, write_grants
 from control.store import Rejected, RateLimiter, Store
 
 MAX_BODY = 16 * 1024
@@ -110,10 +110,14 @@ class Handler(BaseHTTPRequestHandler):
                 operation, session_id = "relay_credentials", relay_match.group(1)
                 if self.server.relay is None:
                     raise Rejected("relay_unavailable", 503)
-                if self.server.relay_usage and quota_exhausted(self.server.relay_usage, store.clock()):
+                exhausted, percent = (quota(self.server.relay_usage, store.clock()) if self.server.relay_usage
+                                      else (False, 0))
+                if exhausted:
                     raise Rejected("relay_quota_exhausted", 503)
                 result = {"server": self.server.relay, "realm": REALM,
                           **store.relay_credentials(device, session_id)}
+                if percent >= WARN_PERCENT:
+                    result["used_percent"] = percent
             elif method == "GET" and self.path == "/stats":
                 operation = "stats"
                 result = store.stats()

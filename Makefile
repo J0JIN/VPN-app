@@ -101,3 +101,8 @@ lab-real-home: .venv client/target/release/homevpn
 .PHONY: lab-relay
 lab-relay: .venv client/target/release/homevpn
 	@for i in 1 2 3; do echo "== lab-relay $$i/3 =="; bash lab/lab.sh relay || exit 1; done
+
+# M3 집 연결의 중계: auto·relay, 막힘, 한도 소진, 다시 연결. HV_OLD=<M3 전 저장소 폴더(빌드됨)>를 주면 옛 판과의 조합도 본다.
+.PHONY: lab-home-relay
+lab-home-relay: .venv client/target/release/homevpn
+	@bash lab/lab.sh home-relay

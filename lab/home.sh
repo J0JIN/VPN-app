@@ -6,6 +6,7 @@
 #  natb의 10.2.0.1:80은 공유기 관리 화면 역할이다. cli의 ISP DNS(10.1.0.1)는 nata에 있다.
 #
 # home: 연결, 상태, 송신 IP, 중계 0, DNS, 누수, 반복 호출, 연결 프로세스가 죽었을 때, 해제, 폐기
+# home-relay: 집 중계(lab/home_relay.sh)
 # home-blocked: 직접 UDP 차단, 집 PC의 전달 고장, 잘못된 Home Agent 공개키가 모두 BLOCKED로 끝나는지
 BIN=$PWD/client/target/release/homevpn
 CHECK=203.0.113.80
@@ -229,6 +230,8 @@ sys.exit(not (s["exit"] == "home" and s["path"] == "direct" and s["last_checked"
   report_capture revoked outside_tunnel
   hv disconnect; rc=$?
   check "그 뒤 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-revoked)"
+elif [ "$MODE" = home-relay ]; then
+  . lab/home_relay.sh
 else
   blocked_case() { # blocked_case <이름> <출구> <기대 오류 문구>
     local start elapsed
