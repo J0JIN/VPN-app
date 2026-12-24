@@ -151,7 +151,7 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 
 집 밖 회선에 있는 Linux 기기에서 한다. 집 LAN 안의 기기로는 시험이 되지 않는다(사설 주소 후보를 거르고, 집 공인 주소로 돌아오는 경로는 공유기에 달렸다). 2026-12-23에 임시 EC2로 1~3번을 실행했다([m2-home-results.md](m2-home-results.md)의 ⑧). 실험망의 예행은 `make lab-real-home`이다.
 
-먼저 시험 뒤 지울 임시 EC2에서 `lab/real_home.sh`로 자동 판정한다. 기본 경로를 바꾸면 SSH가 끊기므로 스크립트는 `connect`를 격리 네임스페이스에서 돌린다. EC2는 1:1 NAT라 이동통신망의 NAT는 확인하지 못한다. 그래서 다음으로 휴대폰 핫스팟에 붙인 Linux 노트북에서 연결을 확인한다. Agent는 외부 기기를 하나만 받으므로, 기기를 바꿀 때 `peer`와 `peer_public_key`를 바꾸고 다시 설치한다.
+먼저 시험 뒤 지울 임시 EC2에서 `lab/real_home.sh`로 자동 판정한다. 기본 경로를 바꾸면 SSH가 끊기므로 스크립트는 `connect`를 격리 네임스페이스에서 돌린다. EC2는 1:1 NAT라 이동통신망의 NAT는 확인하지 못한다. 그래서 다음으로 휴대폰 핫스팟에 붙인 노트북에서 연결을 확인한다(2026-12-23~24에 Windows 노트북으로 3회 연결했다. Linux 노트북에서는 하지 않았다). Agent는 외부 기기를 하나만 받으므로, 기기를 바꿀 때 `peer`와 `peer_public_key`를 바꾸고 다시 설치한다.
 
 1. 준비. 인스턴스는 Nitro 계열로 한다. 스크립트가 EC2인지 확인하는데 Xen 계열은 거부될 수 있다(미확인). 보안 그룹은 SSH만 열고 UDP 인바운드는 열지 않는다. SSH는 22번 포트로 붙는다(스크립트가 이 연결이 유지되는지 판정한다). 클라이언트 설정의 `dns`는 `1.1.1.1`이어야 한다(질의 출발지를 답해 주는 서버로 판정한다). 집 PC에서 `<공유기 IP>:80`과 `<집 PC LAN IP>:22`에 연결되는지 먼저 본다. 원래 닫힌 곳이면 접근 제한을 확인한 것이 아니다.
 2. 기본 시험. 저장소와 빌드한 바이너리(`client/target/release/homevpn`)가 있는 폴더에서 실행한다.
@@ -181,7 +181,8 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
 - 실제 집 PC에서 확인(2026-12-23):
   - 설치 스크립트와 `--confirm`, firewalld 연동. 유닛의 샌드박스 안에서 nft, `ip`, WireGuard netlink, `ip_forward` 쓰기가 된다.
   - 설치 전후의 기본 경로, 규칙, DNS, `ip_forward`가 같다. 새 SSH 접속이 된다. SIGKILL 뒤 다시 뜨고, 멈추면 표와 인터페이스가 사라진다.
-- 실행하지 않음: 재부팅 뒤 자동 시작, 되돌림 타이머가 실제로 Agent를 멈추는 것, `--remove`.
+- 실제 집 PC 재부팅(2026-12-24, 1회): 손대지 않은 상태에서 Agent가 부팅 약 8초 뒤 자동으로 시작됐다. 기본 경로, 규칙, DNS는 설치 전과 같고 열린 포트는 재부팅 전과 같았다. 그 뒤 휴대폰 핫스팟의 Windows 노트북이 직접 경로로 연결됐다.
+- 실행하지 않음: 되돌림 타이머가 실제로 Agent를 멈추는 것, `--remove`.
 - 알려진 사항:
   - 정리 표시 파일(`interface.created`, `ip_forward.original`)은 `/var/lib`에 있어 정전·재부팅을 넘어 남는다. 유닛에서는 멈출 때마다 ExecStopPost가 지우므로, 남는 것은 Agent가 돌던 중 전원이 나간 경우뿐이다. 그 경우 다음 시작 때 이전 `ip_forward` 원래 값을 그대로 쓴다.
   - `listen_port`가 다른 프로그램과 겹쳐도 `agent check`는 거르지 않는다(Agent가 돌고 있을 때의 갱신과 구별할 수 없다). 설치 전 확인의 `ss -ulpn`으로 본다.
