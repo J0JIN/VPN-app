@@ -7,6 +7,9 @@
 //! 나갈 곳은 단계마다 좁힌다: 제어 서버와 STUN → 그에 더해 중계 서버와 Home Agent가 알려 준 후보
 //! → ICE가 고른 상대 하나(중계면 중계 서버).
 //! Linux는 마지막 단계에도 제어 서버를 남긴다.
+//!
+//! 이어졌던 경로가 끊기면(Linux) RECOVERING으로 바꾸고 같은 집으로 처음부터 다시 잇는다. 그동안 차단표, 터널 인터페이스,
+//! 터널 경로, DNS는 그대로라 일반 트래픽은 터널로만 향하고, 갈 곳이 없어 사라진다.
 
 use crate::config::{Config, Exit, Home};
 use crate::control::{self, ControlClient, ControlError, Offer};
@@ -28,6 +31,11 @@ const RELAY_BYTES_INTERVAL: Duration = Duration::from_secs(10);
 const LOOP_WAIT: Duration = Duration::from_millis(200);
 /// 상대 후보 조회 간격. 실서버 제어 서버의 출발지별 연결 제한(분당 120회) 안에 머물게 한다(15초 시도에 최대 30회).
 const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// 복구는 5분 동안 되풀이하므로 조회를 줄여 같은 제한(분당 120회) 안에 머문다.
+const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const RECOVERY_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// 복구 시도 사이의 대기(초). 마지막 값을 되풀이한다.
+const RECOVERY_DELAYS: [u64; 4] = [1, 2, 5, 10];
 
 /// WireGuard에 쓰는 출구 정보. 집 모드에서 WireGuard의 상대는 루프백의 어댑터다.
 fn tunnel_exit(home: &Home, adapter: SocketAddrV4) -> Exit {
@@ -92,19 +100,45 @@ fn candidate_addresses(offer: &Offer) -> Vec<Ipv4Addr> {
     addresses
 }
 
-fn control_error(error: ControlError) -> String {
-    error.to_string()
+/// 연결 시도의 실패. fatal이면 복구 중이라도 다시 시도하지 않는다(폐기, 다른 공개키, 한도 소진).
+struct Failure {
+    error: String,
+    fatal: bool,
 }
 
-/// 중계를 쓰다 경로가 끊겼을 때 제어 서버에 까닭을 묻는 데 쓴다.
-struct Relayed {
-    control: ControlClient,
-    session: String,
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            fatal: false,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(error: &str) -> Self {
+        error.to_string().into()
+    }
+}
+
+fn control_error(error: ControlError) -> Failure {
+    let fatal = matches!(&error, ControlError::Rejected { reason, .. }
+        if ["revoked_device", "unregistered_device", "pair_not_approved"].contains(&reason.as_str()));
+    Failure {
+        error: error.to_string(),
+        fatal,
+    }
+}
+
+struct Recovery {
+    /// 끊긴 경로가 중계였는지
+    was_relayed: bool,
+    /// 중계를 쓰다 한도가 소진됐다. 직접 연결을 한 번만 더 시도한다.
+    last_chance: bool,
 }
 
 struct Tunnel {
     link: IceLink,
-    relayed: Option<Relayed>,
     loopback: UdpSocket,
     wireguard: SocketAddr,
     exit: Exit,
@@ -139,11 +173,17 @@ fn establish(
     mode: PathMode,
     saved: &mut Saved,
     deadline: Instant,
-) -> Result<Tunnel, String> {
+    mut recovery: Option<&mut Recovery>,
+) -> Result<Tunnel, Failure> {
     let control_server = Destination::Tcp(home.control_server);
     let stun_server = Destination::Udp(home.stun_server);
     net::apply_home_killswitch(&[control_server.clone(), stun_server.clone()])?;
     crate::log("차단표 적용");
+    // 처음 연결할 때는 아직 터널 경로가 없다. 복구할 때는 바깥 주소가 바뀌었을 수 있다.
+    #[cfg(target_os = "linux")]
+    if recovery.is_some() {
+        net::allow_replies(&net::host_addresses(&[INTERFACE])?)?;
+    }
     let control = ControlClient::new(
         home.control_server,
         &home.control_certificate,
@@ -157,14 +197,26 @@ fn establish(
         .open_session(&home.peer, true)
         .map_err(control_error)?;
     if crate::config::decode_key(&session.peer_wg_pubkey) != Ok(home.public_key) {
-        return Err("제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름".into());
+        return Err(Failure {
+            error: "제어 서버가 준 Home Agent 공개키가 설정의 public_key와 다름".into(),
+            fatal: true,
+        });
     }
     let relay = match mode {
         PathMode::Direct => Err("--path direct".to_string()),
         PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link),
     };
+    let exhausted = matches!(&relay, Err(error) if error == control::RELAY_QUOTA_EXHAUSTED);
+    if let Some(recovery) = recovery.as_deref_mut() {
+        recovery.last_chance = exhausted && recovery.was_relayed;
+    }
     match (&relay, mode) {
-        (Err(error), PathMode::Relay) => return Err(error.clone()),
+        (Err(error), PathMode::Relay) => {
+            return Err(Failure {
+                error: error.clone(),
+                fatal: exhausted,
+            })
+        }
         (Err(error), PathMode::Auto) => crate::log(&format!("중계 없이 직접 연결만 시도: {error}")),
         _ => {}
     }
@@ -181,7 +233,11 @@ fn establish(
         if Instant::now() >= deadline {
             return Err("Home Agent 응답 없음(후보 교환 시간 초과)".into());
         }
-        std::thread::sleep(OFFER_POLL_INTERVAL);
+        std::thread::sleep(if recovery.is_some() {
+            RECOVERY_POLL_INTERVAL
+        } else {
+            OFFER_POLL_INTERVAL
+        });
     };
     let mut destinations = vec![control_server.clone()];
     if mode != PathMode::Relay {
@@ -210,7 +266,7 @@ fn establish(
         _ => return Err("선택된 경로가 요청과 맞지 않음".into()),
     };
     // 이제 나갈 곳은 선택된 상대(중계면 중계 서버) 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
-    // Windows에서는 제어 서버 허용도 뺀다. 그래서 중계가 끊긴 까닭(path_failure)은 아직 Linux에서만 알 수 있다.
+    // 연결 뒤에는 제어 서버를 부르지 않아 Windows에서는 그 허용도 뺀다.
     let mut destinations = vec![Destination::Udp(remote)];
     if cfg!(target_os = "linux") {
         destinations.insert(0, control_server);
@@ -220,7 +276,7 @@ fn establish(
         "ICE 연결: {} {} ↔ {} {}",
         pair[0].0, pair[0].1, pair[1].0, pair[1].1
     ));
-    // 해제할 때 지울 경로 규칙(상대 주소는 main)을 알 수 있게 먼저 남긴다.
+    // 상대 주소는 이 판에서는 쓰지 않는다. 상대 주소로 경로 규칙을 만들던 옛 판이 상태 파일을 읽을 수 있게 남긴다.
     saved.gateway = *remote.ip();
     saved.path = Some(path);
     store_relay_bytes(config, link.relay_bytes());
@@ -237,21 +293,21 @@ fn establish(
     };
     let exit = tunnel_exit(home, adapter);
     let private_key = crate::read_private_key(&config.private_key_file)?;
-    net::setup_tunnel(&exit, &private_key)?;
-    net::setup_routing(*remote.ip())?;
-    let wireguard = SocketAddr::from((Ipv4Addr::LOCALHOST, net::tunnel_listen_port()?));
-    crate::log("터널과 정책 라우팅 적용");
     #[cfg(target_os = "linux")]
-    {
+    if recovery.is_some() {
+        net::set_peer(&exit, &private_key)?;
+    } else {
+        net::setup_tunnel(&exit, &private_key)?;
+        net::setup_routing(None)?;
+        net::allow_replies(&net::host_addresses(&[INTERFACE])?)?;
         crate::apply_dns(config, &exit)?;
-        crate::log("DNS 설정");
     }
+    #[cfg(windows)]
+    net::setup_tunnel(&exit, &private_key)?;
+    let wireguard = SocketAddr::from((Ipv4Addr::LOCALHOST, net::tunnel_listen_port()?));
+    crate::log("터널, 정책 라우팅, DNS 적용");
     Ok(Tunnel {
         link,
-        relayed: (path == LinkPath::Relay).then_some(Relayed {
-            control,
-            session: session.session,
-        }),
         loopback,
         wireguard,
         exit,
@@ -293,20 +349,14 @@ fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4
     Ok(home_ip)
 }
 
-/// 중계 중에 한도를 다 쓰면 중계 서버가 할당을 닫아 경로 단절로 보인다. 제어 서버에 물어 구분한다.
-fn path_failure(relayed: Option<&Relayed>) -> String {
-    let failure = "경로 단절(ICE 동의 확인 실패)";
-    match relayed.map(|relayed| relayed.control.relay_credentials(&relayed.session)) {
-        Some(Err(error)) if control::relay_refusal(&error) == control::RELAY_QUOTA_EXHAUSTED => {
-            format!("{}: {failure}", control::RELAY_QUOTA_EXHAUSTED)
-        }
-        _ => failure.into(),
-    }
-}
-
 enum Outcome {
     Stopped,
-    Failed { event: Event, error: String },
+    /// 연결된 뒤 경로가 끊김
+    Cut(String),
+    Failed {
+        event: Event,
+        error: String,
+    },
 }
 
 /// 어댑터를 돌리며 다른 스레드에서 검증한다. 검증도 어댑터를 거쳐야 하므로 같은 스레드에서 할 수 없다.
@@ -340,7 +390,7 @@ fn run_tunnel(
         if signals::stopping() {
             stop_adapter.store(true, Ordering::Relaxed);
         }
-        if saved.state != State::Connecting {
+        if saved.state == State::Connected {
             return;
         }
         match result.lock().expect("검증 결과 잠금").take() {
@@ -348,7 +398,8 @@ fn run_tunnel(
             Some(Ok(_)) => {
                 saved.last_checked_unix = Some(crate::now_unix());
                 saved.state = plan::transition(saved.state, Event::Verified)
-                    .expect("CONNECTING에서 검증 통과");
+                    .expect("CONNECTING이나 RECOVERING에서 검증 통과");
+                saved.error = None;
                 if let Err(error) = crate::store(config, saved) {
                     store_error = Some(error);
                     stop_adapter.store(true, Ordering::Relaxed);
@@ -381,16 +432,78 @@ fn run_tunnel(
     };
     let error = match (failure, store_error, ended) {
         (Some(error), _, _) | (_, Some(error), _) => error,
-        (_, _, Ok(Ended::PathFailed)) => {
-            // 터널 경로가 남아 있으면 제어 서버의 TCP 응답이 역경로 검사에서 버려진다. 먼저 내린다.
-            // 실패하면 이어지는 block이 다시 내리고 알린다.
-            let _ = net::remove_tunnel();
-            path_failure(tunnel.relayed.as_ref())
-        }
+        (_, _, Ok(Ended::PathFailed)) if connected => return Outcome::Cut(PATH_CUT.into()),
+        (_, _, Ok(Ended::PathFailed)) => PATH_CUT.into(),
         (_, _, Ok(Ended::Stopped)) => "어댑터 중단".into(),
         (_, _, Err(error)) => format!("어댑터 오류: {error}"),
     };
     Outcome::Failed { event, error }
+}
+
+const PATH_CUT: &str = "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)";
+
+/// 끊긴 경로를 같은 집으로 다시 잇는다. 다른 출구는 시도하지 않고 --path도 처음 값을 지킨다.
+fn recover(
+    config: &Config,
+    name: &str,
+    home: &Home,
+    mode: PathMode,
+    saved: &mut Saved,
+    cut: String,
+) -> Outcome {
+    let blocked = |error: String| Outcome::Failed {
+        event: Event::VerificationFailed,
+        error: format!("{error}: {cut}"),
+    };
+    let limit = Instant::now() + RECOVERY_LIMIT;
+    let mut recovery = Recovery {
+        was_relayed: saved.path == Some(LinkPath::Relay),
+        last_chance: false,
+    };
+    saved.state =
+        plan::transition(saved.state, Event::PathLost).expect("CONNECTED에서 경로가 끊김");
+    saved.error = Some(cut.clone());
+    if let Err(error) = crate::store(config, saved) {
+        return blocked(error);
+    }
+    crate::log(&format!("{name}: RECOVERING ({cut})"));
+    let mut delays = RECOVERY_DELAYS.iter();
+    let mut delay = RECOVERY_DELAYS[RECOVERY_DELAYS.len() - 1];
+    loop {
+        let timeout = Duration::from_secs(config.connect_timeout_seconds);
+        let deadline = limit.min(Instant::now() + timeout);
+        let attempt = establish(config, home, mode, saved, deadline, Some(&mut recovery));
+        let error = match attempt {
+            Ok(mut tunnel) => match run_tunnel(config, &mut tunnel, saved, name, deadline) {
+                Outcome::Failed {
+                    event: Event::VerificationFailed,
+                    error,
+                } => error,
+                outcome => return outcome,
+            },
+            Err(_) if signals::stopping() => return Outcome::Stopped,
+            Err(failure) if failure.fatal => return blocked(failure.error),
+            Err(failure) => failure.error,
+        };
+        if recovery.last_chance {
+            return blocked(control::RELAY_QUOTA_EXHAUSTED.into());
+        }
+        crate::log(&format!("{name}: 복구 시도 실패({error})"));
+        saved.error = Some(format!("{cut}. 복구 시도 실패: {error}"));
+        // 쓰지 못해도 복구는 계속한다. 상태는 이미 RECOVERING으로 남아 있다.
+        let _ = crate::store(config, saved);
+        delay = delays.next().copied().unwrap_or(delay);
+        let resume = limit.min(Instant::now() + Duration::from_secs(delay));
+        while Instant::now() < resume {
+            if signals::stopping() {
+                return Outcome::Stopped;
+            }
+            std::thread::sleep(LOOP_WAIT.min(resume.saturating_duration_since(Instant::now())));
+        }
+        if Instant::now() >= limit {
+            return blocked(format!("5분 안에 복구하지 못함({error})"));
+        }
+    }
 }
 
 pub fn connect(
@@ -452,14 +565,19 @@ pub fn connect(
     let _pid_lock = holder::hold(config)?;
     signals::install();
     let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_seconds);
-    let outcome = match establish(config, home, mode, &mut saved, deadline) {
+    let mut outcome = match establish(config, home, mode, &mut saved, deadline, None) {
         Ok(mut tunnel) => run_tunnel(config, &mut tunnel, &mut saved, name, deadline),
         Err(_) if signals::stopping() => Outcome::Stopped,
-        Err(error) => Outcome::Failed {
+        Err(failure) => Outcome::Failed {
             event: Event::VerificationFailed,
-            error,
+            error: failure.error,
         },
     };
+    // Windows의 복구는 아직 없다(차단표 전환을 가상 머신에서 확인한 뒤 켠다).
+    while cfg!(target_os = "linux") {
+        let Outcome::Cut(cut) = outcome else { break };
+        outcome = recover(config, name, home, mode, &mut saved, cut);
+    }
     let (event, error) = match outcome {
         // Ctrl+C: 사용자가 이 명령을 끝냈다. 해제가 아니므로 차단 상태로 남기고 알린다.
         Outcome::Stopped if signals::interrupted() => (
@@ -482,6 +600,7 @@ pub fn connect(
             net::remove_tunnel()?;
             return Ok(ExitCode::SUCCESS);
         }
+        Outcome::Cut(error) => (Event::CheckFailed, error),
         Outcome::Failed { event, error } => (event, error),
     };
     saved.last_checked_unix = Some(crate::now_unix());

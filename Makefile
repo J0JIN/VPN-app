@@ -106,3 +106,8 @@ lab-relay: .venv client/target/release/homevpn
 .PHONY: lab-home-relay
 lab-home-relay: .venv client/target/release/homevpn
 	@bash lab/lab.sh home-relay
+
+# M3 집 연결의 복구(RECOVERING): 주소·NAT 교체, 직접과 중계의 전환, Agent 재시작, 5분 한도, 해제, 강제 종료, 폐기, 한도 소진. 약 20분.
+.PHONY: lab-home-recovery
+lab-home-recovery: .venv client/target/release/homevpn
+	@bash lab/lab.sh home-recovery

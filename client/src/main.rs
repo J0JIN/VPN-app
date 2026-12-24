@@ -176,7 +176,7 @@ fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), 
     log("차단표 적용");
     let private_key = read_private_key(&config.private_key_file)?;
     net::setup_tunnel(exit, &private_key)?;
-    net::setup_routing(*exit.endpoint.ip())?;
+    net::setup_routing(Some(*exit.endpoint.ip()))?;
     log("터널과 정책 라우팅 적용");
     // Windows는 DNS를 터널 어댑터에만 넣으므로(setup_tunnel) 바꿀 시스템 파일이 없다.
     #[cfg(target_os = "linux")]
@@ -424,9 +424,10 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         }
         tunnel_dead = !alive;
     }
-    // 연결 시도 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    // 연결 시도나 복구 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING이나 RECOVERING으로 남아 있다.
     if let Some(saved) = saved.as_mut().filter(|saved| {
-        saved.state == State::Connecting && connection_process_missing(config, &saved.exit)
+        matches!(saved.state, State::Connecting | State::Recovering)
+            && connection_process_missing(config, &saved.exit)
     }) {
         saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
         saved.error = Some(

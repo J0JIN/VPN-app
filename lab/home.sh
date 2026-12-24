@@ -230,7 +230,7 @@ sys.exit(not (s["exit"] == "home" and s["path"] == "direct" and s["last_checked"
   report_capture revoked outside_tunnel
   hv disconnect; rc=$?
   check "그 뒤 disconnect: 종료 코드 0, 연결 전과 같음" test $rc = 0 -a -z "$(same_as_before after-revoked)"
-elif [ "$MODE" = home-relay ]; then
+elif [ "$MODE" = home-relay ] || [ "$MODE" = home-recovery ]; then
   . lab/home_relay.sh
 else
   blocked_case() { # blocked_case <이름> <출구> <기대 오류 문구>

@@ -277,7 +277,7 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
 
 /// 터널 어댑터에 전체 IPv4 경로를 둔다. WireGuardNT가 게이트웨이로 가는 자기 패킷이 터널로 되돌아가지 않게 경로를 고르므로
 /// 게이트웨이 주소의 예외 경로는 두지 않는다.
-pub fn setup_routing(_gateway: Ipv4Addr) -> Result<(), String> {
+pub fn setup_routing(_gateway: Option<Ipv4Addr>) -> Result<(), String> {
     let luid = tunnel()
         .as_ref()
         .map(|tunnel| tunnel.adapter.luid())

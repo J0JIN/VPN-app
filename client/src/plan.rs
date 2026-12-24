@@ -17,6 +17,9 @@ pub const FWMARK: u32 = 18518;
 pub const NFT_TABLE: &str = "homevpn";
 #[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_GATEWAY: u32 = 31999;
+/// 앱이 만든 응답 규칙(linux.rs의 allow_replies)의 표시. 주소를 몰라도 우선순위, 경로표, 이 표시가 모두 맞는 것을 모아 지운다.
+#[cfg(target_os = "linux")]
+pub const RULE_PROTOCOL: &str = "86";
 #[cfg(target_os = "linux")]
 pub const RULE_PRIORITY_SUPPRESS: u32 = 32000;
 #[cfg(target_os = "linux")]
@@ -75,6 +78,8 @@ pub enum State {
     Disconnected,
     Connecting,
     Connected,
+    /// 이어졌던 집 경로가 끊겨 같은 집으로 다시 잇는 중. 차단표와 터널 경로는 그대로다.
+    Recovering,
     Blocked,
 }
 
@@ -84,6 +89,7 @@ pub enum Event {
     Verified,
     VerificationFailed,
     CheckFailed,
+    PathLost,
 }
 
 /// CONNECTING에서 다시 연결 요청을 받는 경우는 connect가 중간에 죽은 뒤의 재시도다.
@@ -96,6 +102,9 @@ pub fn transition(from: State, event: Event) -> Result<State, String> {
         (Connecting, Verified) => Ok(Connected),
         (Connecting, VerificationFailed) => Ok(Blocked),
         (Connected, CheckFailed) => Ok(Blocked),
+        (Connected, PathLost) => Ok(Recovering),
+        (Recovering, Verified) => Ok(Connected),
+        (Recovering, VerificationFailed) => Ok(Blocked),
         _ => Err(format!("허용되지 않은 상태 전이: {from:?} -> {event:?}")),
     }
 }
@@ -306,6 +315,10 @@ mod tests {
         assert_eq!(transition(Connected, CheckFailed), Ok(Blocked));
         assert_eq!(transition(Blocked, ConnectRequested), Ok(Connecting));
         assert_eq!(transition(Connecting, ConnectRequested), Ok(Connecting));
+        assert_eq!(transition(Connected, PathLost), Ok(Recovering));
+        assert_eq!(transition(Recovering, Verified), Ok(Connected));
+        assert_eq!(transition(Recovering, VerificationFailed), Ok(Blocked));
+        assert!(transition(Blocked, PathLost).is_err());
         assert!(transition(Disconnected, Verified).is_err());
         assert!(transition(Blocked, Verified).is_err());
         assert!(transition(Connected, Verified).is_err());

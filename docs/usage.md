@@ -193,7 +193,13 @@ homevpn: seoul: CONNECTED
   | `relay` | 중계로만. 직접 연결은 시도하지 않는다. 안 되면 BLOCKED |
 
 - `auto`와 `relay`는 중계 할당이 끝나야 후보를 교환하므로 연결이 그만큼 늦게 시작된다. 중계 서버에 닿지 않는 망에서는 최대 3초를 기다린 뒤 `auto`는 직접만 시도하고 `relay`는 BLOCKED로 끝난다. 중계가 필요 없으면 `--path direct`를 쓴다. 집 PC의 Agent도 같은 할당을 하므로 그쪽 지연은 남는다.
-- 정해진 경로는 그 연결 동안 바뀌지 않는다. 중계로 연결된 뒤 직접으로 돌아가려면 `disconnect`하고 다시 `connect`한다. 연결된 경로와 다른 `--path`로 다시 부르면 거부한다(종료 코드 2).
+- **경로가 끊기면 스스로 다시 잇는다(Linux).** 상태가 `RECOVERING`이 되고, 최대 5분 동안 **같은 집으로만** 다시 연결한다(시도 사이 1, 2, 5초, 이후 10초). `--path`는 처음 값을 지킨다. 그동안 차단표, 터널 경로, DNS를 내리지 않아 일반 트래픽은 나가지 않는다. `disconnect`는 복구 중에도 바로 듣는다.
+  - 끊긴 것을 아는 시간: 쓰던 이 기기의 주소가 사라지면 약 1초, 그 밖에는 상대의 응답이 10초 없을 때다.
+  - 기다리지 않고 BLOCKED로 끝나는 때: 기기 폐기, 쌍 취소, 집의 공개키가 바뀜, `relay`에서 중계 한도 소진. `auto`에서 중계를 쓰다 한도가 소진되면 직접 연결을 한 번만 더 시도한다.
+  - 5분과 시도 간격은 끊길 때마다 새로 센다. 다시 연결됐다가 곧 또 끊기면 첫 시도는 기다리지 않고 바로 한다. 그래서 끊김이 되풀이되는 회선에서는 포기하지 않고 계속 다시 잇는다.
+  - 연결 프로세스가 죽거나 재부팅되면 스스로 복구하지 않는다.
+  - Windows는 아직 복구하지 않는다. 끊기면 약 30초 뒤 BLOCKED로 끝난다.
+- 정해진 경로는 끊기지 않는 한 바뀌지 않는다. 중계로 연결된 뒤 직접으로 돌아가려면 `disconnect`하고 다시 `connect`한다. 끊겨서 복구할 때는 경로를 다시 고르므로 `auto`면 직접과 중계가 바뀔 수 있다. 연결된 경로와 다른 `--path`로 다시 부르면 거부한다(종료 코드 2).
 - 중계는 서울 서버의 한 달 전송량(송신과 수신의 합, 기본 100GB)을 쓴다. 80%를 넘으면 연결할 때 알린다. 다 쓰면 중계만 막히고 직접 연결과 클라우드 출구는 그대로 된다. 다음 달(UTC)에 풀린다.
 - 집 PC의 Agent도 중계를 아는 판이어야 중계로 연결된다. 한쪽이 옛 판이면 직접으로만 연결된다.
 - 연결 중에 다시 `connect`하면 종료 코드 0으로 `이미 연결됨(연결 프로세스 <pid>)`만 알린다. 연결 프로세스가 있는데 연결되지 않은 상태면 `연결 프로세스(<pid>)가 이미 있음. 먼저 homevpn disconnect`로 거부한다.
@@ -257,7 +263,7 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 | `exit` | 연결한 출구 이름. 연결 상태가 없으면 `null` |
 | `path` | 실제 경로. 클라우드 출구는 `direct`, 집 출구는 `direct` 또는 `relay` |
 | `endpoint` | 게이트웨이 주소. 저장된 연결이 아니라 **현재 설정**에서 읽는다. 연결 중 설정을 바꾸면 실제와 다를 수 있다 |
-| `state` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `BLOCKED` |
+| `state` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `RECOVERING`(집 출구, Linux), `BLOCKED` |
 | `killswitch_active` | 앱의 nft 차단표가 지금 실제로 있는지 |
 | `last_checked` | 마지막 확인 시각(UTC, ISO 8601) |
 | `error` | 마지막 오류. 차단표가 없으면 상태와 관계없이 "보호되지 않음" 문구 |
@@ -289,6 +295,7 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 | DISCONNECTED | 연결 상태 파일이 없다 | 앱이 관여하지 않음 | 쓰려면 `connect` |
 | CONNECTING | `connect`가 진행 중이거나, 진행 중에 죽었다(집 출구는 죽었으면 `status`가 BLOCKED로 보고) | 차단표가 걸렸다면 막힘. 집 출구는 위 단계별 허용만 | 진행 중이 아니면 `connect`를 다시 하거나 `disconnect` |
 | CONNECTED | 검증을 모두 통과했다 | 터널로만 나감 | 없음 |
+| RECOVERING | 집 경로가 끊겨 같은 집으로 다시 잇는 중(최대 5분). `error`에 까닭과 마지막 시도의 실패가 남는다 | 막힘(평문 없음) | 기다리거나 `disconnect` |
 | BLOCKED | 검증 실패, 또는 조회 때 터널 응답 없음 | 막힘(평문 없음) | 아래 "연결이 안 될 때" |
 
 **BLOCKED는 고장이 아니라 보호 동작이다.** 고른 출구를 확인하지 못했으므로 트래픽을 내보내지 않는다. 다른 출구로 자동으로 넘기지 않는다. 인터넷을 다시 쓰려면 원인을 고쳐 `connect`하거나, VPN 없이 쓰기로 하고 `disconnect`한다.
@@ -324,7 +331,8 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
 | `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 서로 다른 srflx가 둘(업링크 둘 등)일 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 본다 |
 | `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
-| `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). 다시 `connect` |
+| `경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). RECOVERING이면 다시 잇는 중이다. BLOCKED면 앞에 붙은 까닭을 보고 다시 `connect` |
+| `5분 안에 복구하지 못함(...)` | 괄호 안이 마지막 시도의 실패다. 집 PC와 이 기기의 회선을 확인하고 다시 `connect` |
 | `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
 | `연결 프로세스 중단(Ctrl+C)` | Ctrl+C로 끝냄. 해제가 아니다. `disconnect`로 해제 |
 | `/etc/resolv.conf가 심볼릭 링크라 DNS를 바꾸지 않음(DNS 관리자 연동 미구현)` | systemd-resolved 등이 관리하는 기기. 지금은 지원하지 않는다(준비 중) |
@@ -349,7 +357,8 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 앱이 비정상으로 끝나 네트워크가 막혔고 `homevpn disconnect`도 쓸 수 없을 때 root로 실행한다. 먼저 `homevpn disconnect`를 시도하고, 안 될 때만 쓴다. `<state_dir>`는 설정의 값(예: `/var/lib/homevpn`), `<게이트웨이>`는 설정의 `endpoint` IPv4다. 없는 항목에서 나는 오류는 무시해도 된다.
 
 ```
-ip -4 rule del pref 31999 to <게이트웨이> table main
+ip -4 rule del pref 31999 to <게이트웨이> table main   # 클라우드 출구
+ip -4 rule flush pref 31999 table main protocol 86      # 집 출구
 ip -4 rule del pref 32000 table main suppress_prefixlength 0
 ip -4 rule del pref 32001 not fwmark 18518 table 18518
 ip link del hv0
@@ -358,11 +367,11 @@ rm -r <state_dir>
 nft delete table inet homevpn
 ```
 
-- 각 줄은 앱이 만드는 항목과 하나씩 대응한다(`client/src/platform/linux.rs`의 `tunnel_rules`, `plan.rs`의 `INTERFACE`·`FWMARK`·`NFT_TABLE`). 경로표 18518의 기본 경로는 `hv0`를 지우면 함께 사라진다.
+- 각 줄은 앱이 만드는 항목과 하나씩 대응한다(`client/src/platform/linux.rs`의 `tunnel_rules`·`allow_replies`, `plan.rs`의 `INTERFACE`·`FWMARK`·`NFT_TABLE`). 경로표 18518의 기본 경로는 `hv0`를 지우면 함께 사라진다.
 - 규칙은 같은 내용으로 여러 번 들어 있을 수 있다. 규칙 줄은 오류가 날 때까지 반복해 지운다(앱의 `disconnect`도 그렇게 한다).
 - 차단표를 맨 마지막에 지운다. 앞 단계를 하는 동안 평문이 나가지 않는다.
 - 이 절차는 `make lab-exit`가 실험망에서 연결된 상태에 그대로 실행해, 연결 전 상태(경로, 규칙, nft, DNS)로 돌아가는지 확인한다. 실제 호스트에서는 실행하지 않았다.
-- **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). `<게이트웨이>` 자리에는 `<state_dir>/state.json`의 `gateway`(선택된 상대 주소)를 넣는다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
+- **집 출구:** 먼저 연결 프로세스가 남아 있으면 끝낸다(`kill $(cat <state_dir>/connect.pid)`). 집 출구의 규칙은 이 기기의 바깥 주소로 만들어(`from <주소> table main`) 우선순위 31999, 경로표 main, 앱의 표시(protocol 86)가 모두 맞는 것을 모아 지운다. `<게이트웨이>` 줄은 건너뛴다. M3의 복구가 들어가기 전 판으로 연결했다면 `<state_dir>/state.json`의 `gateway`를 `<게이트웨이>`에 넣어 지운다. 위 `rm -r <state_dir>`이 `connect.pid`도 지운다(코드와 결과 문서로 확인, 집 출구에서 이 손 절차를 실행하지는 않았다).
 
 ## Windows 클라이언트
 
@@ -596,9 +605,11 @@ sudo python3 /opt/homevpn-control/revoke_device.py <기기 이름>
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
 - 개인키 파일의 권한을 검사하지 않는다. 직접 0600, root 소유로 둔다.
 - `reach_check` 대상이 죽거나 막히면 출구가 정상이어도 BLOCKED가 된다.
-- 집 출구: 폐기나 Agent 쪽 단절 뒤 연결 프로세스가 끝나기까지 약 30초 걸린다(ICE 동의 확인이 실패해야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
+- 집 출구: 폐기나 Agent 쪽 단절을 클라이언트가 알기까지 Linux는 약 10초, Windows는 약 30초 걸린다(상대의 응답이 그만큼 없어야 경로 단절로 본다). 그동안에도 Agent가 피어를 지워 터널로 흐르지 않고 평문도 나가지 않는다. `status`는 약 4초에 BLOCKED로 보고한다(실험망 3.8~4.1초).
 - 집 출구: 연결성 검사 단계는 Home Agent가 알린 후보 주소로만 UDP를 허용한다. 여러 공인 IP를 쓰는 NAT(일부 CGNAT) 뒤의 Agent가 다른 주소에서 검사를 보내면 ICE가 실패할 수 있다(코드 확인, 시험 안 함). 막는 쪽으로 실패하므로 누수는 아니다.
-- 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 자동으로 다시 연결하지 않는다.
+- 집 출구: 같은 집 LAN 안에서는 공유기의 헤어핀 NAT가 없으면 연결되지 않는다(Agent가 host 후보를 거른다). 연결 뒤 끊기면 Linux만 스스로 다시 잇는다.
+- 집 출구(Linux): 새 판으로 연결한 것을 M3 전의 옛 판으로 해제하면 규칙 `from <이 기기의 주소> table main protocol 86`이 남는다. 연결은 풀리고 인터넷도 된다. 새 판의 `disconnect`나 `ip -4 rule flush pref 31999 table main protocol 86`으로 지운다. 재부팅해도 없어진다.
+- 집 출구(Linux): 이 기기의 바깥 주소에 직접 묶은 프로그램의 연결은 터널이 아니라 바깥 인터페이스로 향하고 차단표가 막는다. 나가지는 않지만 그 프로그램은 연결되지 않는다. **이런 통신은 이제 차단표만이 막는다.** 연결된 채 다른 프로그램이 차단표를 지우면(`nft flush ruleset` 등) 터널 밖으로 나간다. 전에는 이런 통신도 터널 경로로 갔으므로 안전장치가 하나 줄었다. 차단표가 없으면 `status`가 `보호되지 않음`으로 알린다.
 - 연결 중에는 이 기기가 하는 IP 전달(브리지, 컨테이너 사이)도 터널로 가는 IPv4 말고는 막힌다.
 - 연결 중에는 게이트웨이 공인 주소의 SSH에 닿지 않는다. 서버 관리는 VPN을 끈 상태에서 한다.
 - `homevpn`의 제어 서버 클라이언트는 집 출구 연결, 집 PC의 `homevpn agent`, 실험 전용 `homevpn peer`에서 쓴다. 서울 출구는 제어 서버 없이 설정 파일만으로 동작한다.

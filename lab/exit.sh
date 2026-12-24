@@ -220,6 +220,7 @@ if [ "$MODE" = exit ]; then
   capture_start connected
   hv connect seoul; rc=$?
   check "connect seoul: 종료 코드 0" test $rc = 0
+  check "connect seoul: 집 출구의 응답 규칙(from <주소>)은 넣지 않음" sh -c "ip -n cli -4 rule | grep -q ^31999 && ! ip -n cli -4 rule | grep -q 'proto 86'"
   check "connect seoul: 전달 확인(reach_check, 터널을 거쳐 192.0.2.10:80에 TCP 연결)을 거쳐 CONNECTED" grep -q "전달 확인$" $R/cli.log
   check "status: CONNECTED, 출구 seoul" status_is CONNECTED seoul
   cp $R/status-last.json $R/status-connected.json

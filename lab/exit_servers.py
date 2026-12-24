@@ -7,6 +7,7 @@
                                       나가는 패킷의 헤더 요약. tcpdump는 사용자 네임스페이스에서
                                       권한 내려놓기(initgroups)가 막혀 쓸 수 없어 직접 잡는다
 """
+import errno
 import signal
 import socket
 import struct
@@ -116,7 +117,12 @@ def capture(interface, out_path, ready_path):
         open(ready_path, "w").close()
         try:
             while True:
-                frame, address = sock.recvfrom(65535)
+                try:
+                    frame, address = sock.recvfrom(65535)
+                except OSError as error:  # 인터페이스가 내려가면 한 번 난다. 다시 올라오면 커널이 이어서 준다
+                    if error.errno != errno.ENETDOWN:
+                        raise
+                    continue
                 if address[2] == socket.PACKET_OUTGOING:
                     out.write(describe(frame) + "\n")
                     out.flush()
