@@ -3,7 +3,7 @@
 use crate::config::Exit;
 use crate::plan::{
     self, Destination, FWMARK, INTERFACE, NFT_TABLE, RULE_PRIORITY_GATEWAY, RULE_PRIORITY_SUPPRESS,
-    RULE_PRIORITY_TUNNEL,
+    RULE_PRIORITY_TUNNEL, RULE_PROTOCOL,
 };
 use std::fs;
 use std::io::Write;
@@ -136,6 +136,20 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
             ))
         }
     }
+    set_peer(exit, private_key)?;
+    let address = format!("{}/{}", exit.tunnel_address, exit.tunnel_prefix);
+    run("ip", &["-4", "addr", "flush", "dev", INTERFACE], None)?;
+    run(
+        "ip",
+        &["-4", "addr", "add", &address, "dev", INTERFACE],
+        None,
+    )?;
+    run("ip", &["link", "set", INTERFACE, "up"], None).map(drop)
+}
+
+/// 피어를 지우고 다시 넣는다. 같은 피어라도 이전 핸드셰이크와 키가 사라져 새 핸드셰이크를 하게 된다.
+/// 인터페이스 주소와 경로는 건드리지 않는다(주소를 지우면 커널이 터널 경로표의 기본 경로도 지운다).
+pub fn set_peer(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
     let endpoint = (*exit.endpoint.ip(), exit.endpoint.port()).into();
     let everything = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let device = Device::from_ifname(INTERFACE)
@@ -152,15 +166,7 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
     WgSocket::connect()
         .map_err(|error| format!("WireGuard netlink 연결 실패: {error}"))?
         .set_device(device)
-        .map_err(|error| format!("WireGuard 설정 실패: {error}"))?;
-    let address = format!("{}/{}", exit.tunnel_address, exit.tunnel_prefix);
-    run("ip", &["-4", "addr", "flush", "dev", INTERFACE], None)?;
-    run(
-        "ip",
-        &["-4", "addr", "add", &address, "dev", INTERFACE],
-        None,
-    )?;
-    run("ip", &["link", "set", INTERFACE, "up"], None).map(drop)
+        .map_err(|error| format!("WireGuard 설정 실패: {error}"))
 }
 
 /// 같은 이름이라도 WireGuard가 아닌 인터페이스는 지우지 않는다. 인터페이스를 지우면 터널 경로표의 경로도 사라진다.
@@ -202,17 +208,43 @@ fn ip_rule(action: &str, rule: &str) -> Result<String, String> {
 
 /// 규칙은 같은 내용으로 여러 번 추가될 수 있어 남은 것이 없을 때까지 지운다.
 /// 우선순위만이 아니라 목적지와 표까지 같은 규칙만 지운다. 다른 프로그램의 규칙은 건드리지 않는다.
-/// 게이트웨이 주소를 모르면(상태 파일 없음) 그 규칙은 건너뛴다.
+/// 게이트웨이 주소가 없으면(집 출구, 상태 파일 없음) 그 규칙은 건너뛴다.
 /// 게이트웨이 규칙은 프로토콜을 빼고 지정한다. 커널은 빠진 조건을 비교하지 않아 옛 판이 만든(프로토콜 없는) 규칙도 지워진다.
 pub fn remove_routing(gateway: Option<Ipv4Addr>) {
     for rule in tunnel_rules(gateway) {
         let rule = rule.replace(" ipproto udp", "");
         while ip_rule("del", &rule).is_ok() {}
     }
+    let _ = flush_reply_rules();
 }
 
-pub fn setup_routing(gateway: Ipv4Addr) -> Result<(), String> {
-    remove_routing(Some(gateway));
+fn flush_reply_rules() -> Result<(), String> {
+    ip_rule(
+        "flush",
+        &format!("pref {RULE_PRIORITY_GATEWAY} table main protocol {RULE_PROTOCOL}"),
+    )
+    .map(drop)
+}
+
+/// 터널이 떠 있어도 이 기기의 바깥 주소로 온 응답(제어 서버, STUN, 중계, 집)이 역경로 검사(rp_filter)에서 버려지지 않게 한다.
+/// 역경로 검사는 응답의 도착지를 출발지로 놓고 경로를 찾으므로 출발지로 지정한다. 일반 프로그램의 연결은 경로를 정할 때
+/// 출발지가 비어 있어 이 규칙에 맞지 않고 터널로 간다. 바깥 주소에 직접 묶은 소켓은 맞지만 표시가 없어 차단표가 막는다.
+pub fn allow_replies(addresses: &[Ipv4Addr]) -> Result<(), String> {
+    flush_reply_rules()?;
+    // 같은 주소가 두 인터페이스에 있을 수 있다. 같은 규칙을 두 번 넣으면 커널이 거부한다.
+    for address in addresses.iter().collect::<std::collections::BTreeSet<_>>() {
+        ip_rule(
+            "add",
+            &format!(
+                "pref {RULE_PRIORITY_GATEWAY} from {address} table main protocol {RULE_PROTOCOL}"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn setup_routing(gateway: Option<Ipv4Addr>) -> Result<(), String> {
+    remove_routing(gateway);
     let table = FWMARK.to_string();
     run(
         "ip",
@@ -221,7 +253,7 @@ pub fn setup_routing(gateway: Ipv4Addr) -> Result<(), String> {
         ],
         None,
     )?;
-    for rule in tunnel_rules(Some(gateway)) {
+    for rule in tunnel_rules(gateway) {
         ip_rule("add", &rule)?;
     }
     Ok(())
@@ -406,11 +438,16 @@ pub fn tcp_connect_outside_tunnel(
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            // 응답 없는 회선에서도 disconnect가 바로 듣게 나눠 기다린다.
+            if crate::signals::stopping() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let milliseconds = left.as_millis().min(i32::MAX as u128) as i32;
+            let milliseconds = left.as_millis().min(200) as i32;
             // SAFETY: poll_fd 하나짜리 배열이고 호출 동안 살아 있다.
             match unsafe { libc::poll(&mut poll_fd, 1, milliseconds) } {
-                0 => return Err(std::io::ErrorKind::TimedOut.into()),
+                0 if left.is_zero() => return Err(std::io::ErrorKind::TimedOut.into()),
+                0 => {}
                 count if count > 0 => break,
                 // 신호(SIGUSR1 등)에 깨면 남은 시간으로 다시 기다린다.
                 _ => {

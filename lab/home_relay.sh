@@ -23,8 +23,10 @@ table inet hv_relay { counter relay_in { }
 NFT
 relay_in() { ip netns exec pub nft -j list counter inet hv_relay relay_in | grep -o '"bytes": [0-9]*' | cut -d' ' -f2; }
 # nata에서 막는다: 집으로 가는 직접 UDP, 중계 서버로 가는 UDP. 제어 서버와 STUN은 닿는다.
-block() { # block <direct|relay>
+block() { # block <direct|direct_in|relay|all>
   local match="ip daddr $HOME_IP meta l4proto udp"
+  [ $1 = direct_in ] && match="ip saddr $HOME_IP meta l4proto udp"
+  [ $1 = all ] && match='iifname "lan"'
   [ $1 = relay ] && match="ip daddr $SERVER udp dport 3479"
   ip netns exec nata nft add table ip lab_block_$1
   ip netns exec nata nft add chain ip lab_block_$1 forward "{ type filter hook forward priority -10; $match drop; }"
@@ -88,6 +90,22 @@ for row in sqlite3.connect(sys.argv[2]).execute("SELECT password FROM relay_cred
 PY
 }
 pings() { in_cli ping -q -c 100 -i 0.02 -W 1 10.99.0.2 | grep -q ' 100 received'; }
+
+restart_control() { # restart_control <소스 폴더> [추가 인자...]
+  local source=$1; shift
+  # unshare가 SIGTERM 무시를 자식에게 물려줘, 처리기가 없는 제어 서버는 TERM으로 끝나지 않는다.
+  kill -KILL $control_pid; wait $control_pid 2> /dev/null
+  (cd "$source" && exec ip netns exec pub "$PY" -m control.server --dir $C --port $CONTROL_PORT "$@") 2>> $R/control.log &
+  control_pid=$!
+  wait_for 5 probe cli stats
+}
+restart_agent() {
+  kill -TERM $agent_pid; wait $agent_pid
+  ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$1" agent 2>> $R/agent.log &
+  agent_pid=$!
+  wait_for 10 grep -q '"state": "WAITING"' $R/agent/status.json
+}
+if [ "$MODE" = home-recovery ]; then . lab/home_recovery.sh; return; fi  # 복구 실험은 위의 함수까지만 함께 쓴다
 
 # 1. 직접이 되면 auto는 직접이고, 데이터가 중계로 가지 않는다.
 connected_by "auto(생략), 직접 가능" direct "$BIN"
@@ -201,9 +219,8 @@ capture_stop exhausted
 status_is BLOCKED home
 note "쓰는 중 소진: 오류 $(field $R/status-last.json 's["error"]')"
 check "쓰는 중 소진: 종료 코드 1, BLOCKED, 오류에 한도 소진" test $rc = 1 -a "$(field $R/status-last.json '"이번 달 중계 한도를 다 씀" in s["error"]')" = True
-relayed_then_control() { outside_relayed $1 | grep -Ev "^ipv4 tcp 10\.1\.0\.2 [0-9]+ $SERVER $CONTROL_PORT\$"; }
-check "쓰는 중 소진: 누수 없음" no_leak exhausted relayed_then_control
-report_capture exhausted relayed_then_control
+check "쓰는 중 소진: 누수 없음" no_leak exhausted outside_auto
+report_capture exhausted outside_auto
 hv disconnect
 reach_default
 blocked_by "소진 뒤 relay" outside_relay "이번 달 중계 한도를 다 씀" --path relay
@@ -214,20 +231,6 @@ leave "소진 뒤 auto, 직접 가능"
 stop_relay
 
 # 7. 옛 판과의 조합
-restart_control() { # restart_control <소스 폴더> [추가 인자...]
-  local source=$1; shift
-  # unshare가 SIGTERM 무시를 자식에게 물려줘, 처리기가 없는 제어 서버는 TERM으로 끝나지 않는다.
-  kill -KILL $control_pid; wait $control_pid 2> /dev/null
-  (cd "$source" && exec ip netns exec pub "$PY" -m control.server --dir $C --port $CONTROL_PORT "$@") 2>> $R/control.log &
-  control_pid=$!
-  wait_for 5 probe cli stats
-}
-restart_agent() {
-  kill -TERM $agent_pid; wait $agent_pid
-  ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$1" agent 2>> $R/agent.log &
-  agent_pid=$!
-  wait_for 10 grep -q '"state": "WAITING"' $R/agent/status.json
-}
 control_pid=$(pgrep -f 'control[.]server --dir')
 restart_control "$PWD"
 connected_by "중계를 켜지 않은 제어 서버, auto" direct "$BIN"

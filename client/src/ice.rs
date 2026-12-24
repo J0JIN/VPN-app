@@ -39,6 +39,10 @@ const READ_BURST: usize = 64;
 const DIRECT_WAIT: Duration = Duration::from_secs(5);
 /// 중계를 함께 볼 때 후보 쌍마다 확인을 되풀이하는 횟수(200ms 간격, 약 15초). 기본값 7은 약 1.6초라 직접 경로를 일찍 포기한다.
 const BINDING_REQUESTS: u16 = 75;
+/// 클라이언트는 동의 확인(2초 간격)의 응답이 이만큼 없으면 경로 단절로 본다(RFC 7675처럼 내 요청에 대한 응답만 센다).
+/// rtc-ice의 판정을 쓰지 않는 이유: 상대가 보낸 요청도 살아 있는 것으로 세어, 나가는 쪽만 끊기면 상대가 포기할 때까지 모른다.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+const PATH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const STUN_ATTEMPTS: u32 = 3;
 const STUN_WAIT: Duration = Duration::from_millis(500);
 
@@ -73,7 +77,7 @@ enum Received {
 pub enum Ended {
     /// 멈춤 신호(SIGTERM, 폐기 등)를 받았다.
     Stopped,
-    /// ICE 동의 확인이 실패했다. 경로가 끊긴 것으로 본다.
+    /// 경로가 끊겼다: ICE 동의 확인 실패, 또는 클라이언트에서 응답이 오래 없거나 쓰던 주소가 사라짐.
     PathFailed,
 }
 
@@ -86,6 +90,11 @@ pub struct IceLink {
     selected_types: Option<(CandidateType, CandidateType)>,
     early_data: VecDeque<Vec<u8>>,
     failed: bool,
+    /// 끊긴 것을 빨리 알아야 하는 쪽(복구하는 클라이언트)인지. Agent는 새 세션을 보고 떠나므로 기본값(30초)을 쓴다.
+    /// Windows는 아직 복구하지 않으므로 짧은 끊김에 연결을 끝내지 않게 기본값을 쓴다.
+    recovers: bool,
+    /// 지금까지 받은 응답 수와 그 수가 마지막으로 바뀐 때
+    answered: (u64, Instant),
     mode: PathMode,
     /// 중계에 쓸 소켓. STUN 응답을 받은(바깥으로 나가는) 첫 소켓이다.
     outward: usize,
@@ -101,6 +110,7 @@ fn ice_error(context: &str) -> impl Fn(rtc_shared::error::Error) -> String + '_ 
 fn reflexive_address(
     socket: &UdpSocket,
     stun_server: SocketAddrV4,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<SocketAddr>, String> {
     let mut request = Message::new();
     request
@@ -111,6 +121,9 @@ fn reflexive_address(
         .map_err(|error| format!("STUN 요청 생성 실패: {error}"))?;
     let mut buffer = vec![0u8; 1500];
     for _ in 0..STUN_ATTEMPTS {
+        if cancelled() {
+            return Err("중단됨".into());
+        }
         // 경로가 없는 주소의 소켓은 srflx 없이 host 후보만 쓴다.
         if socket.send_to(&request.raw, stun_server).is_err() {
             return Ok(None);
@@ -151,6 +164,7 @@ impl IceLink {
         controlling: bool,
         outside_tunnel: bool,
         mode: PathMode,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let addresses = net::host_addresses(excluded_interfaces)?;
         if addresses.is_empty() {
@@ -190,7 +204,7 @@ impl IceLink {
             let local = socket
                 .local_addr()
                 .map_err(|error| format!("ICE 소켓 주소 확인 실패: {error}"))?;
-            let mapped = reflexive_address(&socket, stun_server)?;
+            let mapped = reflexive_address(&socket, stun_server, cancelled)?;
             if mapped.is_some() && outward.is_none() {
                 outward = Some(sockets.len());
             }
@@ -241,6 +255,8 @@ impl IceLink {
             selected_types: None,
             early_data: VecDeque::new(),
             failed: false,
+            recovers: outside_tunnel && cfg!(target_os = "linux"),
+            answered: (0, Instant::now()),
             mode,
             outward: outward.unwrap_or(0),
             relay: None,
@@ -540,6 +556,27 @@ impl IceLink {
         }
     }
 
+    /// 고른 경로를 더 쓸 수 없는지: 상대가 오래 답하지 않거나, 내보내던 이 기기의 주소가 사라졌다.
+    fn path_lost(&mut self) -> bool {
+        let now = Instant::now();
+        let pairs = self.agent.get_candidate_pairs_stats(now);
+        let responses = pairs.iter().map(|pair| pair.responses_received).sum();
+        if responses != self.answered.0 {
+            self.answered = (responses, now);
+        }
+        now.duration_since(self.answered.1) >= SILENCE_LIMIT || !self.local_address_exists()
+    }
+
+    fn local_address_exists(&self) -> bool {
+        let local = match self.selected {
+            Some((local, _)) if !self.relayed() => local,
+            _ => self.sockets[self.outward].1,
+        };
+        // 없는 주소에는 묶을 수 없다. 프로세스를 띄우지 않아 패킷 처리를 막지 않는다.
+        !matches!(UdpSocket::bind((local.ip(), 0)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable)
+    }
+
     /// 어댑터: 루프백의 WireGuard와 선택된 상대 사이에서 데이터그램을 옮긴다. 멈춤 신호나 경로 실패까지 돈다.
     /// on_tick은 루프를 돌 때마다(최대 POLL_CAP 간격) 불린다.
     pub fn forward(
@@ -558,12 +595,20 @@ impl IceLink {
         let mut buffer = vec![0u8; DATAGRAM_MAX];
         let mut sockets = self.raw_sockets();
         sockets.push(net::raw_socket(loopback));
+        self.answered.1 = Instant::now();
+        let mut next_path_check = Instant::now();
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(Ended::Stopped);
             }
             if self.failed {
                 return Ok(Ended::PathFailed);
+            }
+            if self.recovers && Instant::now() >= next_path_check {
+                next_path_check = Instant::now() + PATH_CHECK_INTERVAL;
+                if self.path_lost() {
+                    return Ok(Ended::PathFailed);
+                }
             }
             on_tick(self);
             let ready = net::readable(&sockets, self.wait_time())?;

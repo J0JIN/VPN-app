@@ -176,7 +176,7 @@ fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), 
     log("차단표 적용");
     let private_key = read_private_key(&config.private_key_file)?;
     net::setup_tunnel(exit, &private_key)?;
-    net::setup_routing(*exit.endpoint.ip())?;
+    net::setup_routing(Some(*exit.endpoint.ip()))?;
     log("터널과 정책 라우팅 적용");
     // Windows는 DNS를 터널 어댑터에만 넣으므로(setup_tunnel) 바꿀 시스템 파일이 없다.
     #[cfg(target_os = "linux")]
@@ -194,12 +194,16 @@ fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), 
 #[cfg(target_os = "linux")]
 fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
-    // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
     let original_path = resolv_original_path(config);
-    if !original_path.exists() {
+    if plan::is_new_original(&current, original_path.exists()) {
         write_durable(config, &original_path, &current)?;
     }
-    net::write_resolv_conf(&plan::resolv_conf(exit))
+    // 제자리에 쓰므로 도중에 멈추면 파일이 빈다. 같은 내용이면 쓰지 않는다.
+    let wanted = plan::resolv_conf(exit);
+    if current == wanted {
+        return Ok(());
+    }
+    net::write_resolv_conf(&wanted)
 }
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
@@ -403,8 +407,8 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         .as_ref()
         .and_then(|saved| config.exits.get(&saved.exit));
     let mut tunnel_dead = false;
-    if let Some(saved) = saved
-        .as_mut()
+    if let Some(checked) = saved
+        .as_ref()
         .filter(|saved| saved.state == State::Connected)
     {
         let alive = match exit {
@@ -413,20 +417,25 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
                     && (0..3).any(|_| net::ping(exit.tunnel_check_ip))
             }
             None => {
-                !connection_process_missing(config, &saved.exit)
-                    && config.homes.get(&saved.exit).is_some_and(home::alive)
+                !connection_process_missing(config, &checked.exit)
+                    && config.homes.get(&checked.exit).is_some_and(home::alive)
             }
         };
-        saved.last_checked_unix = Some(now_unix());
-        // 확인하는 동안 집 출구의 연결 프로세스가 상태를 바꿨으면(BLOCKED와 이유) 덮어쓰지 않는다.
-        if load_saved(config)?.is_some_and(|current| current.state == State::Connected) {
-            store(config, saved)?;
+        // 확인하는 동안 집 출구의 연결 프로세스가 상태나 경로를 바꿨으면 그것을 따른다.
+        saved = load_saved(config)?;
+        if let Some(current) = saved
+            .as_mut()
+            .filter(|current| current.state == State::Connected)
+        {
+            current.last_checked_unix = Some(now_unix());
+            store(config, current)?;
+            tunnel_dead = !alive;
         }
-        tunnel_dead = !alive;
     }
-    // 연결 시도 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING으로 남아 있다.
+    // 연결 시도나 복구 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING이나 RECOVERING으로 남아 있다.
     if let Some(saved) = saved.as_mut().filter(|saved| {
-        saved.state == State::Connecting && connection_process_missing(config, &saved.exit)
+        matches!(saved.state, State::Connecting | State::Recovering)
+            && connection_process_missing(config, &saved.exit)
     }) {
         saved.state = plan::transition(saved.state, Event::VerificationFailed)?;
         saved.error = Some(
