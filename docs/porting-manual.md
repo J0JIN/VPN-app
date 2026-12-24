@@ -2,7 +2,7 @@
 
 기준: `main` `e6c3665`(2026-12-22). 이 저장소를 새 환경에 처음 올리는 사람이 빈 기기에서 순서대로 따라 하도록 쓴다. 설치한 뒤의 사용법은 [usage.md](usage.md)에 있다.
 
-**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`), Home Agent(`make lab-agent`), 집 출구 연결(`make lab-home`, `make lab-home-blocked`), STUN 응답기(`make lab-stun`), 서울 서버의 STUN 응답기 설치와 인터넷 경유 응답, 실제 집 PC의 Home Agent 설치와 실제 회선의 집 출구 연결(2026-12-23, 상대는 임시 EC2의 격리 네임스페이스). 실행하지 않은 것: 실제 노트북의 클라이언트 설치, 집 PC 재부팅 뒤 Agent 자동 시작, 이동통신망에서의 집 출구 연결. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
+**검증 범위.** 실제로 실행해 확인한 것: 개발 환경 준비, 빌드, 격리 실험망 검증, 제어 서버 관리 명령(격리 네임스페이스 안), 서울 서버의 게이트웨이 설치·재부팅 유지·폐기와 실서버 검증(클라이언트는 Linux 검증 기기의 비특권 네임스페이스), 서울 서버의 제어 서버 설치·재부팅 유지와 인터넷 경유 검증(`lab/real_control.sh`), 실험망의 Rust 피어 직접 연결(`make lab-rust`), Home Agent(`make lab-agent`), 집 출구 연결(`make lab-home`, `make lab-home-blocked`), STUN 응답기(`make lab-stun`), 서울 서버의 STUN 응답기 설치와 인터넷 경유 응답, 실제 집 PC의 Home Agent 설치와 실제 회선의 집 출구 연결(2026-12-23, 상대는 임시 EC2의 격리 네임스페이스), 실제 Windows 노트북의 두 출구 연결과 집 PC 재부팅 뒤 Agent 자동 시작(2026-12-23~24). 실행하지 않은 것: 실제 Linux 노트북의 클라이언트 설치. 각 절에 **[실행 확인]**, **[코드로만 확인]**, **[준비 중]**으로 표시한다.
 
 ## 1. 구성
 
@@ -474,7 +474,7 @@ sudo apt-get remove -y python3-pyroute2
 
 ### 5.1 Windows 클라이언트 **[가상 머신에서 실행 확인]**
 
-서울 출구와 집 출구의 `connect`, `status`, `disconnect`가 된다. 실제 Windows PC에서는 아직 실행하지 않았다. 설치, 폴더 권한, 한계는 [usage.md](usage.md#windows-클라이언트), 시험 결과는 [m5-results.md](m5-results.md).
+서울 출구와 집 출구의 `connect`, `status`, `disconnect`가 된다. 2026-12-23~24에 실제 노트북 한 대에서도 확인했다. 설치, 폴더 권한, 한계는 [usage.md](usage.md#windows-클라이언트), 시험 결과는 [m5-results.md](m5-results.md).
 
 빌드에 쓴 도구(m5-results 기준, Windows 11): rustup의 `stable-x86_64-pc-windows-msvc`(rustc 1.100.1), Visual Studio Build Tools 2022의 C++ 워크로드(Windows SDK 10.0.26100 포함). `client` 폴더 안에서 `cargo build`, `cargo test`(다른 폴더에서 `--manifest-path`로 빌드하면 `client/.cargo/config.toml`이 적용되지 않아 C 런타임이 정적으로 링크되지 않는다). 저장소가 동기화 폴더 아래에 있으면 빌드 산출물을 `CARGO_TARGET_DIR`로 그 밖에 둔다.
 
@@ -726,9 +726,9 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 
 **설정.** Home Agent(7.3)와 클라이언트 `homes.<이름>`의 `stun_server`에 `<서울 서버 공인 IPv4>:3478`을 넣는다. 실험용 `homevpn peer`는 STUN 설정이 없고 `--server` 주소의 3478 고정이다.
 
-## 7. 집 PC(Home Agent) **[실험망·실제 집 PC 실행 확인. 재부팅 뒤 자동 시작은 미확인]**
+## 7. 집 PC(Home Agent) **[실험망·실제 집 PC 실행 확인. 재부팅 뒤 자동 시작 1회 확인]**
 
-`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). systemd 유닛, 설치·제거 스크립트, 설정 예시, 설치 문서([home-agent-install.md](home-agent-install.md))가 있다(PR #26). 클라이언트 쪽 `homevpn connect <집 이름> --path direct`와 함께 실험망에서 확인했다(`make lab-home`, `make lab-home-blocked`). **2026-12-23에 실제 집 PC에 설치하고, 임시 EC2와의 실제 회선에서 연결, 집 접근 제한, 폐기를 확인했다**(⑧절). 하지 않은 것은 집 PC 재부팅 뒤 자동 시작, 처리량, 장시간 유지, 이동통신망에서 WireGuard와 Agent를 거친 연결, 실제 노트북 클라이언트이다.
+`homevpn agent`(Home Agent)는 집 PC에서 승인된 클라이언트 하나의 터널을 받아 인터넷으로만 전달하고 NAT한다. 격리 실험망의 두 NAT 뒤에서 `make lab-agent`가 3회 합격했다(결과: [m2-home-results.md](m2-home-results.md)의 ②절). systemd 유닛, 설치·제거 스크립트, 설정 예시, 설치 문서([home-agent-install.md](home-agent-install.md))가 있다(PR #26). 클라이언트 쪽 `homevpn connect <집 이름> --path direct`와 함께 실험망에서 확인했다(`make lab-home`, `make lab-home-blocked`). **2026-12-23에 실제 집 PC에 설치하고, 임시 EC2와의 실제 회선에서 연결, 집 접근 제한, 폐기를 확인했다**(⑧절). 휴대폰 핫스팟의 Windows 노트북에서도 3회 연결했고, 집 PC 재부팅 뒤 자동 시작을 1회 확인했다(2026-12-23~24). 하지 않은 것은 처리량, 장시간 유지, 다른 통신사, 실제 Linux 노트북 클라이언트이다.
 
 ### 7.1 동작 **[실험망 실행 확인]**
 
@@ -844,7 +844,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 
 **실서버 제어 서버도 이 변경을 포함해야 Agent가 붙는다.** 이전 서버에서는 `GET /peers`가 404라 Agent가 확인 실패로 보고 연결하지 않으며, 유예가 지나면 BLOCKED가 된다. 이전 API는 그대로 지원하므로 기존 클라이언트에는 영향이 없다.
 
-### 7.7 실행, 상주, 설치 **[실제 집 PC 실행 확인. 재부팅, 제거, 되돌림 발동은 미확인]**
+### 7.7 실행, 상주, 설치 **[실제 집 PC 실행과 재부팅 1회 확인. 제거, 되돌림 발동은 미확인]**
 
 세부 명령과 확인 목록의 기준 문서는 [home-agent-install.md](home-agent-install.md)다. 이 절에는 흐름과 판단 기준만 둔다.
 
