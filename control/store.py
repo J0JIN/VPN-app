@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS offers (
     body TEXT NOT NULL,
     PRIMARY KEY (session_id, device)
 );
+CREATE TABLE IF NOT EXISTS relay_credentials (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    device TEXT NOT NULL,
+    username TEXT NOT NULL UNIQUE,
+    password TEXT NOT NULL,
+    PRIMARY KEY (session_id, device)
+);
 """
 
 SESSION_TTL = 600.0
@@ -171,10 +178,11 @@ class Store:
         self._transaction(approve)
 
     def _end_sessions(self, condition, names, now):
-        """활성 세션을 끝내고 후보를 지운다. condition은 이 파일의 고정 문자열이다."""
+        """활성 세션을 끝내고 후보와 중계 자격 증명을 지운다. condition은 이 파일의 고정 문자열이다."""
         self.db.execute(f"UPDATE sessions SET ended_at = ? WHERE ({condition}) AND ended_at IS NULL AND expires_at > ?",
                         (now, *names, now))
-        self.db.execute(f"DELETE FROM offers WHERE session_id IN (SELECT id FROM sessions WHERE {condition})", names)
+        for table in ("offers", "relay_credentials"):
+            self.db.execute(f"DELETE FROM {table} WHERE session_id IN (SELECT id FROM sessions WHERE {condition})", names)
 
     def revoke_pair(self, client, home):
         """취소 시각을 돌려준다. 기기는 그대로 두고 이 쌍의 승인, 활성 세션, 후보만 없앤다."""
@@ -267,6 +275,9 @@ class Store:
                             (now,))
             row = self._active_session(client, home, now)
             if row is None:
+                # 쌍의 중계 권한은 마지막 세션에만 있다. 만료만 된 세션의 것은 새 세션이 생길 때까지 둔다(맺은 중계가 쓴다).
+                self.db.execute("DELETE FROM relay_credentials WHERE session_id IN "
+                                "(SELECT id FROM sessions WHERE client = ? AND home = ?)", (client, home))
                 row = (secrets.token_urlsafe(24), now + self.session_ttl)
                 self.db.execute("INSERT INTO sessions (id, client, home, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
                                 (row[0], client, home, now, row[1]))
@@ -308,6 +319,33 @@ class Store:
                                   (session_id, peer)).fetchone()
             return row and row[0]
         return self._transaction(get)
+
+    def relay_credentials(self, device, session_id):
+        """이 세션에서 이 기기가 쓸 중계(TURN) 자격 증명. 같은 세션에서 다시 부르면 같은 값을 돌려준다."""
+        def get_or_create():
+            self._approved_pair(device, self._member_session(device, session_id))
+            self.db.execute("INSERT OR IGNORE INTO relay_credentials (session_id, device, username, password) "
+                            "VALUES (?, ?, ?, ?)",
+                            (session_id, device, secrets.token_urlsafe(12), secrets.token_urlsafe(24)))
+            row = self.db.execute("SELECT username, password, expires_at FROM relay_credentials JOIN sessions "
+                                  "ON sessions.id = session_id WHERE session_id = ? AND device = ?",
+                                  (session_id, device)).fetchone()
+            return dict(zip(("username", "password", "expires_at"), row))
+        return self._transaction(get_or_create)
+
+    def relay_grants(self):
+        """지금 중계해도 되는 세션과 그 구성원의 자격 증명. 두 기기가 살아 있고 쌍이 승인된 것만이다."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT sessions.id, expires_at, device, username, password FROM relay_credentials "
+                "JOIN sessions ON sessions.id = session_id JOIN pairs USING (client, home) "
+                "WHERE ended_at IS NULL AND NOT EXISTS (SELECT 1 FROM devices "
+                "WHERE name IN (client, home) AND revoked_at IS NOT NULL) ORDER BY session_id, device").fetchall()
+        grants = {}
+        for session_id, expires_at, device, username, password in rows:
+            grant = grants.setdefault(session_id, {"expires_at": expires_at, "members": []})
+            grant["members"].append({"device": device, "username": username, "password": password})
+        return list(grants.values())
 
     def stats(self):
         with self.lock:

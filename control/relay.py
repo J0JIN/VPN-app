@@ -1,0 +1,39 @@
+"""중계 서버에 넘기는 권한 목록. 제어 서버가 주기적으로 쓰고, 중계 서버는 이 파일만 읽는다(DB와 서버 키는 읽지 못한다).
+
+  {"written_at": epoch 초, "realm": ..., "grants": [{"expires_at": epoch 초, "members": [{"device", "username", "key"}]}]}
+
+- grants의 항목 하나가 세션 하나다. 같은 항목의 members끼리만 중계한다.
+- expires_at이 지나면 새 할당만 막는다. 맺은 할당은 항목이 목록에 있는 동안 유지한다(폐기, 쌍 취소, 새 세션이면 빠진다).
+- key는 TURN 장기 자격 증명의 키(RFC 8489 9.2.2)다. 비밀번호와 같은 힘을 가지므로 파일은 소유자와 그룹만 읽는다.
+"""
+import hashlib
+import json
+import os
+import tempfile
+
+REALM = "homevpn"
+WRITE_INTERVAL = 1.0
+
+
+def turn_key(username, password):
+    # MD5는 TURN 표준이 정한 값이다. 비밀번호가 무작위 192비트라 사전 대입이 되지 않는다.
+    return hashlib.md5(f"{username}:{REALM}:{password}".encode(), usedforsecurity=False).hexdigest()
+
+
+def write_grants(path, grants, now):
+    """임시 파일에 다 쓴 뒤 바꿔 치운다. 읽는 쪽은 이전 목록이나 새 목록만 본다."""
+    document = {"written_at": now, "realm": REALM, "grants": [
+        {"expires_at": grant["expires_at"], "members": [
+            {"device": member["device"], "username": member["username"],
+             "key": turn_key(member["username"], member["password"])} for member in grant["members"]]}
+        for grant in grants]}
+    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".grants-")  # 0600으로 만든다
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            json.dump(document, file)
+        # umask와 무관하게 그룹(중계 계정)만 더 읽는다. 그룹은 디렉터리의 setgid로 정한다.
+        os.chmod(temporary, 0o640)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise

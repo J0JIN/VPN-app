@@ -1,6 +1,7 @@
 """루프백에서 제어 서버를 띄워 TLS 기기 인증과 거부 경우를 확인한다(수용 시험 A07). openssl 명령이 필요하다."""
 import hashlib
 import http.client
+import io
 import os
 import shutil
 import socket
@@ -130,6 +131,28 @@ class ControlTlsTest(unittest.TestCase):
         other = self.client("other")
         self.assertRejected("not_session_member", other.get_offer, session)
         self.assertRejected("not_session_member", other.put_offer, session, OFFER)
+
+    def test_relay_unavailable_without_relay(self):
+        session = self.client("cli").open_session("home")["session"]
+        self.assertRejected("relay_unavailable", self.client("cli").request, "GET", f"/sessions/{session}/relay")
+
+    def test_relay_credentials_over_tls_and_logs_without_secrets(self):
+        self.server.relay = "203.0.113.1:3479"
+        try:
+            session = self.client("cli").open_session("home")["session"]
+            path = f"/sessions/{session}/relay"
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                answers = [self.client(name).request("GET", path) for name in ("cli", "home")]
+                self.assertRejected("not_session_member", self.client("other").request, "GET", path)
+                self.assertRejected("revoked_device", self.client("revoked").request, "GET", path)
+            self.assertEqual({(answer["server"], answer["realm"]) for answer in answers},
+                             {("203.0.113.1:3479", "homevpn")})
+            self.assertEqual(log.getvalue().count("op=relay_credentials"), 3)
+            for answer in answers:
+                self.assertNotIn(answer["username"], log.getvalue())
+                self.assertNotIn(answer["password"], log.getvalue())
+        finally:
+            self.server.relay = None
 
     def test_expired_session(self):
         session = self.client("cli").open_session("home")["session"]

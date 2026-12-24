@@ -39,6 +39,7 @@ CA 개인키가 유출되면 임의의 기기 인증서를 만들 수 있다. �
 | `POST /sessions {"peer"}` | 승인된 쌍이면 그 쌍의 활성 세션을 돌려주고, 없으면 새로 발급한다(기본 만료 600초). 응답: 세션 ID, 만료 시각, 상대 이름, **관리자가 등록한** 상대 WireGuard 공개키 | `pair_not_approved`(쌍 미승인, 상대 폐기, 같은 역할, 없는 상대) |
 | `PUT /sessions/<id>/offer` | 자기 후보(ufrag, pwd, candidates) 저장. 같은 기기가 다시 올리면 덮어쓴다 | `not_session_member`, `session_expired`, `bad_offer`, `bad_request`(본문 16KiB 초과 413) |
 | `GET /sessions/<id>/offer` | 상대 후보. 아직 없으면 `null` | `not_session_member`, `session_expired` |
+| `GET /sessions/<id>/relay` (M3, 2026-12-24에 더함) | 중계 서버 주소, realm, 이 세션에서 이 기기만 쓰는 이름과 비밀번호, 만료 시각. 같은 세션에서 다시 부르면 같은 값 | `not_session_member`, `session_expired`, `pair_not_approved`, 중계를 켜지 않은 서버면 503 `relay_unavailable` |
 | `GET /stats` | 발급·폐기로 끝남·만료 세션 수, 사유별 거부 수. 등록된 모든 기기가 읽을 수 있다(지시대로 "인증된 요청으로만". 사용자 한 명의 개인용이라 기기별로 나누지 않았다) | 인증되지 않은 기기 |
 
 - 모든 요청은 인증 뒤 기기별 빈도 제한(10초 창 100회, 넘으면 429 `rate_limited`)을 거친다.
@@ -60,6 +61,7 @@ pairs(client, home)                      -- 지금 승인된 쌍. 취소하면 �
 pair_history(id PK, client, home, approved_at, revoked_at)  -- 쌍의 승인·취소 이력(2026-12-23에 더함)
 sessions(id PK, client, home, created_at, expires_at, ended_at)
 offers(session_id, device, body)         -- 세션이 만료되거나 폐기되면 지운다
+relay_credentials(session_id, device, username, password)  -- 폐기, 쌍 취소, 같은 쌍의 새 세션이면 지운다(M3)
 ```
 
 - WireGuard 개인키는 서버에 없다. 서버가 가진 키는 CA 키와 서버 TLS 키뿐이다.
