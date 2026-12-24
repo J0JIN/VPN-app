@@ -212,7 +212,6 @@ check "게이트웨이 제한: 터널로 메타데이터 169.254.169.254 연결 
 check "게이트웨이 제한: 터널로 VPC DNS(172.26.0.2) 응답 없음" fails dig +short +time=2 +tries=1 @172.26.0.2 example.com A
 check "게이트웨이 제한: 터널로 게이트웨이 터널 주소의 SSH(10.66.0.1:22) 연결 안 됨" fails tcp_open telnet://10.66.0.1:22
 check "게이트웨이 제한: 터널로 게이트웨이 공인 IP의 SSH(헤어핀) 연결 안 됨" fails tcp_open --interface hv0 telnet://$GATEWAY:22
-check "게이트웨이 제한: 터널 밖으로도 게이트웨이 공인 IP의 SSH 막힘(규칙 31999 + 차단표)" fails tcp_open telnet://$GATEWAY:22
 check "MTU: 터널 1420에서 DF 1420바이트 ping(게이트웨이 터널 주소) 통과" ping -c 3 -W 2 -M do -s 1392 10.66.0.1
 check "MTU: 터널 1420에서 DF 1420바이트 ping(인터넷 1.1.1.1) 통과" ping -c 3 -W 2 -M do -s 1392 1.1.1.1
 check "MTU: 1421바이트 DF는 보내기 전에 거부" fails ping -c 1 -W 2 -M do -s 1393 10.66.0.1

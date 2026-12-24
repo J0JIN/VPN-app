@@ -36,13 +36,13 @@ connect_with() { # connect_with <클라이언트 실행 파일> <경로 인자..
   ip netns exec cli env HOMEVPN_CONFIG=$R/config.json "$binary" connect home "$@" 2>> $R/cli.log &
   connect_pid=$!
 }
-# 죽은 연결이 남긴 BLOCKED를 새 연결의 결과로 읽지 않는다: 연결됐거나 새 연결 프로세스가 끝났을 때만 결과로 본다.
 reach_server() { # 제어 서버, 중계 서버, 전달 확인 대상이 모두 같은 주소(서울 서버의 구성)
   cp $R/config.json $R/config.keep
   sed -i "s/\"reach_check\": \"$CHECK:80\"/\"reach_check\": \"$SERVER:$CONTROL_PORT\"/" $R/config.json
   check "시험 조건: 전달 확인 대상을 서버 주소로 바꿈" grep -q "\"reach_check\": \"$SERVER:$CONTROL_PORT\"" $R/config.json
 }
 reach_default() { cp $R/config.keep $R/config.json; }
+# 죽은 연결이 남긴 BLOCKED를 새 연결의 결과로 읽지 않는다: 연결됐거나 새 연결 프로세스가 끝났을 때만 결과로 본다.
 arrived() { status_is CONNECTED home || ! kill -0 $connect_pid; }
 connected_by() { # connected_by <설명> <direct|relay> <실행 파일> <경로 인자...>
   local label=$1 path=$2 start
@@ -157,7 +157,7 @@ check "relay, 직접 가능: 집이나 집 후보로 직접 나간 패킷 없음
 report_capture forced outside_relay
 leave "relay, 직접 가능"
 # 전달 확인 대상이 중계 서버와 같은 주소여도(문서의 권장값) 확인은 터널로 가야 한다. 역경로 검사가 strict일 때 본다.
-check "시험 조건: cli의 역경로 검사가 strict" test "$(in_cli sysctl -n net.ipv4.conf.eth0.rp_filter)" = 1
+check "시험 조건: cli의 역경로 검사가 strict" test "$(in_cli sysctl -n net.ipv4.conf.eth0.rp_filter)" = 1 -a "$(in_cli sysctl -n net.ipv4.conf.all.rp_filter)" != 2
 reach_server
 capture_start same_address
 connected_by "relay, 전달 확인 대상이 중계 서버와 같은 주소" relay "$BIN" --path relay
@@ -260,4 +260,4 @@ else
   note "HV_OLD가 없어 옛 판과의 조합은 하지 않음"
 fi
 check "로그에 TURN 비밀번호와 키 없음(비교한 값 $(wc -l < $R/secrets)개)" sh -c \
-  "test \$(wc -l < $R/secrets) -ge 12 && ! grep -aFq -f $R/secrets $R/cli.log $R/agent.log $R/relay.log $R/control.log $R/agent/status.json"
+  "test \$(wc -l < $R/secrets) -ge 12 || exit 1; grep -aFq -f $R/secrets $R/cli.log $R/agent.log $R/relay.log $R/control.log $R/agent/status.json; test \$? = 1"
