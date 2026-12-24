@@ -107,4 +107,8 @@ Add-Type -Namespace N -Name F -MemberDefinition @"
 [DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr s, uint a, IntPtr i, IntPtr x, out IntPtr e);
 [DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr e);
 [DllImport("fwpuclnt.dll")] public static extern uint FwpmTransactionBegin0(IntPtr e, uint f);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr e, ref Guid k);
 "@
+# 앞 시험이 중간에 멈췄으면 끊어 둔 경로가 남아 있다
+Send-Request udp-on
+Send-Request relay-on

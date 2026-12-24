@@ -181,12 +181,13 @@ fn connect_from_any(
                 waiting.push(stream);
                 continue;
             }
-            match stream.take_error()? {
-                Some(failure) => error = failure,
-                None => {
-                    stream.set_nonblocking(false)?;
-                    return Ok(stream);
-                }
+            let connected = stream
+                .take_error()
+                .and_then(|failure| failure.map_or(Ok(()), Err))
+                .and_then(|()| stream.set_nonblocking(false));
+            match connected {
+                Ok(()) => return Ok(stream),
+                Err(failure) => error = failure,
             }
         }
         pending = waiting;

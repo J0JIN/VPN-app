@@ -35,6 +35,8 @@ const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// 복구 시도 사이의 대기(초). 마지막 값을 되풀이한다.
+/// 한 번의 복구 시도와 대기가 연결 제한 시간보다 이만큼 넘게 걸리면 절전한 것으로 본다.
+const SLEPT: Duration = Duration::from_secs(60);
 const RECOVERY_DELAYS: [u64; 4] = [1, 2, 5, 10];
 
 /// WireGuard에 쓰는 출구 정보. 집 모드에서 WireGuard의 상대는 루프백의 어댑터다.
@@ -144,16 +146,18 @@ struct Tunnel {
     exit: Exit,
 }
 
-/// 자격 증명을 받아 중계 서버에 할당한다. 돌려주는 것은 중계 서버의 주소다.
+/// 자격 증명을 받아 중계 서버에 할당한다. 안쪽 값은 중계 서버의 주소나 중계를 쓰지 못하는 까닭이고,
+/// 바깥 오류는 차단표를 바꾸지 못한 것이다(auto라도 이 시도를 끝낸다).
 fn add_relay(
     home: &Home,
     control: &ControlClient,
     session: &str,
     link: &mut IceLink,
-) -> Result<SocketAddrV4, String> {
-    let credentials = control
-        .relay_credentials(session)
-        .map_err(|error| control::relay_refusal(&error))?;
+) -> Result<Result<SocketAddrV4, String>, String> {
+    let credentials = match control.relay_credentials(session) {
+        Ok(credentials) => credentials,
+        Err(error) => return Ok(Err(control::relay_refusal(&error))),
+    };
     if let Some(percent) = credentials.used_percent {
         crate::log(&format!("이번 달 중계 한도의 {percent}%를 씀"));
     }
@@ -162,8 +166,9 @@ fn add_relay(
         Destination::Udp(home.stun_server),
         Destination::Udp(credentials.server),
     ])?;
-    link.add_relay(&credentials, &signals::stopping)?;
-    Ok(credentials.server)
+    Ok(link
+        .add_relay(&credentials, &signals::stopping)
+        .map(|()| credentials.server))
 }
 
 /// 차단표, 후보 교환, ICE, WireGuard, 정책 라우팅, DNS까지. 검증은 어댑터가 도는 동안 한다.
@@ -210,7 +215,7 @@ fn establish(
     }
     let relay = match mode {
         PathMode::Direct => Err("--path direct".to_string()),
-        PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link),
+        PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link)?,
     };
     let exhausted = matches!(&relay, Err(error) if error == control::RELAY_QUOTA_EXHAUSTED);
     if let Some(recovery) = recovery.as_deref_mut() {
@@ -451,7 +456,7 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
         event: Event::VerificationFailed,
         error: format!("{error}: {PATH_CUT}"),
     };
-    let limit = Instant::now() + RECOVERY_LIMIT;
+    let mut limit = Instant::now() + RECOVERY_LIMIT;
     let mut recovery = Recovery {
         was_relayed: saved.path == Some(LinkPath::Relay),
         last_chance: false,
@@ -464,6 +469,7 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
     }
     crate::log(&format!("{name}: RECOVERING ({PATH_CUT})"));
     for attempt in 0.. {
+        let started = Instant::now();
         let timeout = Duration::from_secs(config.connect_timeout_seconds);
         let deadline = limit.min(Instant::now() + timeout);
         let error = match establish(config, home, mode, saved, deadline, Some(&mut recovery)) {
@@ -492,6 +498,10 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
                 return Outcome::Stopped;
             }
             std::thread::sleep(LOOP_WAIT.min(resume.saturating_duration_since(Instant::now())));
+        }
+        // Windows의 Instant는 절전한 시간도 센다. 한 번의 시도는 이렇게 길 수 없으므로 자다 깬 것이다. 5분을 새로 센다.
+        if started.elapsed() > timeout + SLEPT {
+            limit = Instant::now() + RECOVERY_LIMIT;
         }
         if Instant::now() >= limit {
             return blocked(format!("5분 안에 복구하지 못함({error})"));
@@ -597,6 +607,13 @@ pub fn connect(
     };
     saved.last_checked_unix = Some(crate::now_unix());
     crate::block(&mut saved, event, error)?;
+    // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널 허용이 사라진 지금은 다시 걸 수 있다.
+    #[cfg(windows)]
+    if !net::killswitch_present() {
+        if let Err(error) = net::restore_home_killswitch() {
+            crate::log(&format!("차단표 다시 걸기 실패: {error}"));
+        }
+    }
     crate::store(config, &saved)?;
     #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(holder::pid_path(config));

@@ -117,7 +117,28 @@ try {
     Stop-Capture hf-limit
     Reset-Connection '6'
 
+    '== 6-1. 복구 중 다른 프로그램이 차단 필터 하나를 지움'
+    Send-Request udp-on
+    Start-Home '6-1'
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovering '6-1'
+    $engine = [IntPtr]::Zero
+    [void][N.F]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+    $key = [Guid]'020139e2-3929-4d04-8da8-dbe574433c00'
+    $deleted = [N.F]::FwpmFilterDeleteByKey0($engine, [ref]$key)
+    [void][N.F]::FwpmEngineClose0($engine)
+    Check '6-1 차단 필터를 지움(시험이 유효함)' ($deleted -eq 0) "$deleted"
+    Send-Request udp-on
+    Start-Sleep 40
+    Check '6-1 경로가 돌아와도 차단표 없이 허용을 열지 않음' (-not $holder.HasExited -and "$(Get-OutsidePermits)" -eq '' -and (Get-ConnectLog) -match '차단표를 확인하지 못함') "$(Get-OutsidePermits)"
+    [void]$holder.WaitForExit(330000)
+    Show-Connect
+    Check-Failed '6-1' '차단표를 확인하지 못함'   # 끝나면서 차단표를 다시 건다
+    Reset-Connection '6-1'
+
     '== 7. 중계를 쓰다 한도 소진(직접은 막힌 채)'
+    Send-Request udp-off
     Send-Request relay-on
     Start-Home '7' relay
     Start-Capture hf-quota

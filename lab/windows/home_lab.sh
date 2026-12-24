@@ -1,5 +1,5 @@
 #!/bin/bash
-# Windows 집 출구 시험의 집 쪽. Linux PC의 격리된 네임스페이스 안에서 제어 서버, STUN, Home Agent를 띄우고
+# Windows 집 출구 시험의 집 쪽. Linux PC의 격리된 네임스페이스 안에서 제어 서버, STUN, 중계 서버, Home Agent를 띄우고
 # 유닉스 소켓(.lab/w/*.sock)으로만 밖과 잇는다. 호스트의 네트워크와 실제 Agent는 건드리지 않는다.
 # 개발 PC의 lab/windows/home_lab.py가 ssh로 실행하고, 그 ssh가 끊기면 네임스페이스와 함께 모두 끝난다.
 #
