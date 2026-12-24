@@ -34,6 +34,10 @@ const RATE_MBIT: u64 = 50;
 const TICK: Duration = Duration::from_millis(500);
 /// 목록이 이보다 오래 갱신되지 않으면 제어 서버가 멈춘 것으로 보고 모두 닫는다. Agent의 유예와 같다.
 const GRANTS_MAX_AGE: Duration = Duration::from_secs(60);
+/// 받을 것이 없어도 이 간격으로 깨어 TICK이 됐는지 본다.
+const WAKE: Duration = Duration::from_millis(100);
+/// 한도에 넣지 않는 양을 볼 수 있게 통계를 남기는 간격.
+const REPORT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const QUOTA_RETRY: Duration = Duration::from_secs(10);
 const LIFETIME: Duration = Duration::from_secs(600);
 const MAX_ALLOCATIONS: usize = 64;
@@ -85,9 +89,9 @@ fn decode_turn_key(text: &str) -> Option<Vec<u8>> {
 }
 
 /// 목록 전체가 맞을 때만 받는다. 오류에는 내용(키)을 넣지 않는다.
-fn parse_grants(text: &str) -> Result<(f64, HashMap<String, Member>), String> {
+fn parse_grants(text: &[u8]) -> Result<(f64, HashMap<String, Member>), String> {
     let document: Document =
-        serde_json::from_str(text).map_err(|error| format!("{:?} 오류", error.classify()))?;
+        serde_json::from_slice(text).map_err(|error| format!("{:?} 오류", error.classify()))?;
     if document.realm != REALM {
         return Err("realm이 다름".into());
     }
@@ -253,14 +257,15 @@ fn is_unsigned_response(data: &[u8]) -> bool {
 
 #[derive(Default, Debug)]
 struct Counters {
-    /// 넘긴 데이터그램과 그 내용의 바이트
+    /// 상대 할당에 건넨 데이터그램과 그 내용의 바이트. 상대가 아직 권한을 주지 않아 라이브러리가 버린 것도 들어 있다.
     relayed_packets: u64,
     relayed_bytes: u64,
     /// 전체 속도 제한으로 버림
     dropped_rate: u64,
     /// WireGuard도 STUN도 아니거나 상대 할당이 없어 버림
     dropped_data: u64,
-    /// 할당이 없는 곳과 주고받은 바이트. 한도에는 넣지 않는다. 넣으면 외부인이 한도를 소모시킬 수 있다.
+    /// 할당이 없는 곳에서 받은 것과 인증 전 응답의 바이트. 한도에는 넣지 않는다. 넣으면 아무나 한도를 소모시킬 수 있다.
+    /// 할당을 가진 기기의 IP와 포트를 속여 보낸 것은 구별하지 못해 한도에 들어간다.
     outside_received_bytes: u64,
     unsigned_reply_bytes: u64,
     dropped_replies: u64,
@@ -388,7 +393,7 @@ impl Relay {
 
     fn reload_grants(&mut self, now: Instant, unix: f64) {
         let mut error = None;
-        match fs::read_to_string(&self.settings.grants) {
+        match fs::read(&self.settings.grants) {
             Ok(text) => match parse_grants(&text) {
                 Ok((written_at, members)) => {
                     if self.written_at != Some(written_at) {
@@ -507,6 +512,7 @@ impl Relay {
                 if self.quota_open() {
                     Ok((username, device))
                 } else {
+                    // 한도 밖이라 이 답도 나가지 않는다(may_send). 기기는 제어 서버에서 이유를 안다.
                     Err(CODE_INSUFFICIENT_CAPACITY)
                 }
             }
@@ -668,7 +674,7 @@ pub fn run(arguments: &[&str]) -> Result<ExitCode, String> {
     let socket = UdpSocket::bind(listen)
         .map_err(|error| format!("relay: UDP {listen} 열기 실패: {error}"))?;
     socket
-        .set_read_timeout(Some(TICK))
+        .set_read_timeout(Some(WAKE))
         .map_err(|error| format!("relay: 소켓 설정 실패: {error}"))?;
     let unix = || crate::now_unix() as f64;
     let send = |outgoing: Outgoing| {
@@ -680,9 +686,16 @@ pub fn run(arguments: &[&str]) -> Result<ExitCode, String> {
     let mut relay = Relay::new(settings, Instant::now(), unix())?;
     log(&format!("relay: UDP {listen}에서 시작"));
     let mut next_tick = Instant::now() + TICK;
+    let mut next_report = Instant::now() + REPORT_INTERVAL;
     let mut buffer = [0u8; 65535];
     while !signals::stopping() {
-        match socket.recv_from(&mut buffer) {
+        let received = socket.recv_from(&mut buffer);
+        // 받은 것을 처리하기 전에 폐기부터 반영한다.
+        if Instant::now() >= next_tick {
+            send(relay.tick(Instant::now(), unix()));
+            next_tick = Instant::now() + TICK;
+        }
+        match received {
             Ok((length, from)) => {
                 send(relay.receive(Instant::now(), unix(), from, &buffer[..length]))
             }
@@ -700,13 +713,9 @@ pub fn run(arguments: &[&str]) -> Result<ExitCode, String> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        // 데이터가 계속 와도 폐기를 제때 반영한다.
-        if Instant::now() >= next_tick {
-            send(relay.tick(Instant::now(), unix()));
-            next_tick = Instant::now() + TICK;
-        }
-        if STATS_REQUESTED.swap(false, Ordering::Relaxed) {
+        if STATS_REQUESTED.swap(false, Ordering::Relaxed) || Instant::now() >= next_report {
             relay.report();
+            next_report = Instant::now() + REPORT_INTERVAL;
         }
     }
     relay.report();

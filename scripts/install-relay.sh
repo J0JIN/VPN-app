@@ -29,8 +29,10 @@ ADDRESS=${1:?서버 공인 IPv4가 필요하다}
 BINARY=${2:?homevpn 바이너리가 필요하다}
 # 무엇도 바꾸기 전에 확인한다.
 [ -f scripts/homevpn-relay.service ] && [ -f scripts/homevpn-control-relay.conf ] || { echo "저장소 사본의 최상위가 아님" >&2; exit 1; }
-[[ $ADDRESS =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "IPv4가 아님: $ADDRESS" >&2; exit 1; }
-[ -x "$BINARY" ] || { echo "실행할 수 없는 바이너리: $BINARY" >&2; exit 1; }
+python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$ADDRESS" 2> /dev/null || { echo "IPv4가 아님: $ADDRESS" >&2; exit 1; }
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+"$BINARY" relay init "$trial/usage.json" || { echo "이 서버에서 실행되지 않거나 relay가 없는 바이너리: $BINARY" >&2; exit 1; }
 grep -q relay-usage /opt/homevpn-control/control/server.py 2> /dev/null || { echo "제어 서버가 없거나 중계를 모르는 판: 먼저 scripts/install-control.sh" >&2; exit 1; }
 
 id $ACCOUNT > /dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $ACCOUNT
@@ -50,4 +52,7 @@ systemctl restart homevpn-control
 systemctl enable homevpn-relay
 systemctl restart homevpn-relay
 sleep 2  # 시작 직후 죽는 경우도 바로는 active로 보인다
-systemctl is-active homevpn-control homevpn-relay
+# is-active에 둘을 함께 주면 하나만 살아 있어도 성공이다.
+for unit in homevpn-control homevpn-relay; do
+  systemctl is-active $unit || { echo "시작 실패: journalctl -u $unit -n 50" >&2; exit 1; }
+done

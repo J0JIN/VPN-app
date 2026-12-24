@@ -123,9 +123,12 @@ def refused(action):
 
 
 def cut_after(ends, action):
-    """action 뒤 마지막으로 데이터가 도착한 때까지의 초. 20ms마다 보내고, 0.5초 동안 오지 않으면 끊긴 것으로 본다."""
+    """action을 시작한 때부터 마지막으로 데이터가 도착한 때까지의 초. 20ms마다 보내고, 0.5초 동안 오지 않으면 끊긴 것으로 본다."""
+    if exchange(ends, 20) != [20, 20]:
+        raise SystemExit("끊기 전에 중계가 되지 않음")
+    start = time.monotonic()
     action()
-    start = last = time.monotonic()
+    last = time.monotonic()
     while time.monotonic() - start < 10 and time.monotonic() - last < 0.5:
         for end in ends:
             end.send(WIREGUARD)
@@ -240,6 +243,21 @@ def many_devices_behind_one_nat(lab):
     check("한 NAT 뒤 기기 20대가 동시에 시작해도 모두 응답을 받음", not waiting and last < 5, f"{last}초")
 
 
+def unavailable(lab):
+    """중계 서버는 살아서 인증 전 요청에는 답하지만(401) 할당은 해 주지 않는다. 그 답도 한도 밖이라 기기에는 시간 초과로 보인다."""
+    reason = refused(lambda: lab.pair("cli", "home", 3480))
+    sock = udp("home")
+    probe = TurnClient(sock, {"server": f"{lab.args.server}:3480", "username": "", "realm": "", "password": ""})
+    kind = probe.exchange(message(ALLOCATE, [(TRANSPORT, bytes([17, 0, 0, 0]))]))[0]
+    return reason == "timeout" and kind & CLASS_MASK == CLASS_MASK and lab.relays[3480].poll() is None
+
+
+def excluded_bytes(lab):
+    """종료할 때 남긴 통계에서 한도에 넣지 않은 양."""
+    report = [line for line in lab.log(3480).splitlines() if "Counters" in line][-1]
+    return sum(int(re.search(rf"{name}: (\d+)", report).group(1)) for name in ("outside_received_bytes", "unsigned_reply_bytes"))
+
+
 def quota(lab):
     limit = 300_000
     lab.init_usage(3480)
@@ -250,18 +268,27 @@ def quota(lab):
         rounds += 1
     sent = lab.counter("small_out")[1]
     check("한도에서 멈춤", 0 < rounds < 100 and lab.recorded(3480)["exhausted"], lab.recorded(3480))
-    check("보낸 양이 한도 안", sent <= limit, f"{sent}/{limit}바이트")
     exchange(ends, 20)
     check("소진 뒤 나간 데이터 0", lab.counter("small_out")[1] == sent)
-    check("소진 뒤 새 할당 거부", refused(lambda: lab.pair("cli", "home", 3480)))
+    check("소진 뒤 새 할당 거부", unavailable(lab))
     for name, how in (("정상 종료", signal.SIGTERM), ("SIGKILL", signal.SIGKILL)):
         lab.stop(3480, how)
+        if how == signal.SIGTERM:
+            # 커널이 센 송수신 합에서 우리가 뺐다고 적은 양을 빼면 한도에 넣은 양이다. 한도를 넘겨 받은 마지막 하나까지만 봐준다.
+            counted = lab.counter("small_in")[1] + lab.counter("small_out")[1] - excluded_bytes(lab)
+            recorded = lab.recorded(3480)["used"]
+            check("송수신 합이 한도 안이고 기록보다 많지 않음", counted <= recorded <= limit + 200, f"{counted}/{recorded}/{limit}바이트")
         lab.start(3480, "--limit-bytes", str(limit))
-        check(f"{name} 뒤 재시작해도 거부", refused(lambda: lab.pair("cli", "home", 3480)))
+        check(f"{name} 뒤 재시작해도 거부", unavailable(lab))
     lab.stop(3480)
+    recorded, before = lab.recorded(3480)["used"], lab.counter("small_in")[1] + lab.counter("small_out")[1]
     lab.start(3480, "--limit-bytes", str(limit * 4))
-    check("한도를 올려 재시작하면 다시 중계", exchange(lab.pair("cli", "home", 3480), 20) == [20, 20])
+    ends = lab.pair("cli", "home", 3480)
+    check("한도를 올려 재시작하면 다시 중계", exchange(ends, 20) == [20, 20])
     lab.stop(3480)
+    counted = lab.counter("small_in")[1] + lab.counter("small_out")[1] - before - excluded_bytes(lab)
+    recorded = lab.recorded(3480)["used"] - recorded
+    check("정상 종료 뒤의 기록이 커널이 센 양과 같음", counted == recorded, f"{counted}/{recorded}바이트")
     with open(lab.usage[3480], "w") as file:
         json.dump({"month": "2026-01", "used": limit, "exhausted": True}, file)
     lab.start(3480, "--limit-bytes", str(limit))
@@ -274,7 +301,7 @@ def quota(lab):
             with open(lab.usage[3480], "w") as file:
                 file.write(text)
         lab.start(3480, "--limit-bytes", str(limit))
-        check(f"{name} 사용량 파일이면 거부", refused(lambda: lab.pair("cli", "home", 3480)))
+        check(f"{name} 사용량 파일이면 거부", unavailable(lab))
     lab.stop(3480)
 
 

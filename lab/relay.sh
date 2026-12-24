@@ -19,11 +19,16 @@ ip netns exec pub nft -f - <<'NFT'
 table inet hv_relay {
   counter elsewhere { }
   counter small_out { }
+  counter small_in { }
   chain output {
     type filter hook output priority 0;
     ip daddr != { 203.0.113.10, 203.0.113.20 } meta l4proto udp udp sport { 3479, 3480 } counter name elsewhere
     udp sport 49152-65535 counter name elsewhere
     udp sport 3480 counter name small_out
+  }
+  chain input {
+    type filter hook input priority 0;
+    udp dport 3480 counter name small_in
   }
 }
 NFT

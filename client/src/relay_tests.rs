@@ -387,7 +387,7 @@ fn unreadable_grants_block_at_once() {
         grant(START + 600.0, &["cli"]),
     ];
     let good = World::document(START, &World::pairs());
-    for text in [
+    let mut texts: Vec<Vec<u8>> = [
         String::new(),
         "{}".into(),
         good[..good.len() - 5].into(),
@@ -395,7 +395,11 @@ fn unreadable_grants_block_at_once() {
         good.replacen("\"key\":\"", "\"key\":\"zz", 1),
         World::document(START, &twice),
         World::document(START, &[grant(START, &["cli", "home", "other"])]),
-    ] {
+    ]
+    .map(String::into_bytes)
+    .into();
+    texts.push(vec![0xff, 0xfe, 0]); // UTF-8이 아님
+    for text in texts {
         let mut world = World::connected("corrupt", LIMIT_BYTES);
         fs::write(world.directory.join("grants.json"), &text).unwrap();
         world.advance(0.5, None);
@@ -495,6 +499,30 @@ fn flood_of_unsigned_requests_is_bounded_and_does_not_touch_relay_or_quota() {
     assert_eq!(relayed, 200, "맺은 중계는 영향이 없음");
     let after = world.relay.quota.as_ref().unwrap().used();
     assert_eq!(after - used, 200 * 2 * WIRE_SIZE, "폭주는 한도에 넣지 않음");
+}
+
+/// 저마다 다른 출발지의 폭주가 전체 상한을 계속 채워도, 맺은 중계는 nonce가 바뀌는 때(600초마다 438)를 넘겨 갱신된다.
+#[test]
+fn established_relay_refreshes_while_total_replies_are_used_up() {
+    let mut world = World::connected("starved", LIMIT_BYTES);
+    let mut transaction = 0u32;
+    for second in 0..1300u32 {
+        for _ in 0..60 {
+            transaction += 1;
+            let [_, a, b, c] = transaction.to_be_bytes();
+            let from = SocketAddr::from(([10, a, b, c], 5));
+            world
+                .relay
+                .receive(world.now, world.unix, from, &bare_allocate(transaction));
+        }
+        assert!(world.relay.replies.total.tokens < 11.0, "상한이 차지 않음");
+        world.advance(1.0, Some(&World::pairs()));
+        if second % 100 == 0 {
+            assert_eq!(world.exchange(), 2, "{second}초");
+        }
+    }
+    assert_eq!(world.exchange(), 2);
+    assert_eq!(world.relay.allocations.len(), 2);
 }
 
 #[test]

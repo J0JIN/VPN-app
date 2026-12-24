@@ -55,6 +55,14 @@ fn month_of(unix: u64) -> String {
     format!("{year:04}-{month:02}")
 }
 
+fn is_month(text: &str) -> bool {
+    text.len() == 7
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            4 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
 fn write(path: &Path, record: &Record) -> Result<(), String> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let text = serde_json::to_string(record).expect("사용량은 항상 JSON으로 바뀜");
@@ -84,6 +92,9 @@ impl Quota {
             fs::read_to_string(path).map_err(|error| format!("사용량 파일 읽기 실패: {error}"))?;
         let recorded: Record = serde_json::from_str(&text)
             .map_err(|error| format!("사용량 파일 해석 실패: {error}"))?;
+        if !is_month(&recorded.month) {
+            return Err("사용량 파일 해석 실패: 달 형식이 다름".into());
+        }
         let mut quota = Self {
             path: path.into(),
             limit,
@@ -132,6 +143,7 @@ impl Quota {
     }
 
     /// 이미 받은 것. 막을 수 없으므로 세기만 하고, 한도에 닿으면 소진으로 바꾼다.
+    /// 기록에 실패하면 이 데이터그램 하나는 세지 못한다. 부르는 쪽이 중계를 닫으므로 더 늘지 않는다.
     pub fn received(&mut self, bytes: u64) -> Result<(), String> {
         self.reserve(bytes)?;
         self.used += bytes;
@@ -334,6 +346,8 @@ mod tests {
             "{}",
             "[]",
             r#"{"month": "2026-12", "used": -1, "exhausted": false}"#,
+            r#"{"month": "", "used": 5, "exhausted": true}"#,
+            r#"{"month": "2026/11", "used": 5, "exhausted": true}"#,
         ] {
             fs::write(&file.0, text).unwrap();
             assert!(Quota::open(&file.0, 1000, DECEMBER).is_err(), "{text}");
