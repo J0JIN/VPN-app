@@ -220,7 +220,10 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     let current = match permits.take() {
         Some(current) => current,
         None => {
-            wfp::apply(&rules::base_rules())?;
+            // 복구 중 허용을 바꾸다 실패한 뒤에도 여기로 온다. 그때는 차단표가 걸려 있고, 터널 허용이 남아 있어 다시 걸 수도 없다.
+            if tunnel().is_none() {
+                wfp::apply(&rules::base_rules())?;
+            }
             wfp::HomePermits::open()?
         }
     };
@@ -273,6 +276,15 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
         adapter,
     });
     Ok(())
+}
+
+/// 피어를 지우고 다시 넣는다. 같은 피어라도 이전 핸드셰이크 기록이 사라져 새 핸드셰이크를 하게 된다(가상 머신에서 확인).
+pub fn set_peer(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
+    tunnel()
+        .as_ref()
+        .ok_or("터널 어댑터가 없음")?
+        .adapter
+        .configure(exit, private_key)
 }
 
 /// 터널 어댑터에 전체 IPv4 경로를 둔다. WireGuardNT가 게이트웨이로 가는 자기 패킷이 터널로 되돌아가지 않게 경로를 고르므로

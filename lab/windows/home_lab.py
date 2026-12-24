@@ -6,7 +6,7 @@
 개발 PC에서는 127.0.0.1에만 듣는다: TCP 8443(제어 서버, ssh -L), UDP 3478(STUN), UDP 40000(Home Agent로 가는 데이터),
 UDP 3479(집 중계 서버).
 게스트는 VirtualBox NAT의 10.0.2.2로 여기에 닿는다. 게스트가 결과 폴더의 request에 적은 명령을 실행하고 ack에 답한다:
-udp-off, udp-on, relay-off, relay-on, revoke.
+udp-off, udp-on, relay-off, relay-on, quota(중계 한도 소진. 되돌리지 못한다), revoke.
 """
 import os
 import pathlib
@@ -75,9 +75,11 @@ def remote(folder):
         background(pump, upstream, stream)
         pump(stream, upstream)
 
-    def revoke(stream):
-        stream.sendall(subprocess.run(os.environ["HV_REVOKE"].split(), capture_output=True).stdout)
-        stream.close()
+    def run(variable):
+        def handler(stream):
+            stream.sendall(subprocess.run(os.environ[variable].split(), capture_output=True).stdout)
+            stream.close()
+        return handler
 
     def udp(stream, target):  # target: 지금 보낼 곳. 아직 모르면 None
         sockets, lock = {}, threading.Lock()
@@ -100,7 +102,8 @@ def remote(folder):
 
     background(stun)
     background(listen, "control", control)
-    background(listen, "revoke", revoke)
+    background(listen, "revoke", run("HV_REVOKE"))
+    background(listen, "quota", run("HV_QUOTA"))
     background(listen, "turn", lambda stream: udp(stream, lambda: ("10.0.2.2", RELAY_PORT)))
     listen("udp", lambda stream: udp(stream, lambda: agent.get("address")))
 
@@ -115,7 +118,8 @@ def local(target, repository, share, results):
     for name in ("windows.csr", "windows.fingerprint", "windows.pub"):
         text = (results / name).read_text(encoding="utf-8-sig").replace("\r\n", "\n").strip() + "\n"
         subprocess.run(["ssh", target, f"cat > {work}/{name}"], input=text.encode(), check=True)
-    forwards = {8443: "control", 18443: "revoke", 18444: "udp", 18445: "turn"}
+    commands = {"revoke": 18443, "quota": 18446}
+    forwards = {8443: "control", **{port: name for name, port in commands.items()}, 18444: "udp", 18445: "turn"}
     arguments = [part for port, name in forwards.items() for part in ("-L", f"127.0.0.1:{port}:{work}/{name}.sock")]
     ssh = subprocess.Popen(["ssh", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", *arguments, target,
                             f"cd {repository} && bash lab/windows/home_lab.sh"], stdin=subprocess.PIPE)
@@ -190,9 +194,9 @@ def local(target, repository, share, results):
         if command in ("udp-off", "udp-on", "relay-off", "relay-on"):
             name, state = command.split("-")
             passing[name] = state == "on"
-        elif command == "revoke":
-            with socket.create_connection(("127.0.0.1", 18443)) as revoke:
-                assert revoke.recv(100), "폐기 실패"
+        elif command in commands:
+            with socket.create_connection(("127.0.0.1", commands[command])) as stream:
+                assert stream.recv(100), f"{command} 실패"
         else:
             sys.exit(f"모르는 명령: {command}")
         print(time.strftime("%H:%M:%S"), command, flush=True)

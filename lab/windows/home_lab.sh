@@ -48,11 +48,24 @@ mkdir $R/relay
 ip netns exec pub python3 -m control.server --dir $C --port 8443 --relay $SERVER:3479 \
   --relay-grants $R/relay/grants.json --relay-usage $R/relay/usage.json 2> "$W/control.log" &
 "$BIN" relay init $R/relay/usage.json
-ip netns exec pub "$BIN" relay --public $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json 2> "$W/turn.log" &
+cat > $R/turn.sh << EOF
+while :; do
+  "$BIN" relay --public $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json \$(cat $R/limit 2> /dev/null) 2>> "$W/turn.log" &
+  echo \$! > $R/turn.pid
+  wait
+done
+EOF
+cat > $R/quota.sh << EOF
+echo "--limit-bytes 1" > $R/limit  # 한 번이라도 썼으면 다시 뜰 때 소진으로 기록한다
+kill \$(cat $R/turn.pid)
+for i in \$(seq 50); do grep -q '"exhausted":true' $R/relay/usage.json && echo ok && break; sleep 0.1; done
+EOF
+: > "$W/turn.log"
+ip netns exec pub bash $R/turn.sh &
 ip netns exec pub python3 lab/exit_servers.py http 80 "$W/http.log" &
 ip netns exec pub python3 lab/exit_servers.py http 443 "$W/https.log" &
 ip netns exec pub python3 lab/exit_servers.py dns 1.1.1.1 example.com 192.0.2.80 "$W/dns.log" &
-ip netns exec pub env HV_REVOKE="python3 -m control.admin --dir $C revoke windows" python3 lab/windows/home_lab.py remote "$W" 2> "$W/relay.log" &
+ip netns exec pub env HV_REVOKE="python3 -m control.admin --dir $C revoke windows" HV_QUOTA="bash $R/quota.sh" python3 lab/windows/home_lab.py remote "$W" 2> "$W/relay.log" &
 for i in $(seq 50); do [ -S "$W/udp.sock" ] && grep -q op=listen "$W/control.log" && break; sleep 0.1; done
 cat > $R/agent.json << EOF
 {"peer": "windows", "peer_public_key": "$(cat "$W/windows.pub")", "peer_tunnel_address": "10.99.0.1",

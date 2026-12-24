@@ -1,0 +1,118 @@
+﻿# 집 출구 시험 6: 복구. 집 쪽을 다른 서브넷에 둔 것처럼 만들고(기본 경로로만 닿음) 주소 교체, 경로 전환, 복구 중 해제와 강제 종료, 5분 한도, 중계 한도 소진을 본다.
+# 마지막에 중계 한도를 다 쓴 상태로 남으므로, 다른 시험을 하려면 home_lab.py를 다시 띄운다.
+. '\\vboxsvr\hvshare\home-common.ps1'
+Remove-Item "$Results\hf-*.pcapng" -ErrorAction SilentlyContinue
+New-HomeConfig $HomeConfig
+Invoke-HomeVpn $HomeConfig disconnect
+$nic = (Get-NetIPAddress -IPAddress 10.0.2.15).InterfaceAlias
+function Set-Address([string]$Address) { # 10.0.2.2는 같은 링크가 아니라 10.0.2.3을 거치는 기본 경로로만 닿는다
+    Get-NetRoute -InterfaceAlias $nic -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false
+    netsh interface ipv4 set address name="$nic" static $Address 255.255.255.255 | Out-Null
+    New-NetRoute -InterfaceAlias $nic -DestinationPrefix 10.0.2.3/32 -NextHop 0.0.0.0 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+    New-NetRoute -InterfaceAlias $nic -DestinationPrefix 0.0.0.0/0 -NextHop 10.0.2.3 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+}
+function Start-Home([string]$Name, [string]$Path = 'direct') {
+    Start-Connect
+    Wait-Connect
+    Check "$Name CONNECTED, 경로 $Path" ($log -match "home: CONNECTED \(경로 $Path\)") "${seconds}초"
+}
+try {
+    Set-Address 10.0.2.15
+    while (-not (Get-NetIPAddress -IPAddress 10.0.2.15 -AddressState Preferred -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+    $before = Get-NetState
+
+    '== 1. 주소 교체'
+    Start-Home '1'
+    $route = Find-NetRoute -RemoteIPAddress 10.0.2.2 | Where-Object DestinationPrefix
+    Check '1 묶지 않으면 10.0.2.2는 터널로 감(시험이 유효함)' ($route.InterfaceAlias -eq 'HomeVPN') "$($route.InterfaceAlias) $($route.DestinationPrefix)"
+    Start-Capture hf-address
+    Start-Flood
+    Start-Cut
+    Set-Address 10.0.2.16
+    Check-Recovering '1'
+    Check-Recovered '1'
+    Stop-Flood '1'
+    Stop-Capture hf-address
+    Start-Cut
+    Set-Address 10.0.2.15
+    Check-Recovered '1 되돌린 뒤'
+
+    '== 2. 직접에서 중계로, 중계에서 직접으로'
+    Start-Capture hf-paths
+    Start-Flood
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovered '2 직접이 끊김' relay
+    Send-Request udp-on
+    Start-Cut
+    Send-Request relay-off
+    Check-Recovered '2 중계가 끊김' direct
+    Stop-Flood '2'
+    Stop-Capture hf-paths
+
+    '== 3. 둘 다 20초 끊김'
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovering '3'
+    Check-Blocked '3 복구 중 평문 막힘'
+    Start-Sleep 20
+    Send-Request udp-on
+    Check-Recovered '3'
+
+    '== 4. 복구 중 disconnect'
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovering '4'
+    Start-Sleep 3
+    Reset-Connection '4'
+    Send-Request udp-on
+
+    '== 5. 복구 중 강제 종료'
+    Start-Home '5'
+    Start-Capture hf-killed
+    Start-Flood
+    Start-Cut
+    Send-Request udp-off
+    Check-Recovering '5'
+    Stop-Process -Id $holder.Id -Force
+    Start-Sleep 2
+    Stop-Flood '5'
+    Check-Dead '5'
+    Stop-Capture hf-killed
+    Reset-Connection '5'
+    Send-Request udp-on
+
+    '== 6. 5분 안에 돌아오지 않음'
+    Start-Home '6'
+    Start-Capture hf-limit
+    Start-Flood
+    Start-Cut
+    Send-Request udp-off
+    [void]$holder.WaitForExit(360000)
+    $elapsed = [int]$cut.Elapsed.TotalSeconds
+    Stop-Flood '6'
+    Show-Connect
+    Check '6 5분 뒤 끝남' ($elapsed -gt 295 -and $elapsed -lt 330) "${elapsed}초"
+    Check-Failed '6' '5분 안에 복구하지 못함'
+    Stop-Capture hf-limit
+    Reset-Connection '6'
+
+    '== 7. 중계를 쓰다 한도 소진(직접은 막힌 채)'
+    Send-Request relay-on
+    Start-Home '7' relay
+    Start-Capture hf-quota
+    Send-Request quota
+    [void]$holder.WaitForExit(90000)
+    Show-Connect
+    Check-Failed '7' '이번 달 중계 한도를 다 씀'
+    Stop-Capture hf-quota
+    Reset-Connection '7'
+    Send-Request udp-on
+} finally {
+    if ($holder -and -not $holder.HasExited) { Invoke-HomeVpn $HomeConfig disconnect }
+    Get-NetRoute -InterfaceAlias $nic -DestinationPrefix 0.0.0.0/0, 10.0.2.3/32 -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false
+    netsh interface ipv4 set address name="$nic" dhcp | Out-Null
+    netsh interface ipv4 set dnsservers name="$nic" dhcp | Out-Null
+}
+"합계: 실패 $failed"
+exit $failed

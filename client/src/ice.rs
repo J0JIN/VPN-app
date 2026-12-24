@@ -91,7 +91,6 @@ pub struct IceLink {
     early_data: VecDeque<Vec<u8>>,
     failed: bool,
     /// 끊긴 것을 빨리 알아야 하는 쪽(복구하는 클라이언트)인지. Agent는 새 세션을 보고 떠나므로 기본값(30초)을 쓴다.
-    /// Windows는 아직 복구하지 않으므로 짧은 끊김에 연결을 끝내지 않게 기본값을 쓴다.
     recovers: bool,
     /// 지금까지 받은 응답 수와 그 수가 마지막으로 바뀐 때
     answered: (u64, Instant),
@@ -255,7 +254,7 @@ impl IceLink {
             selected_types: None,
             early_data: VecDeque::new(),
             failed: false,
-            recovers: outside_tunnel && cfg!(target_os = "linux"),
+            recovers: outside_tunnel,
             answered: (0, Instant::now()),
             mode,
             outward: outward.unwrap_or(0),

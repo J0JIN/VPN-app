@@ -6,9 +6,9 @@
 //! 차단표는 처음에 건다. 이 프로세스의 소켓만(Linux는 표시 FWMARK, Windows는 실행 파일로 구별) 바깥으로 나갈 수 있고,
 //! 나갈 곳은 단계마다 좁힌다: 제어 서버와 STUN → 그에 더해 중계 서버와 Home Agent가 알려 준 후보
 //! → ICE가 고른 상대 하나(중계면 중계 서버).
-//! Linux는 마지막 단계에도 제어 서버를 남긴다.
+//! 복구할 때 다시 부르는 제어 서버는 마지막 단계에도 남긴다.
 //!
-//! 이어졌던 경로가 끊기면(Linux) RECOVERING으로 바꾸고 같은 집으로 처음부터 다시 잇는다. 그동안 차단표, 터널 인터페이스,
+//! 이어졌던 경로가 끊기면 RECOVERING으로 바꾸고 같은 집으로 처음부터 다시 잇는다. 그동안 차단표, 터널 인터페이스,
 //! 터널 경로, DNS는 그대로라 일반 트래픽은 터널로만 향하고, 갈 곳이 없어 사라진다.
 
 use crate::config::{Config, Exit, Home};
@@ -293,14 +293,12 @@ fn establish(
     };
     let exit = tunnel_exit(home, adapter);
     let private_key = crate::read_private_key(&config.private_key_file)?;
-    if recovery.is_none() {
-        net::setup_tunnel(&exit, &private_key)?;
-        net::setup_routing(None)?;
-    }
-    #[cfg(target_os = "linux")]
     if recovery.is_some() {
         net::set_peer(&exit, &private_key)?;
     } else {
+        net::setup_tunnel(&exit, &private_key)?;
+        net::setup_routing(None)?;
+        #[cfg(target_os = "linux")]
         net::allow_replies(&net::host_addresses(&[INTERFACE])?)?;
     }
     let wireguard = SocketAddr::from((Ipv4Addr::LOCALHOST, net::tunnel_listen_port()?));
@@ -445,12 +443,7 @@ fn run_tunnel(
     Outcome::Failed { event, error }
 }
 
-/// Windows는 주소가 사라진 것을 아직 보지 않는다(ice.rs의 recovers).
-const PATH_CUT: &str = if cfg!(target_os = "linux") {
-    "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)"
-} else {
-    "경로 단절(ICE 동의 확인 실패)"
-};
+const PATH_CUT: &str = "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)";
 
 /// 끊긴 경로를 같은 집으로 다시 잇는다. 다른 출구는 시도하지 않고 --path도 처음 값을 지킨다.
 fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut Saved) -> Outcome {
@@ -574,8 +567,7 @@ pub fn connect(
             error: failure.error,
         },
     };
-    // Windows의 복구는 아직 없다(차단표 전환을 가상 머신에서 확인한 뒤 켠다).
-    while cfg!(target_os = "linux") && matches!(outcome, Outcome::Cut) {
+    while matches!(outcome, Outcome::Cut) {
         outcome = recover(config, name, home, mode, &mut saved);
     }
     let (event, error) = match outcome {

@@ -316,6 +316,11 @@ mod tests {
         let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
         assert!(host_addresses(&aliases).unwrap().is_empty());
         let unknown = Ipv4Addr::new(203, 0, 113, 1);
+        // ice.rs가 주소가 사라진 것을 이 종류로 알아본다.
+        assert_eq!(
+            UdpSocket::bind((unknown, 0)).unwrap_err().kind(),
+            ErrorKind::AddrNotAvailable
+        );
         assert!(keep_outside_tunnel(&bind_udp(Ipv4Addr::LOCALHOST).unwrap(), unknown).is_err());
     }
 }
