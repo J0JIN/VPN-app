@@ -194,12 +194,16 @@ fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), 
 #[cfg(target_os = "linux")]
 fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
-    // 이미 앱이 바꾼 내용은 원본으로 덮지 않는다. 되돌릴 수 없게 된다. 그 사이 다른 프로그램이 다시 썼으면 그것이 새 원본이다.
     let original_path = resolv_original_path(config);
-    if !original_path.exists() || !current.starts_with(plan::RESOLV_MARKER) {
+    if plan::is_new_original(&current, original_path.exists()) {
         write_durable(config, &original_path, &current)?;
     }
-    net::write_resolv_conf(&plan::resolv_conf(exit))
+    // 제자리에 쓰므로 도중에 멈추면 파일이 빈다. 같은 내용이면 쓰지 않는다.
+    let wanted = plan::resolv_conf(exit);
+    if current == wanted {
+        return Ok(());
+    }
+    net::write_resolv_conf(&wanted)
 }
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.

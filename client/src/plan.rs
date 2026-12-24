@@ -257,6 +257,13 @@ pub fn killswitch_ruleset_marked(destinations: &[String]) -> String {
 pub const RESOLV_MARKER: &str =
     "# homevpn이 만든 파일. homevpn disconnect가 원래 내용으로 되돌린다.\n";
 
+/// 지금의 resolv.conf를 해제할 때 되돌릴 원본으로 저장할지. 앱이 바꾼 내용이나 쓰다 만 빈 파일로 저장된 원본을 덮으면
+/// 되돌릴 수 없다. 그 밖에는 다른 프로그램이 다시 쓴 것이므로 새 원본이다.
+#[cfg(target_os = "linux")]
+pub fn is_new_original(current: &str, original_saved: bool) -> bool {
+    !original_saved || !(current.starts_with(RESOLV_MARKER) || current.trim().is_empty())
+}
+
 #[cfg(target_os = "linux")]
 pub fn resolv_conf(exit: &Exit) -> String {
     let mut text = String::from(RESOLV_MARKER);
@@ -421,5 +428,17 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(format_utc(1_798_243_199), "2026-12-25T23:59:59Z");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolv_original_is_replaced_only_by_another_program() {
+        assert!(is_new_original("nameserver 10.1.0.1\n", false));
+        assert!(is_new_original("nameserver 10.1.0.1\n", true));
+        assert!(!is_new_original("", true));
+        assert!(!is_new_original(
+            &format!("{RESOLV_MARKER}\nnameserver 1.1.1.1\n"),
+            true
+        ));
     }
 }

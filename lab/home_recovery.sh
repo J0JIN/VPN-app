@@ -88,6 +88,7 @@ gives_up() { # gives_up <설명> <기다릴 초> <오류 문구>: 연결 프로�
   wait_for $2 fails test -d /proc/$connect_pid
   note "$1: 끊은 뒤 끝나기까지 $(elapsed_since $cut_at)초, 오류: $(field $STATE_DIR/state.json 's["error"]')"
   if [ -d /proc/$connect_pid ]; then rc=running; else wait $connect_pid; rc=$?; fi
+  sleep 1  # 바로 끝난 경우에도 차단된 상태에서 평문을 시도할 시간을 준다
   watch_stop "$1"
   status_is BLOCKED home
   check "$1: BLOCKED(종료 코드 1), 출구 유지, 터널 내림, 오류에 '$3'" \
@@ -199,7 +200,12 @@ back_to_start "relay"
 
 # 연결된 채 바깥에서 차단표가 지워짐: 앱이 알려야 한다. 바깥 주소에 묶은 통신은 이때 터널 밖으로 나간다(알려진 한계).
 connected_by "차단표가 지워짐" direct "$BIN"
+watch_start
 ip netns exec cli nft delete table inet homevpn
+sleep 2
+kill -KILL $loop_pid $bound_pid; wait $loop_pid $bound_pid 2> /dev/null; capture_stop watch
+check "시험 조건: 차단표가 없으면 누수 카운터와 캡처가 누수를 잡음" test "$(counted passed)" -gt 0 -a -n "$(outside_recovery watch)"
+ip netns exec cli nft delete table inet lab_watch
 hv status --json > $R/status-last.json
 check "차단표가 지워짐: status가 보호되지 않음을 알림" sh -c "grep -q '\"killswitch_active\": false' $R/status-last.json && grep -q '보호되지 않음' $R/status-last.json"
 note "차단표가 지워짐: 일반 연결의 송신 IP $(egress), 바깥 주소에 묶은 연결의 종료 코드 $(in_cli curl -s -m 2 -o /dev/null --interface 10.1.0.2 http://$CHECK/; echo $?)"

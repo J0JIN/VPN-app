@@ -151,7 +151,7 @@ homevpn: 사용법: homevpn connect <출구 이름> [--path auto|direct|relay] |
 2. 차단표: nft `table inet homevpn`. 출력과 전달 모두 기본 차단. 허용은 루프백, `hv0`의 IPv4, WireGuard 소켓이 게이트웨이로 보내는 UDP뿐이다.
 3. 터널: 커널 WireGuard 인터페이스 `hv0`(fwmark 18518, keepalive 25초, 허용 대역 0.0.0.0/0).
 4. 정책 라우팅: 경로표 18518에 `default dev hv0`, 규칙 31999(게이트웨이로 가는 UDP는 main), 32000(main의 구체 경로 먼저), 32001(표시 없는 트래픽은 경로표 18518).
-5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 저장하고(이미 앱이 바꾼 내용은 원본으로 덮지 않는다), 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
+5. DNS: `/etc/resolv.conf` 원본을 `state_dir/resolv.conf.original`에 저장하고(앱이 바꾼 내용이나 빈 파일로는 저장된 원본을 덮지 않는다), 첫 줄에 앱 표시를 넣어 `dns`로 덮어쓴다.
 6. 검증: 핸드셰이크(피어 인증) → `tunnel_check_ip` ping → 확인 서버가 본 송신 IP가 `expected_egress_ip`와 같은지 → 전달 확인(`reach_check`). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다.
 
 성공했을 때 표준 오류(실험망에서 실제 관측):
@@ -210,7 +210,7 @@ homevpn: seoul: CONNECTED
 1. 차단표: 클라우드 출구와 같은 표(`inet homevpn`, 출력·전달 기본 차단)를 건다. 루프백과 `hv0`의 IPv4는 늘 허용한다. 바깥으로는 표시(fwmark 18518)를 단 이 프로세스의 소켓만, 아래 표의 곳으로만 나간다. 표시는 root만 달 수 있다.
 2. 후보 수집(STUN)과 후보 교환(제어 서버, `fresh` 세션). 제어 서버가 준 Home Agent 공개키가 설정의 `public_key`와 다르면 바로 멈춘다. 상대 후보는 0.5초(복구 중에는 1초) 간격으로 조회한다.
 3. ICE 연결성 검사로 직접 또는 중계 경로를 고른다.
-4. 터널(`hv0`), 정책 라우팅, DNS. 클라우드 출구와 다른 점: 규칙 31999는 상대 주소가 아니라 이 기기의 바깥 주소마다 `from <주소> table main protocol 86`이다. 복구할 때 이 규칙을 지금 주소로 다시 만들고 터널의 피어만 새로 넣는다.
+4. 터널(`hv0`), 정책 라우팅, DNS. 클라우드 출구와 다른 점: 규칙 31999는 상대 주소가 아니라 이 기기의 바깥 주소마다 `from <주소> table main protocol 86`이다. 복구할 때 이 규칙을 지금 주소로 다시 만들고 터널의 피어를 새로 넣는다. 그 사이 다른 프로그램이 `/etc/resolv.conf`를 다시 썼으면 그 내용을 새 원본으로 저장하고 앱의 DNS를 다시 쓴다.
 5. 검증: 핸드셰이크 → `tunnel_check_ip`(Agent 터널 주소) ping → 진단 포트(집 송신 IP) → 전달 확인(`reach_check`). 모두 `connect_timeout_seconds` 안에 통과해야 CONNECTED다. 집 공인 IP는 바뀌므로 기대값을 두지 않는다. 집 출구임은 Home Agent의 WireGuard 키로 확인한다.
 
 **단계마다 바깥으로 나갈 수 있는 것**(나머지는 차단표가 막는다):
@@ -331,7 +331,7 @@ homevpn: seoul: BLOCKED (게이트웨이 핸드셰이크 시간 초과(게이트
 | `Home Agent 핸드셰이크 시간 초과(피어 인증 실패 또는 경로 문제)` | 집 출구. Agent 설정의 `peer_public_key`가 이 기기의 공개키인지 |
 | `진단 포트 확인 실패: ...` | 집 출구. ① `tunnel_check_ip`, `diagnostic_port`가 Agent 설정과 같은지 ② Agent가 집 주소를 정하지 못했는지(응답 502: `확인 서버 응답 코드가 200이 아님: HTTP/1.0 502 ...`). 서로 다른 srflx가 둘(업링크 둘 등)일 때다. 집 PC의 `status.json`의 `home_address`가 비어 있는지 본다 |
 | `제어 서버 거부 403 ...` | 이 기기나 쌍이 폐기됐는지(`revoked_device`, `pair_not_approved`) |
-| `경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). RECOVERING이면 다시 잇는 중이다. BLOCKED면 앞에 붙은 까닭을 보고 다시 `connect` |
+| `경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)`, Windows는 `경로 단절(ICE 동의 확인 실패)` | 집 출구가 연결 뒤 끊김(폐기, Agent 종료, 회선 변경). RECOVERING이면 다시 잇는 중이다. BLOCKED면 앞에 붙은 까닭을 보고 다시 `connect` |
 | `5분 안에 복구하지 못함(...)` | 괄호 안이 마지막 시도의 실패다. 집 PC와 이 기기의 회선을 확인하고 다시 `connect` |
 | `연결 프로세스 없음(...)` | 집 출구의 연결 프로세스가 죽음. 다시 `connect`하거나 `disconnect` |
 | `연결 프로세스 중단(Ctrl+C)` | Ctrl+C로 끝냄. 해제가 아니다. `disconnect`로 해제 |
