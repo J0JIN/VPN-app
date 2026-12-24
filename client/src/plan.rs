@@ -34,6 +34,23 @@ pub enum Destination {
     UdpHosts(Vec<Ipv4Addr>),
 }
 
+/// 집 연결의 연결성 검사 동안 나갈 수 있는 곳. 단계별 허용 중 가장 많다.
+pub fn check_destinations(
+    control_server: SocketAddrV4,
+    stun_server: SocketAddrV4,
+    candidates: Vec<Ipv4Addr>,
+    relay: Option<SocketAddrV4>,
+    mode: PathMode,
+) -> Vec<Destination> {
+    let mut destinations = vec![Destination::Tcp(control_server)];
+    if mode != PathMode::Relay {
+        destinations.push(Destination::UdpHosts(candidates));
+        destinations.push(Destination::Udp(stun_server));
+    }
+    destinations.extend(relay.map(Destination::Udp));
+    destinations
+}
+
 /// `--path`. Auto는 직접을 먼저 시도하고 안 되면 중계한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathMode {

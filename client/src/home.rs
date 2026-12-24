@@ -176,8 +176,7 @@ fn establish(
     mut recovery: Option<&mut Recovery>,
 ) -> Result<Tunnel, Failure> {
     let control_server = Destination::Tcp(home.control_server);
-    let stun_server = Destination::Udp(home.stun_server);
-    net::apply_home_killswitch(&[control_server.clone(), stun_server.clone()])?;
+    net::apply_home_killswitch(&[control_server.clone(), Destination::Udp(home.stun_server)])?;
     crate::log("차단표 적용");
     // 처음 연결할 때는 아직 터널 경로가 없다. 복구할 때는 바깥 주소가 바뀌었을 수 있다.
     #[cfg(target_os = "linux")]
@@ -246,15 +245,13 @@ fn establish(
             OFFER_POLL_INTERVAL
         });
     };
-    let mut destinations = vec![control_server.clone()];
-    if mode != PathMode::Relay {
-        destinations.push(Destination::UdpHosts(candidate_addresses(&offer)));
-        destinations.push(stun_server);
-    }
-    if let Ok(server) = &relay {
-        destinations.push(Destination::Udp(*server));
-    }
-    net::apply_home_killswitch(&destinations)?;
+    net::apply_home_killswitch(&plan::check_destinations(
+        home.control_server,
+        home.stun_server,
+        candidate_addresses(&offer),
+        relay.as_ref().ok().copied(),
+        mode,
+    ))?;
     crate::log("후보 교환");
     link.start(&offer, true, &|_| true)?;
     link.connect(deadline, &signals::stopping)

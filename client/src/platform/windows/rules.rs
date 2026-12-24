@@ -12,8 +12,8 @@ pub const BLOCK_RULES: usize = 4;
 pub const BOOT_RULES: usize = 8;
 /// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
 pub const BOOT_KEY_START: usize = 32;
-/// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 셋이다.
-pub const HOME_KEYS: Range<usize> = 60..63;
+/// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 넷이다(plan::check_destinations).
+pub const HOME_KEYS: Range<usize> = 59..63;
 /// 터널 허용의 키 번호.
 pub const TUNNEL_KEY: usize = 63;
 
@@ -215,6 +215,7 @@ pub fn tunnel_rule(luid: u64) -> Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{check_destinations, PathMode};
 
     fn rules() -> Vec<Rule> {
         killswitch_rules("203.0.113.10:51820".parse().unwrap())
@@ -326,7 +327,6 @@ mod tests {
             Destination::UdpHosts(hosts.clone()),
             Destination::Udp(address),
         ]);
-        assert_eq!(rules.len(), HOME_KEYS.len());
         for rule in &rules {
             assert!(rule.permit);
             assert_eq!(rule.layer, Layer::ConnectV4);
@@ -338,6 +338,21 @@ mod tests {
         assert_eq!(rules[2].conditions[3], Condition::RemotePort(8443));
         // 쓸 수 있는 후보가 없으면 모든 주소로 열리는 대신 허용이 없다.
         assert!(home_rules(&[Destination::UdpHosts(Vec::new())]).is_empty());
+    }
+
+    /// 자리보다 많으면 연결이 늘 BLOCKED가 된다. 실제로 쓰는 함수의 결과로 본다.
+    #[test]
+    fn every_path_mode_fits_in_the_home_keys() {
+        let address: SocketAddrV4 = "203.0.113.10:8443".parse().unwrap();
+        let count = |mode, relay| {
+            let hosts = vec![Ipv4Addr::new(10, 2, 0, 1)];
+            home_rules(&check_destinations(address, address, hosts, relay, mode)).len()
+        };
+        let most = [PathMode::Auto, PathMode::Direct, PathMode::Relay]
+            .into_iter()
+            .flat_map(|mode| [count(mode, None), count(mode, Some(address))])
+            .max();
+        assert_eq!(most, Some(HOME_KEYS.len()));
     }
 
     #[test]
