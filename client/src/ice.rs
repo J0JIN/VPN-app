@@ -48,7 +48,7 @@ pub struct AdapterStats {
 
 /// WireGuard 메시지는 첫 바이트가 유형(1~4)이고 다음 세 바이트가 0이다. STUN의 첫 두 바이트(메시지 유형)와 겹치지 않는다.
 /// 매직 쿠키 자리(4~7번째 바이트)는 WireGuard 세션 인덱스라, 매직 쿠키만 보면 한 세션 전체를 STUN으로 잘못 볼 수 있다.
-fn is_wireguard(data: &[u8]) -> bool {
+pub fn is_wireguard(data: &[u8]) -> bool {
     data.len() >= 4 && (1..=4).contains(&data[0]) && data[1..4] == [0, 0, 0]
 }
 

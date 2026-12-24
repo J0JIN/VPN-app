@@ -1,0 +1,49 @@
+# 집 중계 서버(TURN). 설치는 scripts/install-relay.sh, 설명은 docs/porting-manual.md의 "중계 서버(M3)".
+# 터널 키, 제어 서버의 키와 DB는 읽지 못한다. 읽는 것은 권한 목록(/run/homevpn-relay/grants.json)뿐이다.
+[Unit]
+Description=HomeVPN relay (TURN between approved pairs)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=homevpn-relay
+Group=homevpn-relay
+EnvironmentFile=/etc/homevpn-relay.conf
+ExecStart=/opt/homevpn-relay/homevpn relay --public ${RELAY} --grants /run/homevpn-relay/grants.json --usage /var/lib/homevpn-relay/usage.json
+Restart=always
+RestartSec=2
+# 제어 서버가 그룹으로 사용량 파일을 읽는다(한도를 다 썼는지).
+StateDirectory=homevpn-relay
+StateDirectoryMode=0750
+UMask=0027
+# 메타데이터와 게이트웨이 터널 대역에는 보내지도 받지도 않는다.
+IPAddressDeny=169.254.0.0/16 10.66.0.0/24
+InaccessiblePaths=-/var/lib/homevpn-control -/etc/homevpn-gateway
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryMax=64M
+TasksMax=4
+
+[Install]
+WantedBy=multi-user.target

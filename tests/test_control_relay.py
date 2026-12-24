@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from control import server
-from control.relay import write_grants
+from control.relay import quota_exhausted, write_grants
 from control.store import Store
 
 GRANTS = [{"expires_at": 1060.0, "members": [{"device": "cli", "username": "user", "password": "secret-password"}]}]
@@ -100,6 +100,18 @@ class RelayGrantsTest(unittest.TestCase):
                 thread.join()
         self.assertEqual(log.getvalue().count("error=RuntimeError"), 1)  # 바뀔 때만 남긴다
         self.assertNotIn(credentials["password"], log.getvalue())
+
+    def test_quota_exhausted(self):
+        december = 1798000000.0  # 2026-12-23
+        for text, expected in (('{"month": "2026-12", "used": 5, "exhausted": true}', True),
+                               ('{"month": "2026-12", "used": 5, "exhausted": false}', False),
+                               ('{"month": "2026-11", "used": 5, "exhausted": true}', False),  # 지난달 기록
+                               ("", False), ("[]", False), ("{}", False)):
+            with self.subTest(text=text):
+                with open(self.path, "w") as file:
+                    file.write(text)
+                self.assertEqual(quota_exhausted(self.path, december), expected)
+        self.assertFalse(quota_exhausted(f"{self.path}.missing", december))
 
     def test_relay_address(self):
         self.assertEqual(server.relay_address("203.0.113.1:3479"), "203.0.113.1:3479")

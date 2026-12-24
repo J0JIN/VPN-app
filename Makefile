@@ -95,3 +95,9 @@ lab-revoke: .venv
 .PHONY: lab-real-home
 lab-real-home: .venv client/target/release/homevpn
 	@bash lab/lab.sh real-home
+
+# M3 집 중계 서버(homevpn relay): 제어 서버의 자격 증명으로 두 NAT 뒤의 기기가 중계로 주고받는다.
+# 대상 제한, 잘못된 패킷, 응답 제한, 한도, 쌍 취소와 폐기, 제어 서버 불통. 3회. TURN 클라이언트는 lab/turn_client.py(표준 라이브러리)다.
+.PHONY: lab-relay
+lab-relay: .venv client/target/release/homevpn
+	@for i in 1 2 3; do echo "== lab-relay $$i/3 =="; bash lab/lab.sh relay || exit 1; done

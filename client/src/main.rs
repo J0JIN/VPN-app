@@ -25,6 +25,10 @@ mod net;
 #[cfg(target_os = "linux")]
 mod peer;
 mod plan;
+#[cfg(target_os = "linux")]
+mod quota;
+#[cfg(target_os = "linux")]
+mod relay;
 #[cfg_attr(windows, path = "platform/windows/signals.rs")]
 mod signals;
 
@@ -486,6 +490,11 @@ fn main() -> ExitCode {
             // 설정, 개인키, 인증서를 읽어 보기만 한다(설치 스크립트가 서비스를 켜기 전에).
             #[cfg(target_os = "linux")]
             ["agent", "check"] => agent::check(),
+            // 서울 서버의 집 중계(TURN). 사용량 파일은 처음 설치할 때 init으로 만든다.
+            #[cfg(target_os = "linux")]
+            ["relay", "init", usage] => relay::init(usage),
+            #[cfg(target_os = "linux")]
+            ["relay", rest @ ..] => relay::run(rest),
             ["disconnect"] => disconnect(&load_config()?),
             ["status"] => status(&load_config()?, false),
             ["status", "--json"] => status(&load_config()?, true),

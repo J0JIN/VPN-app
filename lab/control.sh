@@ -23,7 +23,8 @@ done
 ip netns exec pub "$PY" -m control.admin --dir $C pair cli home > /dev/null
 RELAY_GRANTS=$R/relay/grants.json  # 중계 서버가 읽을 권한 목록
 mkdir -p $R/relay
-ip netns exec pub "$PY" -m control.server --dir $C --port $CONTROL_PORT --relay $SERVER:3479 --relay-grants $RELAY_GRANTS 2> $R/control.log &
+ip netns exec pub "$PY" -m control.server --dir $C --port $CONTROL_PORT --relay $SERVER:3479 --relay-grants $RELAY_GRANTS \
+  --relay-usage $R/relay/usage.json 2> $R/control.log &
 for i in $(seq 50); do  # 서버가 듣기 시작할 때까지
   grep -q 'op=listen' $R/control.log 2> /dev/null && break
   sleep 0.1

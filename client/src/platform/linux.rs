@@ -21,6 +21,10 @@ pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. 도중에 죽거나 전원이 나가도 이전 내용이나 새 내용 중 하나가 남는다.
 /// 디렉터리는 0700, 파일은 0600으로 만든다.
 pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    write_durable(directory, path, text, 0o600)
+}
+
+pub fn write_durable(directory: &Path, path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     fs::DirBuilder::new()
         .recursive(true)
@@ -30,7 +34,7 @@ pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&temporary)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;

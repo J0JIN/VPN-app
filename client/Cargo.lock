@@ -379,6 +379,7 @@ dependencies = [
  "rtc-ice",
  "rtc-shared",
  "rtc-stun",
+ "rtc-turn",
  "rustls",
  "sansio",
  "serde",
@@ -784,6 +785,20 @@ dependencies = [
  "rtc-shared",
  "sansio",
  "url",
+]
+
+[[package]]
+name = "rtc-turn"
+version = "0.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb8a5cf00277cd48c666d1907c0a7fff0b183916f93bddbc6b4e8b716d32f8ad"
+dependencies = [
+ "bytes",
+ "log",
+ "rtc-crypto",
+ "rtc-shared",
+ "rtc-stun",
+ "sansio",
 ]
 
 [[package]]
