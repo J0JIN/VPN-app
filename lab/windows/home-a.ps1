@@ -16,8 +16,8 @@ Check '1 CONNECTED' ($log -match 'home: CONNECTED')
 Stop-Capture ha-connecting
 Check-Connected '1'
 $permits = Get-OutsidePermits
-Check '1 바깥 허용은 고른 상대 하나' ("$permits" -eq 'home UDP' -and (Get-TunnelPermitCount) -eq 1 -and (Get-OwnFilterCount) -eq $FiltersHomeConnected) "$permits, 필터 $(Get-OwnFilterCount)"
-Start-Capture ha-connected   # 상대를 고른 뒤. 제어 서버, STUN, 고르지 않은 후보로 가면 누수다
+Check '1 바깥 허용은 제어 서버와 고른 상대' ("$permits" -eq 'home TCP home UDP' -and (Get-TunnelPermitCount) -eq 1 -and (Get-OwnFilterCount) -eq $FiltersHomeConnected) "$permits, 필터 $(Get-OwnFilterCount)"
+Start-Capture ha-connected   # 상대를 고른 뒤. 복구할 때만 부르는 제어 서버, 그리고 STUN, 고르지 않은 후보로 가면 누수다
 $plain = Test-Plain
 Check '1 HTTP, DNS, ping은 터널로 됨' ($plain.http -and $plain.dns -and $plain.ping) (Format-Plain $plain)
 Clear-DnsClientCache
@@ -90,7 +90,7 @@ Check '7 출구를 바꾸는 connect는 거부, 차단 유지' ($code -eq 2 -and
 Remove-Item "$Data\state\state.json"   # 상태 파일만 사라진 경우
 Start-Connect
 Wait-Connect
-Check '7 연결되고 게이트웨이 허용은 없음' ($log -match 'home: CONNECTED' -and "$(Get-OutsidePermits)" -eq 'home UDP') "$(Get-OutsidePermits)"
+Check '7 연결되고 게이트웨이 허용은 없음' ($log -match 'home: CONNECTED' -and "$(Get-OutsidePermits)" -eq 'home TCP home UDP') "$(Get-OutsidePermits)"
 Reset-Connection '7'
 "합계: 실패 $failed"
 exit $failed

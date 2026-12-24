@@ -270,12 +270,8 @@ fn establish(
         _ => return Err("선택된 경로가 요청과 맞지 않음".into()),
     };
     // 이제 나갈 곳은 선택된 상대(중계면 중계 서버) 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
-    // 연결 뒤에는 제어 서버를 부르지 않아 Windows에서는 그 허용도 뺀다.
-    let mut destinations = vec![Destination::Udp(remote)];
-    if cfg!(target_os = "linux") {
-        destinations.insert(0, control_server);
-    }
-    net::apply_home_killswitch(&destinations)?;
+    // 제어 서버는 복구할 때 다시 부르므로 남긴다.
+    net::apply_home_killswitch(&[control_server, Destination::Udp(remote)])?;
     crate::log(&format!(
         "ICE 연결: {} {} ↔ {} {}",
         pair[0].0, pair[0].1, pair[1].0, pair[1].1
@@ -353,7 +349,7 @@ fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4
     };
     crate::log(&format!("집 송신 IP(Agent 진단 포트): {home_ip}"));
     let target = exit.reach_check.expect("집 출구는 전달 확인 대상이 있음");
-    crate::check_forwarding(target, deadline, &cancelled)?;
+    crate::check_forwarding(target, exit.tunnel_address, deadline, &cancelled)?;
     crate::log("전달 확인");
     Ok(home_ip)
 }

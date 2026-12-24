@@ -3,7 +3,7 @@
 $HomeConfig = "$Data\home.json"
 $HomeAddress = '203.0.113.20'                # 집의 송신 IP. 실제 인터넷에는 없는 주소라 이 값이 보이면 집으로 나간 것이다
 $FiltersHomeBlocked = 18                     # 영구 14개와 부팅용 루프백 허용 4개
-$FiltersHomeConnected = 20                   # 고른 상대와 터널 허용이 더 있다
+$FiltersHomeConnected = 21                   # 제어 서버, 고른 상대, 터널 허용이 더 있다
 function New-HomeConfig([string]$Path, [hashtable]$Change = @{}) {
     New-Config $Path "$Data\private.key"
     $config = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
