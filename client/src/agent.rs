@@ -581,6 +581,7 @@ impl Attempt<'_> {
             false,
             false,
             PathMode::Auto,
+            &|| false,
         ) {
             Ok(link) => link,
             Err(error) => return (error, false),

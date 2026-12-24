@@ -231,7 +231,8 @@ fn flush_reply_rules() -> Result<(), String> {
 /// 출발지가 비어 있어 이 규칙에 맞지 않고 터널로 간다. 바깥 주소에 직접 묶은 소켓은 맞지만 표시가 없어 차단표가 막는다.
 pub fn allow_replies(addresses: &[Ipv4Addr]) -> Result<(), String> {
     flush_reply_rules()?;
-    for address in addresses {
+    // 같은 주소가 두 인터페이스에 있을 수 있다. 같은 규칙을 두 번 넣으면 커널이 거부한다.
+    for address in addresses.iter().collect::<std::collections::BTreeSet<_>>() {
         ip_rule(
             "add",
             &format!(
@@ -437,17 +438,21 @@ pub fn tcp_connect_outside_tunnel(
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            // 응답 없는 회선에서도 disconnect가 바로 듣게 나눠 기다린다.
+            if crate::signals::stopping() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let milliseconds = left.as_millis().min(i32::MAX as u128) as i32;
+            let milliseconds = left.as_millis().min(200) as i32;
             // SAFETY: poll_fd 하나짜리 배열이고 호출 동안 살아 있다.
             match unsafe { libc::poll(&mut poll_fd, 1, milliseconds) } {
-                0 => return Err(std::io::ErrorKind::TimedOut.into()),
+                0 if left.is_zero() => return Err(std::io::ErrorKind::TimedOut.into()),
+                0 => {}
                 count if count > 0 => break,
                 // 신호(SIGUSR1 등)에 깨면 남은 시간으로 다시 기다린다.
                 _ => {
                     let error = std::io::Error::last_os_error();
-                    if error.kind() != std::io::ErrorKind::Interrupted || crate::signals::stopping()
-                    {
+                    if error.kind() != std::io::ErrorKind::Interrupted {
                         return Err(error);
                     }
                 }

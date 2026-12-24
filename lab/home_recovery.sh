@@ -15,13 +15,15 @@ swap_nat() { ip -n nata addr del $1/24 dev wan; ip -n nata addr add $2/24 dev wa
 unpair() { ip netns exec pub "$PY" -m control.admin --dir $C unpair cli home > /dev/null; }
 pair() { ip netns exec pub "$PY" -m control.admin --dir $C pair cli home > /dev/null; }
 
-# 복구 내내 평문을 시도한다. 바깥 주소에 묶은 TCP(출발지 포트 5556)는 응답 규칙(from <주소>)에 맞아 바깥으로 향하므로 차단표가 막아야 한다.
-plaintext_loop() {
+# 복구 내내 평문을 시도한다. 바깥 주소에 묶은 TCP는 응답 규칙(from <주소>)에 맞아 바깥으로 향하므로 차단표가 막아야 한다.
+plaintext_loop() { while :; do attempt_traffic; done; } > /dev/null 2>&1
+bound_loop() { # 교체된 주소에도 바로 묶는다. 짧게 끊어 여러 번 시도한다.
   while :; do
-    attempt_traffic
-    in_cli curl -s -m 1 --interface 10.1.0.$address --local-port 5556 http://$SERVER:$CONTROL_PORT/
-    in_cli curl -s -m 1 --interface 10.1.0.$address http://$CHECK/
-    in_cli ping -c 1 -W 1 -I 10.1.0.$address $CHECK
+    for bound in $(ip -n cli -o -4 addr show dev eth0 | grep -o '10\.1\.0\.[0-9]*/' | tr -d /); do
+      in_cli curl -s -m 0.2 --interface $bound --local-port 5556 http://$SERVER:$CONTROL_PORT/
+      in_cli curl -s -m 0.2 --interface $bound http://$CHECK/
+    done
+    sleep 0.1
   done
 } > /dev/null 2>&1
 # 복구 중 허용: 앱이 제어 서버, STUN, 중계 서버, Home Agent 후보로 보내는 것뿐
@@ -29,10 +31,37 @@ outside_recovery() {
   grep -E ' 5556 ' $R/$1.capture
   grep -Ev "^(arp|ipv4 tcp 10\.1\.0\.[27] [0-9]+ $SERVER $CONTROL_PORT|ipv4 udp 10\.1\.0\.[27] [0-9]+ ($SERVER (3478|3479)|($HOME_IP|10\.2\.0\.2) [0-9]+))\$" $R/$1.capture
 }
-watch_start() { capture_start watch; plaintext_loop & loop_pid=$!; }
+# 앱의 차단표와 따로 센다. tried_N: 바깥 주소 10.1.0.N에 묶은 표시 없는 TCP 시도, passed: 차단표를 지나 바깥으로 나간 표시 없는 패킷.
+watch_start() {
+  capture_start watch
+  ip netns exec cli nft -f - <<'COUNT'
+table inet lab_watch {
+  counter tried_2 {}
+  counter tried_7 {}
+  counter passed {}
+  chain tried {
+    type filter hook output priority -300
+    oifname "eth0" ip saddr 10.1.0.2 tcp flags syn meta mark != 18518 counter name tried_2
+    oifname "eth0" ip saddr 10.1.0.7 tcp flags syn meta mark != 18518 counter name tried_7
+  }
+  chain passed {
+    type filter hook postrouting priority 300
+    oifname "eth0" meta mark != 18518 counter name passed
+  }
+}
+COUNT
+  plaintext_loop & loop_pid=$!
+  bound_loop & bound_pid=$!
+}
+counted() { ip netns exec cli nft list counter inet lab_watch $1 | grep -o 'packets [0-9]*' | cut -d' ' -f2; }
 watch_stop() { # watch_stop <설명>
-  kill -KILL $loop_pid; wait $loop_pid 2> /dev/null
+  kill -KILL $loop_pid $bound_pid; wait $loop_pid $bound_pid 2> /dev/null
   capture_stop watch
+  local tried passed
+  tried=$(counted tried_$address); passed=$(counted passed)
+  ip netns exec cli nft delete table inet lab_watch
+  note "$1: 지금 주소(10.1.0.$address)에 묶은 평문 시도 $tried개, 표시 없이 바깥으로 나간 패킷 $passed개"
+  check "$1: 지금 주소에 묶은 평문을 실제로 시도했고 모두 막힘" test "$tried" -gt 0 -a "$passed" = 0
   check "$1: 그동안 누수 없음" no_leak watch outside_recovery
   report_capture watch outside_recovery
 }
@@ -206,6 +235,33 @@ for wait in 1 6 13; do  # 후보 교환 중, 대기 중 등 서로 다른 때에
   wait $connect_pid; check "복구 ${wait}초째 해제: 연결 전과 같음" test $? = 0 -a -z "$(same_as_before after)"
   ip netns exec home env HOMEVPN_AGENT_CONFIG=$R/agent.json "$BIN" agent cleanup; start_agent; agent_ready
 done
+connected_by "바깥이 죽은 회선" direct "$BIN"
+for wait in 1 3 6; do  # STUN 대기, 제어 서버 연결 대기 등 서로 다른 때에 해제한다
+  saved_state CONNECTED || connected_by "바깥이 죽은 회선 $wait" direct "$BIN"
+  cut_at=$(date +%s.%N); block all
+  cut_noticed "바깥이 죽은 회선, ${wait}초째 해제"
+  sleep $wait
+  stop_at=$(date +%s.%N); hv disconnect; rc=$?; took=$(elapsed_since $stop_at)
+  wait $connect_pid; connect_rc=$?
+  unblock all
+  note "바깥이 죽은 회선, ${wait}초째 해제: ${took}초"
+  check "바깥이 죽은 회선, ${wait}초째 해제: 3초 안에 끝남, 강제 종료 없음, 연결 전과 같음" \
+    test $rc = 0 -a $connect_rc = 0 -a "$(echo "$took < 3" | bc)" = 1 -a -z "$(same_as_before after)"
+  agent_ready
+done
+
+# 회선이 바뀌며 네트워크 관리자가 DNS를 다시 씀
+cp /etc/resolv.conf $R/resolv.keep
+connected_by "DNS가 다시 쓰임" direct "$BIN"
+swap_with_dns() { swap_address 7; printf '# new line\nnameserver 10.1.0.1\n' > /etc/resolv.conf; }
+recovers "주소 교체와 DNS 다시 쓰임" direct swap_with_dns
+check "주소 교체와 DNS 다시 쓰임: 앱의 DNS로 이름 해석됨" test "$(resolve)" = $CHECK -a "$(grep -c '^# new line' /etc/resolv.conf)" = 0
+hv disconnect; wait $connect_pid
+check "주소 교체와 DNS 다시 쓰임: 해제하면 새 회선의 DNS로 돌아감" grep -q '^# new line' /etc/resolv.conf
+cat $R/resolv.keep > /etc/resolv.conf
+swap_address 2
+check "주소 교체와 DNS 다시 쓰임: 되돌리면 연결 전과 같음" test -z "$(same_as_before after)"
+
 connected_by "강제 종료 시험" direct "$BIN"
 watch_start; cut_at=$(date +%s.%N); kill_agent
 cut_noticed "복구 중 강제 종료"
@@ -222,7 +278,7 @@ connected_by "5분 시험" direct "$BIN"
 watch_start; cut_at=$(date +%s.%N); kill_agent
 cut_noticed "Agent가 돌아오지 않음"
 gives_up "Agent가 돌아오지 않음" 330 "5분 안에 복구하지 못함"
-check "Agent가 돌아오지 않음: 약 5분(290~325초)" test "$(echo "$(elapsed_since $cut_at) > 290 && $(elapsed_since $cut_at) < 330" | bc)" = 1
+check "Agent가 돌아오지 않음: 약 5분(290~330초)" test "$(echo "$(elapsed_since $cut_at) > 290 && $(elapsed_since $cut_at) < 330" | bc)" = 1
 "$PY" - $R/control.log > $R/rate <<'PY'
 import datetime, sys
 times = [datetime.datetime.fromisoformat(line.split()[0]) for line in open(sys.argv[1]) if " device=cli " in f" {line} " or "device=cli " in line]

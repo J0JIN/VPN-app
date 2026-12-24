@@ -23,9 +23,10 @@ table inet hv_relay { counter relay_in { }
 NFT
 relay_in() { ip netns exec pub nft -j list counter inet hv_relay relay_in | grep -o '"bytes": [0-9]*' | cut -d' ' -f2; }
 # nata에서 막는다: 집으로 가는 직접 UDP, 중계 서버로 가는 UDP. 제어 서버와 STUN은 닿는다.
-block() { # block <direct|direct_in|relay>
+block() { # block <direct|direct_in|relay|all>
   local match="ip daddr $HOME_IP meta l4proto udp"
   [ $1 = direct_in ] && match="ip saddr $HOME_IP meta l4proto udp"
+  [ $1 = all ] && match='iifname "lan"'
   [ $1 = relay ] && match="ip daddr $SERVER udp dport 3479"
   ip netns exec nata nft add table ip lab_block_$1
   ip netns exec nata nft add chain ip lab_block_$1 forward "{ type filter hook forward priority -10; $match drop; }"

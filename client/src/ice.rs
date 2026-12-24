@@ -77,7 +77,7 @@ enum Received {
 pub enum Ended {
     /// 멈춤 신호(SIGTERM, 폐기 등)를 받았다.
     Stopped,
-    /// ICE 동의 확인이 실패했다. 경로가 끊긴 것으로 본다.
+    /// 경로가 끊겼다: ICE 동의 확인 실패, 또는 클라이언트에서 응답이 오래 없거나 쓰던 주소가 사라짐.
     PathFailed,
 }
 
@@ -110,6 +110,7 @@ fn ice_error(context: &str) -> impl Fn(rtc_shared::error::Error) -> String + '_ 
 fn reflexive_address(
     socket: &UdpSocket,
     stun_server: SocketAddrV4,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<SocketAddr>, String> {
     let mut request = Message::new();
     request
@@ -120,6 +121,9 @@ fn reflexive_address(
         .map_err(|error| format!("STUN 요청 생성 실패: {error}"))?;
     let mut buffer = vec![0u8; 1500];
     for _ in 0..STUN_ATTEMPTS {
+        if cancelled() {
+            return Err("중단됨".into());
+        }
         // 경로가 없는 주소의 소켓은 srflx 없이 host 후보만 쓴다.
         if socket.send_to(&request.raw, stun_server).is_err() {
             return Ok(None);
@@ -160,6 +164,7 @@ impl IceLink {
         controlling: bool,
         outside_tunnel: bool,
         mode: PathMode,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let addresses = net::host_addresses(excluded_interfaces)?;
         if addresses.is_empty() {
@@ -199,7 +204,7 @@ impl IceLink {
             let local = socket
                 .local_addr()
                 .map_err(|error| format!("ICE 소켓 주소 확인 실패: {error}"))?;
-            let mapped = reflexive_address(&socket, stun_server)?;
+            let mapped = reflexive_address(&socket, stun_server, cancelled)?;
             if mapped.is_some() && outward.is_none() {
                 outward = Some(sockets.len());
             }

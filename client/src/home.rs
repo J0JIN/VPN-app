@@ -191,7 +191,14 @@ fn establish(
         &home.control_ca,
     )?
     .outside_tunnel();
-    let mut link = IceLink::gather(home.stun_server, &[INTERFACE], true, true, mode)?;
+    let mut link = IceLink::gather(
+        home.stun_server,
+        &[INTERFACE],
+        true,
+        true,
+        mode,
+        &signals::stopping,
+    )?;
     // 연결 시도마다 새 세션을 연다. 지난 시도의 후보를 받지 않고, Agent는 새 세션을 보고 이 시도에 붙는다.
     let session = control
         .open_session(&home.peer, true)
@@ -293,19 +300,24 @@ fn establish(
     };
     let exit = tunnel_exit(home, adapter);
     let private_key = crate::read_private_key(&config.private_key_file)?;
+    if recovery.is_none() {
+        net::setup_tunnel(&exit, &private_key)?;
+        net::setup_routing(None)?;
+    }
     #[cfg(target_os = "linux")]
     if recovery.is_some() {
         net::set_peer(&exit, &private_key)?;
     } else {
-        net::setup_tunnel(&exit, &private_key)?;
-        net::setup_routing(None)?;
         net::allow_replies(&net::host_addresses(&[INTERFACE])?)?;
-        crate::apply_dns(config, &exit)?;
     }
-    #[cfg(windows)]
-    net::setup_tunnel(&exit, &private_key)?;
     let wireguard = SocketAddr::from((Ipv4Addr::LOCALHOST, net::tunnel_listen_port()?));
-    crate::log("터널, 정책 라우팅, DNS 적용");
+    crate::log("터널과 정책 라우팅 적용");
+    #[cfg(target_os = "linux")]
+    {
+        // 복구할 때도 부른다. 회선이 바뀌면 네트워크 관리자가 새 회선의 DNS로 다시 썼을 수 있다.
+        crate::apply_dns(config, &exit)?;
+        crate::log("DNS 설정");
+    }
     Ok(Tunnel {
         link,
         loopback,
@@ -352,7 +364,7 @@ fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4
 enum Outcome {
     Stopped,
     /// 연결된 뒤 경로가 끊김
-    Cut(String),
+    Cut,
     Failed {
         event: Event,
         error: String,
@@ -432,7 +444,7 @@ fn run_tunnel(
     };
     let error = match (failure, store_error, ended) {
         (Some(error), _, _) | (_, Some(error), _) => error,
-        (_, _, Ok(Ended::PathFailed)) if connected => return Outcome::Cut(PATH_CUT.into()),
+        (_, _, Ok(Ended::PathFailed)) if connected => return Outcome::Cut,
         (_, _, Ok(Ended::PathFailed)) => PATH_CUT.into(),
         (_, _, Ok(Ended::Stopped)) => "어댑터 중단".into(),
         (_, _, Err(error)) => format!("어댑터 오류: {error}"),
@@ -440,20 +452,18 @@ fn run_tunnel(
     Outcome::Failed { event, error }
 }
 
-const PATH_CUT: &str = "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)";
+/// Windows는 주소가 사라진 것을 아직 보지 않는다(ice.rs의 recovers).
+const PATH_CUT: &str = if cfg!(target_os = "linux") {
+    "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)"
+} else {
+    "경로 단절(ICE 동의 확인 실패)"
+};
 
 /// 끊긴 경로를 같은 집으로 다시 잇는다. 다른 출구는 시도하지 않고 --path도 처음 값을 지킨다.
-fn recover(
-    config: &Config,
-    name: &str,
-    home: &Home,
-    mode: PathMode,
-    saved: &mut Saved,
-    cut: String,
-) -> Outcome {
+fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut Saved) -> Outcome {
     let blocked = |error: String| Outcome::Failed {
         event: Event::VerificationFailed,
-        error: format!("{error}: {cut}"),
+        error: format!("{error}: {PATH_CUT}"),
     };
     let limit = Instant::now() + RECOVERY_LIMIT;
     let mut recovery = Recovery {
@@ -462,18 +472,15 @@ fn recover(
     };
     saved.state =
         plan::transition(saved.state, Event::PathLost).expect("CONNECTED에서 경로가 끊김");
-    saved.error = Some(cut.clone());
+    saved.error = Some(PATH_CUT.into());
     if let Err(error) = crate::store(config, saved) {
         return blocked(error);
     }
-    crate::log(&format!("{name}: RECOVERING ({cut})"));
-    let mut delays = RECOVERY_DELAYS.iter();
-    let mut delay = RECOVERY_DELAYS[RECOVERY_DELAYS.len() - 1];
-    loop {
+    crate::log(&format!("{name}: RECOVERING ({PATH_CUT})"));
+    for attempt in 0.. {
         let timeout = Duration::from_secs(config.connect_timeout_seconds);
         let deadline = limit.min(Instant::now() + timeout);
-        let attempt = establish(config, home, mode, saved, deadline, Some(&mut recovery));
-        let error = match attempt {
+        let error = match establish(config, home, mode, saved, deadline, Some(&mut recovery)) {
             Ok(mut tunnel) => match run_tunnel(config, &mut tunnel, saved, name, deadline) {
                 Outcome::Failed {
                     event: Event::VerificationFailed,
@@ -489,10 +496,10 @@ fn recover(
             return blocked(control::RELAY_QUOTA_EXHAUSTED.into());
         }
         crate::log(&format!("{name}: 복구 시도 실패({error})"));
-        saved.error = Some(format!("{cut}. 복구 시도 실패: {error}"));
+        saved.error = Some(format!("{PATH_CUT}. 복구 시도 실패: {error}"));
         // 쓰지 못해도 복구는 계속한다. 상태는 이미 RECOVERING으로 남아 있다.
         let _ = crate::store(config, saved);
-        delay = delays.next().copied().unwrap_or(delay);
+        let delay = RECOVERY_DELAYS[attempt.min(RECOVERY_DELAYS.len() - 1)];
         let resume = limit.min(Instant::now() + Duration::from_secs(delay));
         while Instant::now() < resume {
             if signals::stopping() {
@@ -504,6 +511,7 @@ fn recover(
             return blocked(format!("5분 안에 복구하지 못함({error})"));
         }
     }
+    unreachable!("복구 반복은 안에서만 끝난다")
 }
 
 pub fn connect(
@@ -574,9 +582,8 @@ pub fn connect(
         },
     };
     // Windows의 복구는 아직 없다(차단표 전환을 가상 머신에서 확인한 뒤 켠다).
-    while cfg!(target_os = "linux") {
-        let Outcome::Cut(cut) = outcome else { break };
-        outcome = recover(config, name, home, mode, &mut saved, cut);
+    while cfg!(target_os = "linux") && matches!(outcome, Outcome::Cut) {
+        outcome = recover(config, name, home, mode, &mut saved);
     }
     let (event, error) = match outcome {
         // Ctrl+C: 사용자가 이 명령을 끝냈다. 해제가 아니므로 차단 상태로 남기고 알린다.
@@ -600,7 +607,7 @@ pub fn connect(
             net::remove_tunnel()?;
             return Ok(ExitCode::SUCCESS);
         }
-        Outcome::Cut(error) => (Event::CheckFailed, error),
+        Outcome::Cut => (Event::CheckFailed, PATH_CUT.to_string()),
         Outcome::Failed { event, error } => (event, error),
     };
     saved.last_checked_unix = Some(crate::now_unix());

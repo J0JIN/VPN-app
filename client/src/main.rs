@@ -194,9 +194,9 @@ fn apply(config: &Config, exit: &Exit, reach_check: SocketAddrV4) -> Result<(), 
 #[cfg(target_os = "linux")]
 fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
     let current = net::read_resolv_conf()?;
-    // 원본은 처음 한 번만 기록한다. 반복 호출 때 이미 바꾼 내용을 원본으로 덮으면 되돌릴 수 없다.
+    // 이미 앱이 바꾼 내용은 원본으로 덮지 않는다. 되돌릴 수 없게 된다. 그 사이 다른 프로그램이 다시 썼으면 그것이 새 원본이다.
     let original_path = resolv_original_path(config);
-    if !original_path.exists() {
+    if !original_path.exists() || !current.starts_with(plan::RESOLV_MARKER) {
         write_durable(config, &original_path, &current)?;
     }
     net::write_resolv_conf(&plan::resolv_conf(exit))
@@ -403,8 +403,8 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
         .as_ref()
         .and_then(|saved| config.exits.get(&saved.exit));
     let mut tunnel_dead = false;
-    if let Some(saved) = saved
-        .as_mut()
+    if let Some(checked) = saved
+        .as_ref()
         .filter(|saved| saved.state == State::Connected)
     {
         let alive = match exit {
@@ -413,16 +413,20 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
                     && (0..3).any(|_| net::ping(exit.tunnel_check_ip))
             }
             None => {
-                !connection_process_missing(config, &saved.exit)
-                    && config.homes.get(&saved.exit).is_some_and(home::alive)
+                !connection_process_missing(config, &checked.exit)
+                    && config.homes.get(&checked.exit).is_some_and(home::alive)
             }
         };
-        saved.last_checked_unix = Some(now_unix());
-        // 확인하는 동안 집 출구의 연결 프로세스가 상태를 바꿨으면(BLOCKED와 이유) 덮어쓰지 않는다.
-        if load_saved(config)?.is_some_and(|current| current.state == State::Connected) {
-            store(config, saved)?;
+        // 확인하는 동안 집 출구의 연결 프로세스가 상태나 경로를 바꿨으면 그것을 따른다.
+        saved = load_saved(config)?;
+        if let Some(current) = saved
+            .as_mut()
+            .filter(|current| current.state == State::Connected)
+        {
+            current.last_checked_unix = Some(now_unix());
+            store(config, current)?;
+            tunnel_dead = !alive;
         }
-        tunnel_dead = !alive;
     }
     // 연결 시도나 복구 중에 죽은 연결 프로세스. 상태 파일은 CONNECTING이나 RECOVERING으로 남아 있다.
     if let Some(saved) = saved.as_mut().filter(|saved| {

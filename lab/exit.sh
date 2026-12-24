@@ -340,6 +340,7 @@ EOF
   check "손 복구 전: CONNECTED" status_is CONNECTED seoul
   in_cli sh -c "
     ip -4 rule del pref 31999 to $GW table main
+    ip -4 rule flush pref 31999 table main protocol 86
     ip -4 rule del pref 32000 table main suppress_prefixlength 0
     ip -4 rule del pref 32001 not fwmark 18518 table 18518
     ip link del hv0
