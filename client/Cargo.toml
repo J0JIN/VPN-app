@@ -22,6 +22,8 @@ sansio = "1.0.1"
 # Linux 시스템 적용(platform/linux.rs)과 Home Agent(agent, peer)에만 쓴다.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# 집 중계 서버(relay). 서버 모듈은 이 버전에 처음 들어왔다. 올릴 때는 relay.rs의 시험을 다시 본다.
+rtc-turn = "=0.21.4"
 wireguard-uapi = "3.0.1"
 
 [target.'cfg(windows)'.dependencies]

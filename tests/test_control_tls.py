@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import io
+import json
 import os
 import shutil
 import socket
@@ -153,6 +154,18 @@ class ControlTlsTest(unittest.TestCase):
                 self.assertNotIn(answer["password"], log.getvalue())
         finally:
             self.server.relay = None
+
+    def test_relay_quota_exhausted(self):
+        path = f"{self.dir}/usage.json"
+        with open(path, "w") as file:
+            json.dump({"month": time.strftime("%Y-%m", time.gmtime(self.now[0])), "used": 1, "exhausted": True}, file)
+        self.server.relay, self.server.relay_usage = "203.0.113.1:3479", path
+        try:
+            client = self.client("cli")
+            session = client.open_session("home")["session"]
+            self.assertRejected("relay_quota_exhausted", client.request, "GET", f"/sessions/{session}/relay")
+        finally:
+            self.server.relay = self.server.relay_usage = None
 
     def test_expired_session(self):
         session = self.client("cli").open_session("home")["session"]

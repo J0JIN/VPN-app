@@ -22,7 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from control.relay import REALM, WRITE_INTERVAL, write_grants
+from control.relay import REALM, WRITE_INTERVAL, quota_exhausted, write_grants
 from control.store import Rejected, RateLimiter, Store
 
 MAX_BODY = 16 * 1024
@@ -110,6 +110,8 @@ class Handler(BaseHTTPRequestHandler):
                 operation, session_id = "relay_credentials", relay_match.group(1)
                 if self.server.relay is None:
                     raise Rejected("relay_unavailable", 503)
+                if self.server.relay_usage and quota_exhausted(self.server.relay_usage, store.clock()):
+                    raise Rejected("relay_quota_exhausted", 503)
                 result = {"server": self.server.relay, "realm": REALM,
                           **store.relay_credentials(device, session_id)}
             elif method == "GET" and self.path == "/stats":
@@ -142,9 +144,11 @@ class Handler(BaseHTTPRequestHandler):
 class ControlServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, context, limiter=None, max_connections=MAX_CONNECTIONS, relay=None):
+    def __init__(self, address, store, context, limiter=None, max_connections=MAX_CONNECTIONS, relay=None,
+                 relay_usage=None):
         super().__init__(address, Handler)
         self.relay = relay  # 기기에 알려 줄 중계 서버의 "IPv4:포트"
+        self.relay_usage = relay_usage  # 중계 서버의 사용량 파일
         self.store, self.context = store, context
         self.limiter = limiter or RateLimiter()
         # 인증 전 연결은 빈도 제한이 듣지 않으므로 동시 연결 수로 스레드 수를 묶는다
@@ -242,12 +246,14 @@ def main():
     parser.add_argument("--session-ttl", type=float, default=600.0)
     parser.add_argument("--relay", type=relay_address, help="기기에 알려 줄 중계 서버의 공인 IPv4:포트")
     parser.add_argument("--relay-grants", help="중계 서버가 읽을 권한 목록 파일. --relay와 함께 쓴다")
+    parser.add_argument("--relay-usage", help="중계 서버의 사용량 파일. 이번 달 한도를 다 썼으면 자격 증명 대신 그 사실을 알린다")
     args = parser.parse_args()
     if bool(args.relay) != bool(args.relay_grants):
         parser.error("--relay와 --relay-grants는 함께 써야 한다")
     store = Store(f"{args.dir}/control.db", session_ttl=args.session_ttl)
     context = tls_context(f"{args.dir}/server.pem", f"{args.dir}/server.key", f"{args.dir}/ca.pem")
-    server = ControlServer((args.listen, args.port), store, context, relay=args.relay)
+    server = ControlServer((args.listen, args.port), store, context, relay=args.relay,
+                           relay_usage=args.relay_usage)
     if args.relay_grants:
         threading.Thread(target=publish_grants, args=(store, args.relay_grants, threading.Event()), daemon=True).start()
     log(op="listen", port=args.port)

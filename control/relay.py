@@ -9,6 +9,7 @@
 import hashlib
 import json
 import os
+import time
 
 REALM = "homevpn"
 WRITE_INTERVAL = 1.0
@@ -17,6 +18,16 @@ WRITE_INTERVAL = 1.0
 def turn_key(username, password):
     # MD5는 TURN 표준이 정한 값이다. 비밀번호가 무작위 192비트라 사전 대입이 되지 않는다.
     return hashlib.md5(f"{username}:{REALM}:{password}".encode(), usedforsecurity=False).hexdigest()
+
+
+def quota_exhausted(path, now):
+    """중계 서버의 사용량 파일(client/src/quota.rs)을 보고 이번 달 한도를 다 썼는지. 읽지 못하면 거짓이다: 막는 일은 중계 서버가 한다."""
+    try:
+        with open(path) as file:
+            usage = json.load(file)
+        return usage["exhausted"] is True and usage["month"] == time.strftime("%Y-%m", time.gmtime(now))
+    except (OSError, ValueError, LookupError, TypeError):
+        return False
 
 
 def write_grants(path, grants, now):
