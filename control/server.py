@@ -35,8 +35,11 @@ PEER_PATH = re.compile(r"^/peers/([A-Za-z0-9_.-]{1,64})$")
 
 
 def log(**fields):
-    print(time.strftime("%Y-%m-%dT%H:%M:%S"), " ".join(f"{key}={value}" for key, value in fields.items()),
-          file=sys.stderr, flush=True)
+    try:
+        print(time.strftime("%Y-%m-%dT%H:%M:%S"), " ".join(f"{key}={value}" for key, value in fields.items()),
+              file=sys.stderr, flush=True)
+    except OSError:  # 로그를 쓸 수 없어도(디스크가 참) 요청 처리와 권한 목록 쓰기는 계속한다
+        pass
 
 
 class Handler(BaseHTTPRequestHandler):

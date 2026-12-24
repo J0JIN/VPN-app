@@ -43,6 +43,33 @@ class RelayGrantsTest(unittest.TestCase):
         self.assertEqual(self.read()["written_at"], 1000.0)
         self.assertEqual(os.listdir(self.directory), ["grants.json"])
 
+    def test_leftover_temporary_file_is_reused(self):
+        with open(f"{self.path}.tmp", "w") as file:
+            file.write("x" * 10000)  # 쓰는 중 강제 종료된 흔적
+        write_grants(self.path, GRANTS, 1000.0)
+        self.assertEqual(self.read()["written_at"], 1000.0)
+        self.assertEqual(os.listdir(self.directory), ["grants.json"])
+
+    def test_publisher_survives_when_neither_list_nor_log_can_be_written(self):
+        failed, stop = threading.Event(), threading.Event()
+
+        def full(*args):
+            failed.set()
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(server, "WRITE_INTERVAL", 0.01), mock.patch("sys.stderr") as log:
+            log.write.side_effect = full
+            with mock.patch.object(server, "write_grants", side_effect=full):
+                thread = threading.Thread(target=server.publish_grants, args=(Store(":memory:"), self.path, stop))
+                thread.start()
+                self.assertTrue(failed.wait(5))
+                time.sleep(0.05)
+            deadline = time.monotonic() + 5
+            while not os.path.exists(self.path) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            stop.set()
+            thread.join()
+        self.assertEqual(self.read()["grants"], [])
+
     def test_publisher_follows_revocation_and_recovers_from_errors(self):
         store = Store(":memory:")
         store.approve_device("cli", "client", "aa", "A" * 43 + "=")
@@ -71,7 +98,7 @@ class RelayGrantsTest(unittest.TestCase):
             finally:
                 stop.set()
                 thread.join()
-        self.assertEqual(len(log.getvalue().splitlines()), 2)  # 바뀔 때만 남긴다
+        self.assertEqual(log.getvalue().count("error=RuntimeError"), 1)  # 바뀔 때만 남긴다
         self.assertNotIn(credentials["password"], log.getvalue())
 
     def test_relay_address(self):

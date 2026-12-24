@@ -127,6 +127,7 @@ class Store:
         # ponytail: 전역 잠금. 동시 요청이 많아지면 스레드별 연결과 WAL로 바꾼다.
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA secure_delete = ON")  # 지운 중계 비밀번호를 DB 파일에도 남기지 않는다
         self.lock = threading.RLock()
         self._transaction(self._create_tables)
         self.clock, self.session_ttl = clock, session_ttl

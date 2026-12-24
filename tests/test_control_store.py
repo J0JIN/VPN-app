@@ -1,6 +1,7 @@
 import concurrent.futures
 import contextlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -104,6 +105,32 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(self.store.relay_grants()), 1)
         self.store.open_session("cli", "home", fresh=True)
         self.assertEqual(self.store.relay_grants(), [])
+
+    def test_relay_grants_check_approval_even_if_credentials_remain(self):
+        for statement in ("DELETE FROM pairs", "UPDATE devices SET revoked_at = 1 WHERE name = 'home'",
+                          "UPDATE sessions SET ended_at = 1"):
+            with self.subTest(statement=statement):
+                self.setUp()
+                self.store.relay_credentials("cli", self.store.open_session("cli", "home")["session"])
+                self.assertEqual(len(self.store.relay_grants()), 1)
+                self.store.db.execute(statement)
+                self.assertEqual(self.store.relay_grants(), [])
+
+    def test_deleted_relay_password_is_not_left_in_database_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "control.db")
+            store = Store(path)
+            self.addCleanup(store.db.close)
+            store.approve_device("cli", "client", "aa", "A" * 43 + "=")
+            store.approve_device("home", "home", "bb", "B" * 43 + "=")
+            store.approve_pair("cli", "home")
+            password = store.relay_credentials("cli", store.open_session("cli", "home")["session"])["password"].encode()
+            with open(path, "rb") as file:
+                self.assertTrue(password in file.read())
+            store.revoke_pair("cli", "home")
+            with open(path, "rb") as file:
+                self.assertFalse(password in file.read())  # 실패해도 파일 내용을 출력하지 않는다
+            store.db.close()
 
     def test_revocation_removes_relay_grants_even_after_expiry(self):
         for expired in (False, True):

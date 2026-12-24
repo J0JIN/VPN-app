@@ -9,7 +9,6 @@
 import hashlib
 import json
 import os
-import tempfile
 
 REALM = "homevpn"
 WRITE_INTERVAL = 1.0
@@ -27,7 +26,8 @@ def write_grants(path, grants, now):
             {"device": member["device"], "username": member["username"],
              "key": turn_key(member["username"], member["password"])} for member in grant["members"]]}
         for grant in grants]}
-    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".grants-")  # 0600으로 만든다
+    temporary = f"{path}.tmp"  # 쓰는 쪽은 하나뿐이다. 이름을 고정해야 쓰는 중 강제 종료돼도 키가 든 파일이 쌓이지 않는다
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(descriptor, "w") as file:
             json.dump(document, file)

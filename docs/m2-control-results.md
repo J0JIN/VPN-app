@@ -64,7 +64,7 @@ offers(session_id, device, body)         -- 세션이 만료되거나 폐기되�
 relay_credentials(session_id, device, username, password)  -- 폐기, 쌍 취소, 같은 쌍의 새 세션이면 지운다(M3)
 ```
 
-- WireGuard 개인키는 서버에 없다. 서버가 가진 키는 CA 키와 서버 TLS 키뿐이다.
+- WireGuard 개인키는 서버에 없다. 서버가 가진 키는 CA 키와 서버 TLS 키다. 중계(M3)를 켜면 DB에 세션별 중계 비밀번호가, 권한 목록 파일에 거기서 만든 TURN 키가 더 있다.
 - 폐기(`admin revoke`): `revoked_at`을 적고, 그 기기가 속한 활성 세션에 `ended_at`을 적고, 그 세션들의 후보를 지운다. 새 세션 발급과 기존 세션 요청이 모두 즉시 거부된다.
 - 쌍 취소(`admin unpair`, 2026-12-23에 더함): `pairs`의 행을 지우고, 이력에 취소 시각을 적고, 그 쌍의 활성 세션과 후보를 폐기와 같은 방법으로 끝낸다. 옮기기와 되돌리기는 [porting-manual.md](porting-manual.md) 9장.
 - 만료된 세션의 후보는 다음 세션 발급 때 지운다.
