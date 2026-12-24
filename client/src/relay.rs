@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -38,6 +39,8 @@ const GRANTS_MAX_AGE: Duration = Duration::from_secs(60);
 const WAKE: Duration = Duration::from_millis(100);
 /// 한도에 넣지 않는 양을 볼 수 있게 통계를 남기는 간격.
 const REPORT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// 청할 받는 버퍼. 권한이 없으면 커널이 net.core.rmem_max까지만 준다.
+const RECEIVE_BUFFER: libc::c_int = 1 << 22;
 const QUOTA_RETRY: Duration = Duration::from_secs(10);
 const LIFETIME: Duration = Duration::from_secs(600);
 const MAX_ALLOCATIONS: usize = 64;
@@ -668,6 +671,31 @@ fn parse_arguments(arguments: &[&str]) -> Result<(Settings, SocketAddrV4), Strin
     Ok((settings, listen))
 }
 
+/// 사용량을 기록하는 동안 온 것을 담도록 키우고, 실제로 적용된 크기를 돌려준다. 못 키워도 계속한다.
+fn grow_receive_buffer(socket: &UdpSocket) -> libc::c_int {
+    let mut size = RECEIVE_BUFFER;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: 열려 있는 소켓과, 크기를 맞게 적은 정수 하나의 주소만 넘긴다.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const size).cast(),
+            length,
+        );
+        size = 0;
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw mut size).cast(),
+            &mut length,
+        );
+    }
+    size
+}
+
 pub fn run(arguments: &[&str]) -> Result<ExitCode, String> {
     let (settings, listen) = parse_arguments(arguments)?;
     signals::install();
@@ -684,7 +712,10 @@ pub fn run(arguments: &[&str]) -> Result<ExitCode, String> {
         }
     };
     let mut relay = Relay::new(settings, Instant::now(), unix())?;
-    log(&format!("relay: UDP {listen}에서 시작"));
+    log(&format!(
+        "relay: UDP {listen}에서 시작(받는 버퍼 {}바이트)",
+        grow_receive_buffer(&socket)
+    ));
     let mut next_tick = Instant::now() + TICK;
     let mut next_report = Instant::now() + REPORT_INTERVAL;
     let mut buffer = [0u8; 65535];

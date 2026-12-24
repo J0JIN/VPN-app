@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_UNIT: u64 = 64_000_000;
+/// 선기록 단위는 한도의 1/100이다. 기록(fsync)하는 동안 받기가 멈추므로 드물게 한다. 100GB면 1GB, 50Mbit/s에서 약 80초마다다.
+const UNITS: u64 = 100;
 const WARNING_PERCENTS: [u64; 3] = [50, 80, 95];
 /// 그룹(제어 서버)이 소진 여부를 읽는다. 비밀은 들어 있지 않다.
 const FILE_MODE: u32 = 0o640;
@@ -171,7 +172,7 @@ impl Quota {
         if needed <= self.recorded.used && (needed < self.limit || self.exhausted()) {
             return Ok(());
         }
-        let unit = MAX_UNIT.min(self.limit / 100);
+        let unit = self.limit / UNITS;
         self.record_with(needed.max((self.used + unit).min(self.limit)), needed)
     }
 
