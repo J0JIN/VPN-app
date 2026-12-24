@@ -50,7 +50,7 @@ ip netns exec pub python3 -m control.server --dir $C --port 8443 --relay $SERVER
 "$BIN" relay init $R/relay/usage.json
 cat > $R/turn.sh << EOF
 while :; do
-  "$BIN" relay --public $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json \$(cat $R/limit 2> /dev/null) 2>> "$W/turn.log" &
+  "$BIN" relay --public $SERVER:3479 --listen $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json \$(cat $R/limit 2> /dev/null) 2>> "$W/turn.log" &
   echo \$! > $R/turn.pid
   wait
 done

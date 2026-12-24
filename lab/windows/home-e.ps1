@@ -1,4 +1,5 @@
 ﻿# 집 출구 시험 5: 집 중계(auto, relay). 중계 서버는 10.0.2.2:3479, 직접 경로는 10.0.2.2:40000이다.
+# 캡처 판정: judge_capture.py는 중계(TURN)에 싸인 WireGuard를 알아보지 못한다. 중계 경로의 캡처에는 --tunnel을 주지 않고, 터널로 흘렀는지는 status의 경로와 송신 IP로 본다.
 . '\\vboxsvr\hvshare\home-common.ps1'
 Remove-Item "$Results\he-*.pcapng" -ErrorAction SilentlyContinue
 New-HomeConfig $HomeConfig

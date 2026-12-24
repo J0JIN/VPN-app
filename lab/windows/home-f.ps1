@@ -1,5 +1,6 @@
 ﻿# 집 출구 시험 6: 복구. 집 쪽을 다른 서브넷에 둔 것처럼 만들고(기본 경로로만 닿음) 주소 교체, 경로 전환, 복구 중 해제와 강제 종료, 5분 한도, 중계 한도 소진을 본다.
 # 마지막에 중계 한도를 다 쓴 상태로 남으므로, 다른 시험을 하려면 home_lab.py를 다시 띄운다.
+# 캡처 판정: judge_capture.py는 중계(TURN)에 싸인 WireGuard를 알아보지 못한다. 중계 경로의 캡처에는 --tunnel을 주지 않고, 터널로 흘렀는지는 status의 경로와 송신 IP로 본다.
 . '\\vboxsvr\hvshare\home-common.ps1'
 Remove-Item "$Results\hf-*.pcapng" -ErrorAction SilentlyContinue
 New-HomeConfig $HomeConfig
@@ -135,6 +136,7 @@ try {
     [void]$holder.WaitForExit(330000)
     Show-Connect
     Check-Failed '6-1' '차단표를 확인하지 못함'   # 끝나면서 차단표를 다시 건다
+    Check '6-1 다시 건 것을 알림' ($log -match '차단표가 없어 다시 걸었음')
     Reset-Connection '6-1'
 
     '== 7. 중계를 쓰다 한도 소진(직접은 막힌 채)'

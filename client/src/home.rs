@@ -34,9 +34,9 @@ const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// 복구는 5분 동안 되풀이하므로 조회를 줄여 같은 제한(분당 120회) 안에 머문다.
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(5 * 60);
-/// 복구 시도 사이의 대기(초). 마지막 값을 되풀이한다.
 /// 한 번의 복구 시도와 대기가 연결 제한 시간보다 이만큼 넘게 걸리면 절전한 것으로 본다.
 const SLEPT: Duration = Duration::from_secs(60);
+/// 복구 시도 사이의 대기(초). 마지막 값을 되풀이한다.
 const RECOVERY_DELAYS: [u64; 4] = [1, 2, 5, 10];
 
 /// WireGuard에 쓰는 출구 정보. 집 모드에서 WireGuard의 상대는 루프백의 어댑터다.
@@ -610,9 +610,10 @@ pub fn connect(
     // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널 허용이 사라진 지금은 다시 걸 수 있다.
     #[cfg(windows)]
     if !net::killswitch_present() {
-        if let Err(error) = net::restore_home_killswitch() {
-            crate::log(&format!("차단표 다시 걸기 실패: {error}"));
-        }
+        crate::log(&match net::restore_home_killswitch() {
+            Ok(()) => "차단표가 없어 다시 걸었음. 그 사이 보호되지 않았을 수 있음".to_string(),
+            Err(error) => format!("차단표 다시 걸기 실패: {error}"),
+        });
     }
     crate::store(config, &saved)?;
     #[cfg(target_os = "linux")]
