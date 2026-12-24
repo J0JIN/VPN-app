@@ -1,6 +1,7 @@
 import concurrent.futures
 import contextlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -69,6 +70,87 @@ class StoreTest(unittest.TestCase):
         self.store.put_offer("cli", session, json.dumps(OFFER), OFFER)
         self.assertEqual(json.loads(self.store.get_offer("home", session)), OFFER)
         self.assertIsNone(self.store.get_offer("cli", session))  # 자기 후보는 받지 않는다
+
+    def test_relay_credentials_are_per_member_and_stable(self):
+        session = self.store.open_session("cli", "home")["session"]
+        self.assertEqual(self.store.relay_grants(), [])
+        cli, home = (self.store.relay_credentials(name, session) for name in ("cli", "home"))
+        self.assertEqual(self.store.relay_credentials("cli", session), cli)
+        self.assertNotEqual((cli["username"], cli["password"]), (home["username"], home["password"]))
+        self.assertEqual(cli["expires_at"], 1060.0)
+        (grant,) = self.store.relay_grants()
+        self.assertEqual(grant["expires_at"], 1060.0)
+        self.assertEqual({member["device"]: member["password"] for member in grant["members"]},
+                         {"cli": cli["password"], "home": home["password"]})
+
+    def test_relay_credentials_refused(self):
+        self.store.approve_pair("other", "home")
+        others = self.store.open_session("other", "home")["session"]
+        self.assertRejected("not_session_member", self.store.relay_credentials, "cli", others)
+        self.assertRejected("not_session_member", self.store.relay_credentials, "cli", "no-such-session")
+        session = self.store.open_session("cli", "home")["session"]
+        self.now[0] = 1060.0
+        self.assertRejected("session_expired", self.store.relay_credentials, "cli", session)
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.db.execute("DELETE FROM pairs WHERE client = 'cli'")  # 세션은 남기고 승인만 없앤 경우
+        self.assertRejected("pair_not_approved", self.store.relay_credentials, "cli", session)
+
+    def test_relay_grant_outlives_session_ttl_until_replaced(self):
+        first = self.store.open_session("cli", "home")["session"]
+        self.store.relay_credentials("cli", first)
+        self.now[0] = 2000.0  # 맺은 터널은 세션 만료 뒤에도 유지된다
+        self.assertEqual([grant["expires_at"] for grant in self.store.relay_grants()], [1060.0])
+        self.store.approve_pair("other", "home")
+        self.store.open_session("other", "home")  # 다른 쌍의 세션은 상관없다
+        self.assertEqual(len(self.store.relay_grants()), 1)
+        self.store.open_session("cli", "home", fresh=True)
+        self.assertEqual(self.store.relay_grants(), [])
+
+    def test_relay_grants_check_approval_even_if_credentials_remain(self):
+        for statement in ("DELETE FROM pairs", "UPDATE devices SET revoked_at = 1 WHERE name = 'home'",
+                          "UPDATE sessions SET ended_at = 1"):
+            with self.subTest(statement=statement):
+                self.setUp()
+                self.store.relay_credentials("cli", self.store.open_session("cli", "home")["session"])
+                self.assertEqual(len(self.store.relay_grants()), 1)
+                self.store.db.execute(statement)
+                self.assertEqual(self.store.relay_grants(), [])
+
+    def test_deleted_relay_password_is_not_left_in_database_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "control.db")
+            store = Store(path)
+            self.addCleanup(store.db.close)
+            store.approve_device("cli", "client", "aa", "A" * 43 + "=")
+            store.approve_device("home", "home", "bb", "B" * 43 + "=")
+            store.approve_pair("cli", "home")
+            password = store.relay_credentials("cli", store.open_session("cli", "home")["session"])["password"].encode()
+            with open(path, "rb") as file:
+                self.assertTrue(password in file.read())
+            store.revoke_pair("cli", "home")
+            with open(path, "rb") as file:
+                self.assertFalse(password in file.read())  # 실패해도 파일 내용을 출력하지 않는다
+            store.db.close()
+
+    def test_revocation_removes_relay_grants_even_after_expiry(self):
+        for expired in (False, True):
+            for revoke in (lambda: self.store.revoke_pair("cli", "home"), lambda: self.store.revoke_device("home")):
+                with self.subTest(expired=expired):
+                    self.setUp()
+                    session = self.store.open_session("cli", "home")["session"]
+                    self.store.relay_credentials("cli", session)
+                    self.now[0] += 100 if expired else 0
+                    revoke()
+                    self.assertEqual(self.store.relay_grants(), [])
+                    self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM relay_credentials").fetchone()[0], 0)
+                    self.assertRejected("session_expired", self.store.relay_credentials, "cli", session)
+        self.setUp()
+        session = self.store.open_session("cli", "home")["session"]
+        self.store.relay_credentials("cli", session)
+        self.now[0] = 1100.0
+        self.store.revoke_pair("cli", "home")
+        self.store.approve_pair("cli", "home")  # 다시 승인해도 옛 자격 증명은 살아나지 않는다
+        self.assertEqual(self.store.relay_grants(), [])
 
     def test_unapproved_pairs(self):
         self.assertRejected("pair_not_approved", self.store.open_session, "other", "home")

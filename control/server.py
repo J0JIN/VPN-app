@@ -4,6 +4,7 @@
   GET  /peers/<이름>           쌍 승인 확인과 활성 세션 ID. 세션을 만들지 않는다
   PUT  /sessions/<id>/offer    {"ufrag", "pwd", "candidates"}
   GET  /sessions/<id>/offer    상대 후보, 없으면 null
+  GET  /sessions/<id>/relay    중계(TURN) 서버 주소와 이 세션에서만 쓰는 자격 증명. 중계를 쓰지 않는 서버면 relay_unavailable
   GET  /stats                  발급·만료·거부 수
 
 로그에는 기기 이름, 동작, 세션 ID 앞 8자, 상태 코드, 후보 개수만 남긴다.
@@ -11,6 +12,7 @@ Home Agent가 2초마다 부르는 peer_status는 거부될 때만 남긴다(성
 """
 import argparse
 import hashlib
+import ipaddress
 import json
 import re
 import socket
@@ -20,6 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from control.relay import REALM, WRITE_INTERVAL, write_grants
 from control.store import Rejected, RateLimiter, Store
 
 MAX_BODY = 16 * 1024
@@ -27,12 +30,16 @@ IO_TIMEOUT = 5.0  # 수신 한 번마다의 유휴 제한
 CONNECTION_DEADLINE = 10.0  # 핸드셰이크부터 응답까지 연결 하나의 전체 마감
 MAX_CONNECTIONS = 64
 OFFER_PATH = re.compile(r"^/sessions/([A-Za-z0-9_-]{1,64})/offer$")
+RELAY_PATH = re.compile(r"^/sessions/([A-Za-z0-9_-]{1,64})/relay$")
 PEER_PATH = re.compile(r"^/peers/([A-Za-z0-9_.-]{1,64})$")
 
 
 def log(**fields):
-    print(time.strftime("%Y-%m-%dT%H:%M:%S"), " ".join(f"{key}={value}" for key, value in fields.items()),
-          file=sys.stderr, flush=True)
+    try:
+        print(time.strftime("%Y-%m-%dT%H:%M:%S"), " ".join(f"{key}={value}" for key, value in fields.items()),
+              file=sys.stderr, flush=True)
+    except OSError:  # 로그를 쓸 수 없어도(디스크가 참) 요청 처리와 권한 목록 쓰기는 계속한다
+        pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -75,6 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             device = store.authenticate(hashlib.sha256(cert).hexdigest())
             limiter.check(device)
             match = OFFER_PATH.match(self.path)
+            relay_match = RELAY_PATH.match(self.path)
             peer_match = PEER_PATH.match(self.path)
             if method == "POST" and self.path == "/sessions":
                 operation = "open_session"
@@ -98,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
                 offer = store.get_offer(device, session_id)
                 result = {"offer": offer and json.loads(offer)}
                 fields["found"] = offer is not None
+            elif relay_match and method == "GET":
+                operation, session_id = "relay_credentials", relay_match.group(1)
+                if self.server.relay is None:
+                    raise Rejected("relay_unavailable", 503)
+                result = {"server": self.server.relay, "realm": REALM,
+                          **store.relay_credentials(device, session_id)}
             elif method == "GET" and self.path == "/stats":
                 operation = "stats"
                 result = store.stats()
@@ -128,8 +142,9 @@ class Handler(BaseHTTPRequestHandler):
 class ControlServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, context, limiter=None, max_connections=MAX_CONNECTIONS):
+    def __init__(self, address, store, context, limiter=None, max_connections=MAX_CONNECTIONS, relay=None):
         super().__init__(address, Handler)
+        self.relay = relay  # 기기에 알려 줄 중계 서버의 "IPv4:포트"
         self.store, self.context = store, context
         self.limiter = limiter or RateLimiter()
         # 인증 전 연결은 빈도 제한이 듣지 않으므로 동시 연결 수로 스레드 수를 묶는다
@@ -197,16 +212,44 @@ def tls_context(cert, key, ca):
     return context
 
 
+def relay_address(text):
+    host, _, port = text.rpartition(":")
+    if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
+        raise ValueError(text)
+    return f"{ipaddress.IPv4Address(host)}:{int(port)}"
+
+
+def publish_grants(store, path, stop):
+    """폐기는 다른 프로세스(control.admin)가 DB에 하므로 바뀌었는지 묻지 않고 늘 다시 쓴다. written_at은 살아 있다는 표시도 된다."""
+    failing = None
+    while not stop.is_set():
+        try:
+            write_grants(path, store.relay_grants(), store.clock())
+            error = None
+        except Exception as raised:  # 쓰지 못하면 목록이 낡고, 중계 서버가 유예 뒤 중계를 닫는다
+            error = type(raised).__name__
+        if error != failing:  # 1초마다 같은 줄을 남기지 않는다
+            log(op="relay_grants", error=error or "-")
+            failing = error
+        stop.wait(WRITE_INTERVAL)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", required=True, help="control.admin init이 만든 디렉터리")
     parser.add_argument("--listen", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--session-ttl", type=float, default=600.0)
+    parser.add_argument("--relay", type=relay_address, help="기기에 알려 줄 중계 서버의 공인 IPv4:포트")
+    parser.add_argument("--relay-grants", help="중계 서버가 읽을 권한 목록 파일. --relay와 함께 쓴다")
     args = parser.parse_args()
+    if bool(args.relay) != bool(args.relay_grants):
+        parser.error("--relay와 --relay-grants는 함께 써야 한다")
     store = Store(f"{args.dir}/control.db", session_ttl=args.session_ttl)
     context = tls_context(f"{args.dir}/server.pem", f"{args.dir}/server.key", f"{args.dir}/ca.pem")
-    server = ControlServer((args.listen, args.port), store, context)
+    server = ControlServer((args.listen, args.port), store, context, relay=args.relay)
+    if args.relay_grants:
+        threading.Thread(target=publish_grants, args=(store, args.relay_grants, threading.Event()), daemon=True).start()
     log(op="listen", port=args.port)
     server.serve_forever()
 
