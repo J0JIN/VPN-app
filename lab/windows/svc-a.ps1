@@ -149,7 +149,7 @@ function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까�
     $answer = Receive-Agent user
     Check "7 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
     "    연결 프로세스가 사는 동안의 필터 수: $($counts -join ' ') (시작 $filters), 해제 중으로 답한 횟수 $pending"
-    Check "7 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" (-not ($counts | Where-Object { $_ -lt $FiltersHomeBlocked }))
+    Check "7 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" ($counts.Count -gt 0 -and @($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
 }
 $mixed = [IO.File]::ReadAllText($ServiceConfig) | ConvertFrom-Json
 $mixed.exits.seoul.public_key = [Convert]::ToBase64String([byte[]](1..32))

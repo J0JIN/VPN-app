@@ -175,7 +175,12 @@ pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: boo
         relay_bytes: None,
     };
     match saved {
-        None => empty,
+        // 상태 파일만 지워지고 차단이 남은 경우. 꺼진 것으로만 보이면 막힌 이유를 알 수 없다.
+        None => Status {
+            error: killswitch_active
+                .then(|| "차단만 남아 인터넷이 막혀 있음. disconnect하면 풀림".into()),
+            ..empty
+        },
         Some(saved) => Status {
             exit: Some(saved.exit.clone()),
             // 클라우드 출구(exit가 있음)는 중계 없이 게이트웨이에 바로 붙는다.

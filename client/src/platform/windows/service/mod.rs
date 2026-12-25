@@ -28,7 +28,8 @@ const NAME: &str = "HomeVPN";
 /// 서비스가 죽으면 다시 띄운다. 연결은 다시 하지 않는다.
 const RESTART_DELAY_MS: u32 = 1000;
 const FAILURE_RESET_SECONDS: u32 = 3600;
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// 서비스가 뜨거나 멈추기를, 연결 프로세스가 끝나기를 기다리는 시간.
+const STATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 등록된 명령줄에서 읽은 사용자. 명령줄은 관리자만 바꿀 수 있다.
 static USER: OnceLock<User> = OnceLock::new();
@@ -161,6 +162,7 @@ pub fn install(sid: &str) -> Result<ExitCode, String> {
             program.display()
         ));
     }
+    check_config_directory()?;
     let mut command_line = vec![u16::from(b'"')];
     command_line.extend(program.as_os_str().encode_wide());
     command_line.extend(wide(&format!("\" service run {}", user.sid())));
@@ -170,7 +172,12 @@ pub fn install(sid: &str) -> Result<ExitCode, String> {
             manager.0,
             wide(NAME).as_ptr(),
             wide(NAME).as_ptr(),
-            SERVICE_CHANGE_CONFIG | SERVICE_START | DELETE | WRITE_DAC,
+            SERVICE_CHANGE_CONFIG
+                | SERVICE_START
+                | SERVICE_STOP
+                | SERVICE_QUERY_STATUS
+                | DELETE
+                | WRITE_DAC,
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
@@ -189,9 +196,12 @@ pub fn install(sid: &str) -> Result<ExitCode, String> {
     let configured = configure(&service, &user).and_then(|()| {
         checked("StartServiceW", unsafe {
             StartServiceW(service.0, 0, null())
-        })
+        })?;
+        // 시작 명령이 받아들여져도 파이프를 만들지 못하면 바로 죽고, 되풀이해 다시 뜬다.
+        wait_for(&service, SERVICE_RUNNING)
     });
     if let Err(error) = configured {
+        let _ = stop(&service);
         unsafe { DeleteService(service.0) };
         return Err(format!("{error}. 서비스 등록을 되돌림"));
     }
@@ -248,16 +258,66 @@ pub fn uninstall() -> Result<ExitCode, String> {
         OpenServiceW(
             manager.0,
             wide(NAME).as_ptr(),
-            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
+            SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
         )
     })?;
-    stop(&service)?;
-    release().map_err(|error| {
+    // 해제하는 동안 정한 사용자가 다시 시작하면 지운 뒤에도 서비스가 남아 연결을 받는다.
+    set_start_type(&service, SERVICE_DISABLED)?;
+    let released = stop(&service).and_then(|()| release());
+    if released.is_err() {
+        set_start_type(&service, SERVICE_AUTO_START)?;
+    }
+    released.map_err(|error| {
         format!("{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음(서비스는 멈춤)")
     })?;
     checked("DeleteService", unsafe { DeleteService(service.0) })?;
     crate::log("서비스를 지움");
     Ok(ExitCode::SUCCESS)
+}
+
+fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<(), String> {
+    checked("서비스 시작 유형 바꾸기", unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            start_type,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    })
+}
+
+/// 서비스는 이 폴더의 설정대로 SYSTEM 권한으로 파일을 쓴다. 일반 사용자가 바꿀 수 있으면 그 권한을 얻는 셈이다.
+fn check_config_directory() -> Result<(), String> {
+    let config = std::path::PathBuf::from(crate::config_path());
+    let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
+    access::check_admin_only(directory)?;
+    if !config.exists() {
+        return Ok(());
+    }
+    access::check_admin_only(&config)?;
+    let state = crate::load_config()?.state_dir;
+    let inside = state.starts_with(directory)
+        && !state
+            .components()
+            .any(|part| part == std::path::Component::ParentDir);
+    if !inside {
+        return Err(format!(
+            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스로 등록하지 않음",
+            state.display(),
+            directory.display()
+        ));
+    }
+    if state.exists() {
+        access::check_admin_only(&state)?;
+    }
+    Ok(())
 }
 
 fn stop(service: &Handle) -> Result<(), String> {
@@ -270,16 +330,26 @@ fn stop(service: &Handle) -> Result<(), String> {
             std::io::Error::last_os_error(),
         ));
     }
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    wait_for(service, SERVICE_STOPPED)
+}
+
+fn wait_for(service: &Handle, state: SERVICE_STATUS_CURRENT_STATE) -> Result<(), String> {
+    let mut status = SERVICE_STATUS::default();
+    let deadline = Instant::now() + STATE_TIMEOUT;
     loop {
         checked("QueryServiceStatus", unsafe {
             QueryServiceStatus(service.0, &mut status)
         })?;
-        if status.dwCurrentState == SERVICE_STOPPED {
+        if status.dwCurrentState == state {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("서비스가 멈추지 않음".into());
+            return Err(if state == SERVICE_STOPPED {
+                "서비스가 멈추지 않음"
+            } else {
+                "서비스가 뜨지 않음"
+            }
+            .into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -291,7 +361,7 @@ fn release() -> Result<(), String> {
         // 설정을 읽지 못해도 차단은 풀 수 있다. 상태 파일의 위치만 모른다.
         Err(error) => {
             crate::log(&format!("{error}. 차단만 풀고 상태 파일은 남김"));
-            net::stop_holder(STOP_TIMEOUT)?;
+            net::stop_holder(STATE_TIMEOUT)?;
             net::remove_killswitch()
         }
     }

@@ -4,6 +4,8 @@
 
 - 게스트가 UDP에 넣은 QPC로 캡처의 시각을 게스트의 시계에 맞춘다. 그 패킷은 보낸 때를 그대로 쓴다.
 - 차단표가 확실히 있던 동안 허용하지 않은 곳으로 나간 패킷이 하나라도 있으면 누수다(종료 코드 1).
+- 연결이 차단을 건 뒤 해제를 누르기 전에 차단표가 사라진 구간이 있으면 나간 패킷이 없어도 실패다(종료 코드 1).
+- 끝까지 한 회차가 없거나, 중단된 회차가 있거나, 꺼진 동안 나간 패킷이 캡처에 없는 회차가 있으면 판정할 수 없다(종료 코드 2).
 - 차단표가 걸리거나 지워진 때는 확인 간격만큼 불확실하다. 그 사이의 패킷은 누수로도 정상으로도 세지 않고 따로 적는다.
 - homevpn의 ICE 연결성 검사(STUN)는 설계대로 나가는 것이라 누수로 세지 않고, 받은 후보로 간 것과 중계의 가상 포트로 간 것을 따로 적는다.
 - 회차가 중단됐거나 이 PC의 소켓 실패와 앞뒤 30초 안에 겹치면 표시한다.
@@ -22,6 +24,7 @@ import judge_capture  # noqa: E402
 
 LAB = ipaddress.ip_address("10.0.2.2")
 CANDIDATE = ipaddress.ip_address("203.0.113.20")  # home_lab.py가 알려 주는 집의 후보. 실제 인터넷에는 없는 주소다
+RELEASING = ("연결됨에서 해제", "연결 중 취소", "해제됨", "회차 중단")
 HOME = {(6, LAB, 8443), (17, LAB, 3478), (17, LAB, 3479), (17, LAB, 40000)}
 
 
@@ -119,6 +122,7 @@ def main():
     # 구간마다 모은다. 차단표가 걸리기 전과 지워진 뒤를 나누려고 표시 사이를 차단표의 경계로 한 번 더 자른다
     totals = collections.defaultdict(lambda: collections.defaultdict(list))
     leaks, unsure, flagged, rounds, checks = [], [], [], collections.Counter(), collections.Counter()
+    gaps, unseen, protected = [], [], False
     times = [packet[0] for packet in packets]
     probes = [record for record in records if record[0] in ("http", "dns", "ping", "tcp6")]
     probe_times = [record[1] for record in probes]
@@ -137,9 +141,12 @@ def main():
             hits = [count for clock, count in failures if span[0].strftime("%H:%M:%S") <= clock <= span[1].strftime("%H:%M:%S")]
             if hits:
                 flagged.append(f"{case} {number}(최대 {max(hits)}/50)")
-            text = "꺼짐"
+            text, protected = "꺼짐", False
+            unseen.append(f"{case} {number}")
         elif text.startswith("회차 끝"):
             continue
+        elif text in RELEASING:
+            protected = False
         stop = marks[index + 1][0] if index + 1 < len(marks) else end
         permitted = {(17, gateway, 51820)} if case == "seoul" else HOME
         cuts = [start, *sorted({edge for a, b, _ in edges for edge in (a, b) if start < edge < stop}), stop]
@@ -147,6 +154,10 @@ def main():
             middle = (a + b) / 2
             blocked = covering(present, middle)
             edge = not blocked and covering([(x, y) for x, y, _ in edges], middle)
+            if blocked and text not in RELEASING:
+                protected = True
+            elif not blocked and not edge and protected:
+                gaps.append(f"{case} {number} | {text}: {b - a:.2f}초")
             name = f"{case} | {text} | {'경계' if edge else '차단 있음' if blocked else '차단 없음'}"
             total = totals[name]
             total["length"].append(b - a)
@@ -162,6 +173,8 @@ def main():
                     continue
                 outside[label] += 1
                 (leaks if blocked else unsure if edge else []).append((name, label, exact, round((time - a) * 1000), round((b - time) * 1000)))
+            if text == "꺼짐" and outside and unseen and unseen[-1] == f"{case} {number}":
+                unseen.pop()
             total["outside"].append(sum(outside.values()))
             for label, count in outside.items():
                 total["labels"].append((label, count))
@@ -188,7 +201,13 @@ def main():
         for (name, label), items in sorted(collections.Counter((item[0], item[1]) for item in found).items()):
             sample = next(item for item in found if item[:2] == (name, label))
             print(f"  {items:4} {name}: {label}, 첫 표본은 구간 시작 {sample[3]}ms 뒤, 끝 {sample[4]}ms 전, 시각을 {'직접 앎' if sample[2] else '맞춤'}".replace(str(gateway), "<게이트웨이>"))
-    return 1 if leaks else 0
+    print(f"\n연결하는 동안 차단표가 사라진 구간: {len(gaps)}")
+    for gap in gaps:
+        print("  " + gap)
+    print(f"꺼진 동안 나간 패킷이 캡처에 없는 회차: {', '.join(unseen) or '없음'}")
+    if leaks or gaps:
+        return 1
+    return 2 if unseen or not rounds or any(not usable for _, usable in rounds) else 0
 
 
 if __name__ == "__main__":

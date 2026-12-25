@@ -175,6 +175,7 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     const EVERYONE: &str = "D:P(A;;GA;;;WD)";
 
@@ -183,7 +184,15 @@ mod tests {
     }
 
     fn ask(name: &str, request: &[u8]) -> Result<String> {
-        let mut client = OpenOptions::new().read(true).write(true).open(name)?;
+        // 서버가 다음 연결을 기다리기 전이면 모두 사용 중이다. 화면처럼 쉬고 다시 연다.
+        let mut client = loop {
+            match OpenOptions::new().read(true).write(true).open(name) {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                opened => break opened?,
+            }
+        };
         client.write_all(request)?;
         let mut response = Vec::new();
         let mut byte = [0];

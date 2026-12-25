@@ -426,7 +426,8 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
     let mut saved = match load_saved(config) {
         Ok(saved) => saved,
         // 조회가 실패로 끝나면 화면에서 해제할 수도 없다. disconnect는 깨진 상태 파일도 정리한다.
-        Err(error) => {
+        // 열 수도 없는 것(권한 없는 사용자)은 깨진 것이 아니므로 그대로 실패한다.
+        Err(error) if fs::File::open(state_path(config)).is_ok() => {
             let report = plan::unreadable(
                 format!("{error}. disconnect하면 정리됨"),
                 net::killswitch_present(),
@@ -434,6 +435,7 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
             print_status(&report, json);
             return Ok(ExitCode::SUCCESS);
         }
+        Err(error) => return Err(error),
     };
     let exit = saved
         .as_ref()

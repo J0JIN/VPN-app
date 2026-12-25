@@ -40,7 +40,7 @@ pub struct Commands {
     /// 마지막 조회와 끝난 때. 조회하는 동안 잠가 겹치지 않게 한다.
     last: Mutex<Option<(Instant, Report)>>,
     /// 집 터널이 응답하지 않는 것을 처음 본 때.
-    unresponsive_since: Mutex<Option<Instant>>,
+    unresponsive: Mutex<Option<requests::Unresponsive>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,7 +121,7 @@ impl Commands {
         let (mut observed, mut status) = run_status()?;
         let unresponsive = observed.state == State::Blocked && recovers_by_itself()?;
         let waiting = requests::awaiting_recovery(
-            &mut lock(&self.unresponsive_since),
+            &mut lock(&self.unresponsive),
             unresponsive,
             Instant::now(),
         );
@@ -386,8 +386,16 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
     let process = std::fs::read_to_string(started_path(config))
         .ok()
         .and_then(|text| serde_json::from_str::<Started>(&text).ok())
-        .and_then(|started| open_started(&started, &program))
-        .ok_or("응답 없는 연결을 이 서비스가 띄우지 않아 끝내지 않음. 먼저 해제해야 함")?;
+        .and_then(|started| open_started(&started, &program));
+    let Some(process) = process else {
+        // 그 사이 스스로 끝났으면 끝낼 것이 없다.
+        if net::holder_missing() {
+            return Ok(());
+        }
+        return Err(
+            "응답 없는 연결을 이 서비스가 띄우지 않아 끝내지 않음. 먼저 해제해야 함".into(),
+        );
+    };
     let ended = unsafe {
         TerminateProcess(process.as_raw_handle(), 1);
         WaitForSingleObject(process.as_raw_handle(), 10_000) == WAIT_OBJECT_0

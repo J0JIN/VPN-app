@@ -12,13 +12,31 @@ pub const KILLSWITCH_GRACE: Duration = Duration::from_secs(2);
 /// 끊김에서 RECOVERING까지 지금까지 4.7~9.8초였다. 이 뒤에는 응답 없는 프로세스로 보고 바꿀 수 있게 한다.
 pub const RECOVERY_GRACE: Duration = Duration::from_secs(15);
 
-/// 복구를 기다리는 중인지. since는 응답 없음을 처음 본 때이고, 응답 없음이 이어지는 동안에는 늦춰지지 않는다.
-pub fn awaiting_recovery(since: &mut Option<Instant>, unresponsive: bool, now: Instant) -> bool {
+/// 응답 없음을 이보다 오래 다시 보지 않았으면 그 사이 회복했을 수 있으므로 새 끊김으로 센다. 화면은 5초 안에 다시 묻는다.
+pub const RECOVERY_FORGET: Duration = Duration::from_secs(60);
+
+/// 응답 없음을 처음 본 때와 마지막으로 본 때.
+#[derive(Debug, Clone, Copy)]
+pub struct Unresponsive {
+    first: Instant,
+    last: Instant,
+}
+
+/// 복구를 기다리는 중인지. 응답 없음을 계속 보는 동안에는 끝나는 때가 늦춰지지 않는다.
+pub fn awaiting_recovery(
+    seen: &mut Option<Unresponsive>,
+    unresponsive: bool,
+    now: Instant,
+) -> bool {
     if !unresponsive {
-        *since = None;
+        *seen = None;
         return false;
     }
-    now.duration_since(*since.get_or_insert(now)) < RECOVERY_GRACE
+    let first = seen
+        .filter(|seen| now.duration_since(seen.last) < RECOVERY_FORGET)
+        .map_or(now, |seen| seen.first);
+    *seen = Some(Unresponsive { first, last: now });
+    now.duration_since(first) < RECOVERY_GRACE
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -98,6 +116,12 @@ pub fn plan_connect(
     if let Some(current) = observed.exit.as_deref().filter(|current| *current != exit) {
         return Err(format!("출구 {current}의 연결 상태가 남아 있음. 먼저 해제해야 함").into());
     }
+    // 어느 출구의 연결인지 모르면 그 프로세스를 끝내지 않는다. connect도 이 상태에서는 시작하지 못한다.
+    if observed.state == State::Blocked && observed.exit.is_none() {
+        return Err("상태 파일을 읽지 못해 연결하지 않음. 먼저 해제해야 함"
+            .to_string()
+            .into());
+    }
     match (holder_alive, observed.state) {
         (false, _) => Ok(ConnectPlan::Start),
         (true, State::Blocked) if observed.awaiting_recovery => Err(Failure::new(
@@ -159,8 +183,13 @@ mod tests {
         assert!(!awaiting_recovery(
             &mut since,
             true,
-            start + RECOVERY_GRACE * 9
+            start + RECOVERY_GRACE * 2
         ));
+        // 오래 묻지 않은 사이의 회복은 볼 수 없었으므로 새 끊김으로 센다.
+        let asked_again = start + RECOVERY_GRACE * 2 + RECOVERY_FORGET;
+        assert!(awaiting_recovery(&mut since, true, asked_again));
+        let ended = asked_again + RECOVERY_GRACE;
+        assert!(!awaiting_recovery(&mut since, true, ended));
         // 한 번 회복했으면 다음 끊김은 처음부터 센다.
         let later = start + RECOVERY_GRACE * 10;
         assert!(!awaiting_recovery(&mut since, false, later));
@@ -225,6 +254,9 @@ mod tests {
         for state in [State::Connecting, State::Connected, State::Recovering] {
             assert!(plan_connect(&observed(state, Some("home"), true), "home", true).is_err());
         }
+        let unreadable = observed(State::Blocked, None, true);
+        assert!(plan_connect(&unreadable, "home", true).is_err());
+        assert!(plan_connect(&unreadable, "home", false).is_err());
         let off = observed(State::Disconnected, None, false);
         assert_eq!(plan_connect(&off, "home", false), Ok(ConnectPlan::Start));
         assert!(plan_connect(&off, "home", true).is_err());
