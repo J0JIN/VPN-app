@@ -68,6 +68,14 @@ const ICONS: Record<string, string> = {
   wifi: '<path d="M3.5 9.5a12.5 12.5 0 0 1 17 0M6.5 13a8 8 0 0 1 11 0M9.5 16.3a3.6 3.6 0 0 1 5 0M12 19.5v.1"/>',
 };
 
+// 버튼에 붙이는 속성과 누름 처리가 읽는 속성을 같은 이름으로 묶는다.
+const ACT = 'data-act';
+const ARGUMENT = 'data-argument';
+
+function pressed(node: Element): [string, string] {
+  return [node.getAttribute(ACT) ?? '', node.getAttribute(ARGUMENT) ?? ''];
+}
+
 type Child = Node | string | null | false;
 type Attributes = Record<string, string | boolean | null>;
 
@@ -114,13 +122,13 @@ function button(action: Action, extra = ''): HTMLElement {
     'button',
     {
       class: `btn ${action.kind} ${extra}`.trim(),
-      'data-act': action.act,
-      'data-argumentument': action.argument,
+      [ACT]: action.act,
+      [ARGUMENT]: action.argument,
       'aria-label': action.name,
       'data-focus': action.focus,
       'aria-busy': busy ? 'true' : null,
-      // 누른 뒤 상태가 바뀌기 전에는 다른 버튼을 누를 수 없다. 누른 버튼은 초점을 잃지 않게 살려 두고 누름만 무시한다.
-      disabled: action.disabled || (view.busy !== null && !busy),
+      // 누른 버튼은 초점을 잃지 않게 살려 두고 누름만 무시한다. 다른 버튼을 막을지는 화면 값이 정한다.
+      disabled: action.disabled,
     },
     busy && icon('spin', 16),
     action.label,
@@ -181,7 +189,7 @@ function mainScreen(): HTMLElement[] {
     element(
       'header',
       { class: 'end' },
-      element('button', { class: 'icb', title: view.labels.settings, 'aria-label': view.labels.settings, 'data-act': 'openSettings' }, icon('gear', 18)),
+      element('button', { class: 'icb', title: view.labels.settings, 'aria-label': view.labels.settings, [ACT]: 'openSettings' }, icon('gear', 18)),
     ),
     element(
       'div',
@@ -219,12 +227,12 @@ function pageHead(title: string): HTMLElement[] {
     element(
       'header',
       {},
-      element('button', { class: 'icb', 'aria-label': view.labels.back, 'data-act': 'back' }, icon('back', 18)),
+      element('button', { class: 'icb', 'aria-label': view.labels.back, [ACT]: 'back' }, icon('back', 18)),
       element('b', {}, title),
     ),
     element(
       'button',
-      { class: `mini t-${view.tone}`, 'data-act': 'home', 'aria-live': 'polite' },
+      { class: `mini t-${view.tone}`, [ACT]: 'home', 'aria-live': 'polite' },
       icon(view.icon, 16),
       element('span', {}, view.title),
       element('small', {}, view.band_short),
@@ -294,13 +302,16 @@ function sheetNode(content: Sheet): HTMLElement {
 }
 
 function find(act: string, argument: string): HTMLElement | undefined {
-  return [...app.querySelectorAll<HTMLElement>('[data-act]')].find(node => node.dataset.act === act && (node.dataset.argument ?? '') === argument);
+  return [...app.querySelectorAll<HTMLElement>(`[${ACT}]`)].find(node => {
+    const [nodeAct, nodeArgument] = pressed(node);
+    return nodeAct === act && nodeArgument === argument;
+  });
 }
 
 function render(): void {
   // 다시 그리면 초점과 스크롤 위치가 사라진다. 그리기 전의 것을 기억했다가 같은 버튼으로 되돌린다.
   const focused = document.activeElement instanceof HTMLElement && app.contains(document.activeElement) ? document.activeElement : null;
-  const key: [string, string] | null = focused?.dataset.act ? [focused.dataset.act, focused.dataset.argument ?? ''] : null;
+  const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
   const opened = [...app.querySelectorAll('details')].map(node => node.open);
   const open = sheet && view.sheets[sheet];
@@ -373,8 +384,8 @@ function update(next: View): void {
 }
 
 document.addEventListener('click', event => {
-  const target = (event.target as Element).closest<HTMLElement>('[data-act]');
-  if (target) run(target.dataset.act!, target.dataset.argument ?? '');
+  const target = (event.target as Element).closest(`[${ACT}]`);
+  if (target) run(...pressed(target));
 });
 
 document.addEventListener('keydown', event => {

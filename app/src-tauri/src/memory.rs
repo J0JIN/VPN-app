@@ -8,11 +8,7 @@ use crate::view::{key, Observed, Reach};
 const REACH_GRACE_SECONDS: u64 = 3;
 /// 서비스가 떠 있는데 이 시간이 지나도 답이 없으면 응답 없음으로 판정한다.
 const HUNG_AFTER_SECONDS: u64 = 10;
-/// 누른 뒤 상태가 바뀌기를 기다리는 한도. 넘기면 버튼을 되살린다.
-/// 연결 명령의 응답을 기다리는 40초보다 길게 잡았다. 정해지지 않은 값이다.
-const BUSY_LIMIT_SECONDS: u64 = 45;
-
-/// 누른 명령. 서비스가 알리는 상태가 바뀔 때까지 남는다(명세 15.4절).
+/// 누른 명령. 서비스가 알리는 상태가 바뀌거나 명령의 답이 올 때까지 남는다(명세 15.4절).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     pub act: String,
@@ -57,7 +53,8 @@ pub struct Memory {
     pub leaving: Option<Leaving>,
     pub failure: Option<Failure>,
     pub busy: Option<Busy>,
-    /// 이 앱이 누르지 않은 연결을 서비스가 막 받았다(다른 창이나 명령줄). 연결 버튼을 막고 기다린다.
+    /// 서비스가 연결을 막 받았는데 진행 표시를 붙일 누른 버튼이 없다(다른 창이나 명령줄이 시작했거나,
+    /// 이 앱의 연결 명령에 답이 이미 왔다). 연결 버튼을 막고 기다린다.
     pub starting_elsewhere: bool,
     pub firewall_note: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
@@ -137,14 +134,6 @@ impl Memory {
                 self.leaving = None;
                 self.firewall_note = false;
             }
-        }
-    }
-
-    /// 명령의 답도 받았는데 상태가 끝내 바뀌지 않으면 버튼을 되살린다. 답을 기다리는 동안에는 부르지 않는다.
-    pub fn expire_busy(&mut self, now: u64) {
-        if matches!(&self.busy, Some(busy) if now.saturating_sub(busy.since) > BUSY_LIMIT_SECONDS) {
-            self.busy = None;
-            self.leaving = None;
         }
     }
 
@@ -294,12 +283,6 @@ mod tests {
         memory.observe(Some(&connected), &Observed::Pending, 12);
         assert_eq!(memory.busy, None);
         assert!(memory.leaving.is_some());
-        // 상태가 끝내 바뀌지 않으면 한도 뒤에 버튼을 되살린다.
-        memory.pressed("connect", Some("home".into()), Some(&Observed::Off), 20);
-        memory.expire_busy(20 + BUSY_LIMIT_SECONDS);
-        assert!(memory.busy.is_some());
-        memory.expire_busy(21 + BUSY_LIMIT_SECONDS);
-        assert_eq!(memory.busy, None);
     }
 
     #[test]

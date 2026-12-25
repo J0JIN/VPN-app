@@ -464,21 +464,6 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
 
     let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
     view.key = screen_key(&screen);
-    if memory.starting_elsewhere {
-        // 누른 버튼이 없어 진행 표시를 붙일 곳이 없다. 연결 버튼만 막고 해제 계열은 살려 둔다.
-        let connects = view
-            .actions
-            .iter_mut()
-            .chain(
-                view.cards
-                    .iter_mut()
-                    .flat_map(|cards| &mut cards.items)
-                    .map(|card| &mut card.action),
-            )
-            .filter(|action| action.act == "connect");
-        connects.for_each(|action| action.disabled = true);
-        view.hint = Some(WAITING.into());
-    }
     if !SHOW_FIREWALL_NOTES {
         view.firewall = None;
     }
@@ -506,6 +491,20 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         }
     }
     view.failure = failure;
+    if let Some(busy) = &view.busy {
+        // 누른 버튼만 진행으로 두고 다른 버튼을 막는다. 해제 계열은 막지 않는다(막힌 사람이 풀 수 있어야 한다).
+        let (act, argument) = (busy.act.clone(), busy.argument.clone());
+        for action in buttons(&mut view) {
+            let pressed = action.act == act && action.argument == argument;
+            let releases = matches!(action.act, "disconnect" | "askRelease" | "askCancel");
+            action.disabled = !pressed && !releases;
+        }
+    } else if memory.starting_elsewhere {
+        buttons(&mut view)
+            .filter(|action| action.act == "connect")
+            .for_each(|action| action.disabled = true);
+        view.hint = Some(WAITING.into());
+    }
     view.sheets = sheets(&screen, memory.from_off, can_pick);
     view.detail = detail(&screen, exit.as_ref(), now);
     view.settings = settings();
@@ -517,6 +516,22 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         waiting: WAITING,
     };
     view
+}
+
+/// 메인 화면의 버튼 전부(겹친 창의 버튼은 빼고).
+fn buttons(view: &mut View) -> impl Iterator<Item = &mut Action> {
+    let cards = view.cards.iter_mut().flat_map(|cards| &mut cards.items);
+    let pick = view.exit_row.iter_mut().filter_map(|row| row.pick.as_mut());
+    let firewall = view
+        .firewall
+        .iter_mut()
+        .filter_map(|note| note.action.as_mut());
+    view.actions
+        .iter_mut()
+        .chain(cards.map(|card| &mut card.action))
+        .chain(pick)
+        .chain(firewall)
+        .chain(view.detail_link.iter_mut())
 }
 
 fn main(
@@ -1686,6 +1701,29 @@ mod tests {
             })
         );
         assert!(view(&Observed::Off, &memory, NOW + 1).busy.unwrap().waiting);
+        let disabled: Vec<bool> = pressed
+            .cards
+            .unwrap()
+            .items
+            .iter()
+            .map(|card| card.action.disabled)
+            .collect();
+        assert_eq!(disabled, [false, true]);
+    }
+
+    #[test]
+    fn 다시_연결을_기다리는_동안에도_해제는_누를_수_있다() {
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let mut memory = memory();
+        memory.pressed("connect", Some("home".into()), Some(&blocked), NOW);
+        let view = view(&blocked, &memory, NOW);
+        let disabled: Vec<(&str, bool)> = view
+            .actions
+            .iter()
+            .map(|action| (action.act, action.disabled))
+            .collect();
+        assert_eq!(disabled, [("connect", false), ("askRelease", false)]);
+        assert!(view.exit_row.unwrap().pick.unwrap().disabled);
     }
 
     #[test]

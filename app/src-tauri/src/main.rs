@@ -133,26 +133,30 @@ impl Worker {
         let now = now();
         let next = self.ask(now, false);
         self.memory.observe(self.observed.as_ref(), &next, now);
-        if !self.in_flight {
-            self.memory.expire_busy(now);
-        }
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
-        if now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory) {
-            self.then_connect = None;
-        }
-        let fire = match next {
+        let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
+        let (fire, dropped) = match next {
             // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
-            Observed::Off if !self.in_flight => self.then_connect.take(),
-            Observed::Off | Observed::Active(_) | Observed::Pending => None,
+            Observed::Off if !self.in_flight && !late => (self.then_connect.take(), false),
+            Observed::Off | Observed::Active(_) | Observed::Pending => {
+                (None, late && self.then_connect.take().is_some())
+            }
             Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(_) => {
-                self.then_connect = None;
-                None
+                (None, self.then_connect.take().is_some())
             }
         };
         self.observed = Some(next);
         if let Some(exit) = fire {
             self.connect(exit);
         }
+        if dropped {
+            // 예약한 연결을 조용히 버리지 않는다.
+            self.fail(FailureKind::Connect, String::new());
+        }
+    }
+
+    fn fail(&mut self, kind: FailureKind, detail: String) {
+        self.memory.failure = Some(Failure { kind, detail });
     }
 
     fn ask(&mut self, now: u64, asked_twice: bool) -> Observed {
@@ -231,18 +235,20 @@ impl Worker {
     }
 
     fn act(&mut self, name: &str, argument: Option<String>) {
-        // 실패 상자는 다음 조작에 사라진다.
-        self.memory.failure = None;
+        // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다(그동안 다른 버튼은 막혀 있고, 해제 계열만 눌린다).
+        // 실제 서비스에서는 연결의 답이 늦으면 그동안 취소가 먹지 않는다. 파이프를 넣을 때 고친다.
         if self.in_flight {
             return;
         }
+        // 실패 상자는 다음 조작에 사라진다.
+        self.memory.failure = None;
         self.then_connect = None;
         match name {
-            "connect" => {
-                if let Some(exit) = argument {
-                    self.connect(exit);
-                }
-            }
+            "connect" => match argument {
+                Some(exit) => self.connect(exit),
+                // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않는다.
+                None => self.fail(FailureKind::Connect, String::new()),
+            },
             "disconnect" => self.disconnect(),
             "reconnect" => {
                 self.disconnect();
@@ -288,16 +294,14 @@ impl Worker {
 
     fn done(&mut self, sent: Sent, result: Result<(), Refused>) {
         self.in_flight = false;
-        // 받아들여진 명령의 결과는 조회로 본다. 누른 버튼의 진행 표시는 상태가 바뀔 때까지 둔다.
-        // 답을 받지 못한 해제는 서비스가 계속하고 있을 수 있어 "하는 중"을 거두지 않는다.
-        if let (_, Ok(())) | (Sent::Disconnect, Err(Refused::Unreachable)) = (sent, &result) {
-            return self.poll();
-        }
         let cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
+        // 답이 왔다. 결과는 조회로 보고, 다시 조회한 상태가 그대로면 버튼이 되살아난다
+        // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
         self.memory.busy = None;
-        self.memory.leaving = None;
-        self.then_connect = None;
-        // 거부되거나 실패했으면 다시 조회한 상태의 화면을 그리고 그 위에 실패 상자를 띄운다.
+        if result.is_err() {
+            self.memory.leaving = None;
+            self.then_connect = None;
+        }
         self.poll();
         // 다시 조회한 것이 해제하는 중이거나 응답 없음이면 그 화면만 보인다.
         // 해제의 실패는 꺼짐에서도 알리지 않는다(이미 해제돼 있어서 거부된 것이면 바라던 결과다).
@@ -307,21 +311,23 @@ impl Worker {
                 | (Some(Observed::Active(_) | Observed::OffBlocked(_)), _)
                 | (Some(Observed::Off), Sent::Connect)
         );
-        let (kind, detail) = match (result, sent) {
-            (Err(Refused::Busy), _) => (FailureKind::Busy, String::new()),
-            (Err(Refused::Failed(detail) | Refused::Stale(detail)), sent) => (
-                match sent {
-                    Sent::Connect => FailureKind::Connect,
-                    Sent::Disconnect if cancel => FailureKind::Cancel,
-                    Sent::Disconnect => FailureKind::Release,
-                    Sent::Start => FailureKind::Start,
-                },
-                detail,
-            ),
-            _ => return,
+        let Err(refused) = result else {
+            return;
+        };
+        let kind = match (&refused, sent) {
+            (Refused::Busy, _) => FailureKind::Busy,
+            (_, Sent::Connect) => FailureKind::Connect,
+            (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
+            (_, Sent::Disconnect) => FailureKind::Release,
+            (_, Sent::Start) => FailureKind::Start,
+        };
+        let detail = match refused {
+            Refused::Failed(detail) | Refused::Stale(detail) => detail,
+            // 서비스에 닿지 못했으면 서비스의 문장이 없다.
+            Refused::Busy | Refused::Unreachable => String::new(),
         };
         if tell {
-            self.memory.failure = Some(Failure { kind, detail });
+            self.fail(kind, detail);
         }
     }
 }
