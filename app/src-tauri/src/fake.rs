@@ -1,0 +1,357 @@
+//! 화면만 띄워 볼 때 쓰는 가짜 서비스. `--features fake`로만 빌드되고 릴리스 빌드에서는 컴파일되지 않는다.
+//! 실제 파이프, 권한, 상대 검증, 줄 형식, 실제로 걸리는 시간은 흉내 내지 않는다.
+//!
+//! 조작: 임시 폴더의 `homevpn-fake.txt`에 한 줄에 하나씩 적으면 다음 요청 때 읽고 파일을 지운다.
+//!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일
+//!   service ok|stopped|hung|missing        서비스
+//!   state off|connecting|connected|recovering|blocked
+//!   exit home|seoul                        지금 상태의 출구
+//!   path direct|relay
+//!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
+//!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
+//!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
+//!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
+//!   fail connect|disconnect|start          다음 그 명령이 실패한다
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::service::{
+    Active, ActiveState, Exit, Exits, Health, Kind, Path, Refused, Reply, Unreachable,
+};
+
+const START_TIME: Duration = Duration::from_secs(1);
+const CONNECT_TIME: Duration = Duration::from_secs(3);
+const LEAVE_TIME: Duration = Duration::from_secs(1);
+const CLOUD_CANCEL_TIME: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+struct Fake {
+    config: String,
+    service: String,
+    next: String,
+    leave: String,
+    fail: Option<String>,
+    active: Option<Active>,
+    /// 꺼짐인데 차단이 남았다.
+    off_rules: bool,
+    /// 연결을 받았지만 차단을 아직 확인하지 못한 동안.
+    starting_until: Option<Instant>,
+    connecting_until: Option<Instant>,
+    connected_at: Option<Instant>,
+    /// 해제가 진행 중이다. 안쪽이 None이면 끝나지 않는다.
+    leaving_until: Option<Option<Instant>>,
+}
+
+static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
+
+fn with<T>(run: impl FnOnce(&mut Fake) -> T) -> T {
+    let mut guard = FAKE.lock().unwrap();
+    let fake = guard.get_or_insert_with(Fake::default);
+    let file = std::env::temp_dir().join("homevpn-fake.txt");
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        let _ = std::fs::remove_file(&file);
+        text.lines().for_each(|line| fake.command(line));
+    }
+    fake.tick();
+    run(fake)
+}
+
+fn kind(exit: &str) -> Kind {
+    if exit == "home" {
+        Kind::Home
+    } else {
+        Kind::Cloud
+    }
+}
+
+fn error(exit: &str) -> String {
+    match kind(exit) {
+        Kind::Home => "Home Agent 응답 없음(후보 교환 시간 초과)".into(),
+        Kind::Cloud => "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED)".into(),
+    }
+}
+
+impl Fake {
+    fn command(&mut self, line: &str) {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        match name {
+            "config" => self.config = value.into(),
+            "service" => self.service = value.into(),
+            "next" => self.next = value.into(),
+            "leave" => self.leave = value.into(),
+            "fail" => self.fail = Some(value.into()),
+            "state" => {
+                self.leaving_until = None;
+                self.connecting_until = None;
+                self.starting_until = None;
+                let exit = self
+                    .active
+                    .take()
+                    .map_or("home".into(), |active| active.exit);
+                self.active = match value {
+                    "connecting" => Some(ActiveState::Connecting),
+                    "connected" => Some(ActiveState::Connected),
+                    "recovering" => Some(ActiveState::Recovering),
+                    "blocked" => Some(ActiveState::Blocked),
+                    _ => None,
+                }
+                .map(|state| self.made(exit, state, Some(Path::Direct)));
+            }
+            "exit" => {
+                if let Some(active) = &mut self.active {
+                    active.exit = value.into();
+                    active.error = (active.state == ActiveState::Blocked).then(|| error(value));
+                }
+            }
+            "path" => {
+                if let Some(active) = &mut self.active {
+                    active.path = Some(if value == "relay" {
+                        Path::Relay
+                    } else {
+                        Path::Direct
+                    });
+                }
+            }
+            "rules" => match &mut self.active {
+                Some(active) => active.killswitch_active = value != "off",
+                None => self.off_rules = value == "on",
+            },
+            "wait" => {
+                if let Some(active) = &mut self.active {
+                    active.awaiting_recovery = value == "on";
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn made(&mut self, exit: String, state: ActiveState, path: Option<Path>) -> Active {
+        if state == ActiveState::Connected {
+            self.connected_at = Some(Instant::now());
+        }
+        Active {
+            error: (state == ActiveState::Blocked).then(|| error(&exit)),
+            exit,
+            state,
+            path,
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: None,
+            relay_bytes: None,
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.starting_until.is_some_and(|until| now >= until) {
+            self.starting_until = None;
+        }
+        if self.connecting_until.is_some_and(|until| now >= until) && self.next != "stay" {
+            self.connecting_until = None;
+            if let Some(active) = self.active.take() {
+                let home = kind(&active.exit) == Kind::Home;
+                let (state, path) = match self.next.as_str() {
+                    "fail" => (ActiveState::Blocked, None),
+                    "relay" if home => (ActiveState::Connected, Some(Path::Relay)),
+                    _ => (ActiveState::Connected, Some(Path::Direct)),
+                };
+                self.active = Some(self.made(active.exit, state, path));
+            }
+        }
+        if let Some(Some(until)) = self.leaving_until {
+            if now >= until {
+                self.leaving_until = None;
+                self.active = None;
+            }
+        }
+    }
+
+    fn reachable(&self) -> bool {
+        self.service.is_empty() || self.service == "ok"
+    }
+
+    fn failing(&mut self, command: &str) -> bool {
+        if self.fail.as_deref() == Some(command) {
+            self.fail = None;
+            return true;
+        }
+        false
+    }
+}
+
+pub fn status() -> Result<Reply, Unreachable> {
+    with(|fake| {
+        if !fake.reachable() {
+            return Err(Unreachable);
+        }
+        if fake.leaving_until.is_some() {
+            return Ok(Reply::Pending);
+        }
+        if fake.starting_until.is_some() {
+            return Ok(Reply::Starting);
+        }
+        let Some(mut active) = fake.active.clone() else {
+            return Ok(Reply::Off {
+                killswitch_active: fake.off_rules,
+            });
+        };
+        if active.state == ActiveState::Connected {
+            let seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            active.last_checked_unix = Some(seconds);
+            if active.path == Some(Path::Relay) {
+                let connected = fake.connected_at.map_or(0, |at| at.elapsed().as_secs());
+                active.relay_bytes = Some(connected * 1_500_000);
+            }
+        }
+        Ok(Reply::Active(active))
+    })
+}
+
+pub fn exits() -> Result<Exits, Unreachable> {
+    with(|fake| {
+        if !fake.reachable() {
+            return Err(Unreachable);
+        }
+        Ok(match fake.config.as_str() {
+            "missing" => Exits::Missing,
+            "unreadable" => Exits::Unreadable("설정 오류: exits.seoul.endpoint".into()),
+            config => Exits::List {
+                exits: match config {
+                    "empty" => vec![],
+                    "onlyhome" => vec!["home"],
+                    "twohomes" => vec!["home", "home-2", "seoul"],
+                    _ => vec!["home", "seoul"],
+                }
+                .into_iter()
+                .map(|name| Exit {
+                    name: name.into(),
+                    kind: if name == "home-2" {
+                        Kind::Home
+                    } else {
+                        kind(name)
+                    },
+                })
+                .collect(),
+                connect_timeout_seconds: 15,
+            },
+        })
+    })
+}
+
+pub fn connect(exit: &str) -> Result<(), Refused> {
+    with(|fake| {
+        if !fake.reachable() {
+            return Err(Refused::Unreachable);
+        }
+        if fake.failing("connect") {
+            return Err(Refused::Failed("설정 오류: exits.seoul.endpoint".into()));
+        }
+        if fake.leaving_until.is_some() || fake.starting_until.is_some() {
+            return Err(Refused::Busy);
+        }
+        if fake
+            .active
+            .as_ref()
+            .is_some_and(|active| active.state != ActiveState::Blocked)
+        {
+            return Err(Refused::Failed("이미 연결돼 있음".into()));
+        }
+        fake.off_rules = false;
+        fake.starting_until = Some(Instant::now() + START_TIME);
+        fake.active = Some(fake.made(exit.into(), ActiveState::Connecting, None));
+        fake.connecting_until = Some(Instant::now() + CONNECT_TIME);
+        Ok(())
+    })
+}
+
+/// 실제 서비스는 해제가 끝난 뒤에 답한다. 가짜는 바로 답하고 해제는 뒤에서 끝난다.
+pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
+    with(|fake| {
+        if !fake.reachable() {
+            return Err(Refused::Unreachable);
+        }
+        if fake.failing("disconnect") {
+            return Err(Refused::Failed("차단표 삭제 실패".into()));
+        }
+        if fake.leaving_until.is_some() {
+            return Err(Refused::Busy);
+        }
+        let state = fake.active.as_ref().map(|active| active.state);
+        if fake.starting_until.is_some() || seen != state || (seen.is_none() && !fake.off_rules) {
+            return Err(Refused::Stale("상태가 바뀌어 해제하지 않음".into()));
+        }
+        let cloud_cancel = state == Some(ActiveState::Connecting)
+            && fake
+                .active
+                .as_ref()
+                .is_some_and(|active| kind(&active.exit) == Kind::Cloud);
+        fake.connecting_until = None;
+        fake.off_rules = false;
+        fake.leaving_until = Some(match (fake.leave.as_str(), cloud_cancel) {
+            ("never", _) => None,
+            (_, true) => Some(Instant::now() + CLOUD_CANCEL_TIME),
+            _ => Some(Instant::now() + LEAVE_TIME),
+        });
+        Ok(())
+    })
+}
+
+pub fn health() -> Health {
+    with(|fake| match fake.service.as_str() {
+        "stopped" => Health::Stopped,
+        "missing" => Health::NotInstalled,
+        _ => Health::Running,
+    })
+}
+
+pub fn start() -> Result<(), Refused> {
+    with(|fake| {
+        if fake.failing("start") {
+            return Err(Refused::Failed("서비스 시작 실패(접근 거부)".into()));
+        }
+        fake.service = "ok".into();
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 가짜의 상태는 프로세스에 하나라, 시험 하나에서 차례로 본다.
+    #[test]
+    fn 명령_넷의_흐름() {
+        assert_eq!(
+            status(),
+            Ok(Reply::Off {
+                killswitch_active: false
+            })
+        );
+        connect("seoul").unwrap();
+        assert_eq!(status(), Ok(Reply::Starting));
+        assert_eq!(connect("home"), Err(Refused::Busy));
+        with(|fake| fake.starting_until = None);
+        let Ok(Reply::Active(active)) = status() else {
+            panic!("연결 중이어야 한다");
+        };
+        assert_eq!(active.state, ActiveState::Connecting);
+        assert!(matches!(
+            disconnect(Some(ActiveState::Connected)),
+            Err(Refused::Stale(_))
+        ));
+        disconnect(Some(ActiveState::Connecting)).unwrap();
+        assert_eq!(status(), Ok(Reply::Pending));
+        // 해제하는 중에는 해제도 연결도 바로 거부한다.
+        assert_eq!(
+            disconnect(Some(ActiveState::Connecting)),
+            Err(Refused::Busy)
+        );
+        assert_eq!(connect("home"), Err(Refused::Busy));
+    }
+}

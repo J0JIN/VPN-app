@@ -1,0 +1,243 @@
+// 받은 화면 값(View)을 그리기만 한다. 문구와 판정은 src-tauri/src/view.rs에 있고 여기에는 두지 않는다.
+// View의 문자열(출구 이름, 서비스가 준 문장 포함)은 모두 글자로만 넣는다(textContent). HTML로 넣지 않는다.
+// 24 x 24 선 아이콘. 이 파일의 고정 값이고 View의 문자열이 아니다.
+const ICONS = {
+    check: '<path d="M12 3l7 3v5c0 4.6-3 8-7 10-4-2-7-5.4-7-10V6z"/><path d="M8.8 12l2.3 2.3 4.3-4.6"/>',
+    off: '<path d="M12 3l7 3v5c0 4.6-3 8-7 10-4-2-7-5.4-7-10V6z" stroke-dasharray="2.5 3"/>',
+    stop: '<path d="M12 3l7 3v5c0 4.6-3 8-7 10-4-2-7-5.4-7-10V6z"/><path d="M8.5 11.5h7"/>',
+    spin: '<circle cx="12" cy="12" r="8" opacity=".25"/><path class="spin" d="M12 4a8 8 0 0 1 8 8"/>',
+    warn: '<path d="M12 4l9 16H3z"/><path d="M12 10v4.5M12 17.3v.2"/>',
+    ask: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.1 1-1.1 1.8M12 16.8v.2"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
+    home: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>',
+    server: '<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M7.5 7.5h.1M7.5 16.5h.1"/>',
+    pc: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2.5 19.5h19"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/>',
+    relay: '<path d="M4 12h5M15 12h5M17 9l3 3-3 3"/><circle cx="12" cy="12" r="2.5"/>',
+    back: '<path d="M14 6l-6 6 6 6"/>',
+    wifi: '<path d="M3.5 9.5a12.5 12.5 0 0 1 17 0M6.5 13a8 8 0 0 1 11 0M9.5 16.3a3.6 3.6 0 0 1 5 0M12 19.5v.1"/>',
+};
+function element(tag, attributes = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [name, value] of Object.entries(attributes)) {
+        if (value === true)
+            node.setAttribute(name, '');
+        else if (value !== false && value !== null)
+            node.setAttribute(name, value);
+    }
+    for (const child of children) {
+        if (child !== null && child !== false)
+            node.append(child);
+    }
+    return node;
+}
+function icon(name, size) {
+    const holder = document.createElement('span');
+    holder.innerHTML = `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] ?? ''}</svg>`;
+    return holder.firstChild;
+}
+const app = document.getElementById('app');
+let view;
+let screen = 'main';
+let sheet = null;
+// 겹친 창을 연 버튼. 닫히면 초점을 그 버튼으로 되돌린다.
+let opener = null;
+function spans(parts) {
+    return parts.map(part => (part.bold ? element('b', {}, part.text) : document.createTextNode(part.text)));
+}
+function details(text) {
+    return text === null ? null : element('details', {}, element('summary', {}, view.labels.more), text);
+}
+function isBusy(action) {
+    return view.busy !== null && view.busy.act === action.act && view.busy.arg === action.arg;
+}
+function button(action, extra = '') {
+    const busy = isBusy(action);
+    return element('button', {
+        class: `btn ${action.kind} ${extra}`.trim(),
+        'data-act': action.act,
+        'data-arg': action.arg,
+        'aria-label': action.name,
+        'data-focus': action.focus,
+        'aria-busy': busy ? 'true' : null,
+        // 누른 뒤 상태가 바뀌기 전에는 다른 버튼을 누를 수 없다. 누른 버튼은 초점을 잃지 않게 살려 두고 누름만 무시한다.
+        disabled: view.busy !== null && !busy,
+    }, busy && icon('spin', 16), action.label);
+}
+function notice(kind, content, alert = false) {
+    const text = element('span', {}, content.text, details(content.detail));
+    const box = element('div', { class: `reason ${kind}`, role: alert ? 'alert' : null }, content.action ? element('div', {}, content.title && element('b', {}, content.title), text) : null, content.action ? button(content.action) : null);
+    if (!content.action)
+        box.append(...(content.title ? [element('b', {}, content.title)] : []), text);
+    return box;
+}
+function table(rows) {
+    if (rows.length === 0)
+        return null;
+    return element('dl', { class: 'kv' }, ...rows.flatMap(row => [element('dt', {}, row.label), element('dd', { class: row.muted ? 'na' : null }, row.value)]));
+}
+function mainScreen() {
+    const cards = view.cards &&
+        element('div', { class: 'pickcards' }, element('h3', {}, view.cards.title), ...view.cards.items.map(card => element('div', { class: 'pick' }, icon(card.icon, 20), element('div', {}, element('b', {}, card.name), element('small', {}, card.desc)), button(card.action))), view.cards.caption && element('p', { class: 'cap' }, view.cards.caption));
+    const exitRow = view.exit_row &&
+        element('div', { class: 'exitrow' }, icon(view.exit_row.icon, 20), element('div', {}, element('b', {}, view.exit_row.title), element('small', {}, view.exit_row.desc)), view.exit_row.pick && button(view.exit_row.pick));
+    const waiting = view.busy?.waiting ? element('small', { class: 'hint' }, view.labels.waiting) : null;
+    const hasFooter = exitRow || view.actions.length > 0 || view.hint || waiting;
+    return [
+        element('header', { class: 'end' }, element('button', { class: 'icb', title: view.labels.settings, 'aria-label': view.labels.settings, 'data-act': 'openSettings' }, icon('gear', 18))),
+        element('div', { class: `hero t-${view.tone}`, 'aria-live': 'polite' }, element('span', { class: 'badge' }, icon(view.icon, 26)), element('h1', {}, view.title), element('p', {}, ...spans(view.sub), details(view.sub_detail))),
+        element('div', { class: 'body' }, element('div', { class: `net t-${view.tone}` }, icon(view.band_icon, 18), element('span', {}, view.band)), view.firewall && notice(view.firewall.action ? 't-info note' : 't-info', view.firewall), view.failure && notice('t-bad', view.failure, true), view.todo && element('div', { class: `reason todo t-${view.tone}` }, view.todo.text, details(view.todo.detail)), table(view.rows), view.note && element('p', { class: 'cap' }, view.note), view.detail_link && button(view.detail_link, 'more'), cards),
+        hasFooter
+            ? element('footer', {}, exitRow, element('div', { class: 'actcol' }, ...view.actions.map(action => button(action)), view.hint && element('small', { class: 'hint' }, view.hint), waiting))
+            : element('footer', {}),
+    ];
+}
+// 메인이 아닌 화면에서도 지금 상태가 보이게 한다. 누르면 메인으로 간다.
+function pageHead(title) {
+    return [
+        element('header', {}, element('button', { class: 'icb', 'aria-label': view.labels.back, 'data-act': 'back' }, icon('back', 18)), element('b', {}, title)),
+        element('button', { class: `mini t-${view.tone}`, 'data-act': 'home', 'aria-live': 'polite' }, icon(view.icon, 16), element('span', {}, view.title), element('small', {}, view.band_short)),
+    ];
+}
+function sections(list, settings) {
+    return list.flatMap(section => [
+        element('h3', {}, section.title),
+        ...(settings
+            ? section.rows.map(row => element('div', { class: 'setrow' }, element('div', {}, element('b', {}, row.label), element('small', {}, row.value))))
+            : [table(section.rows)]),
+        section.caption && element('p', { class: 'cap' }, section.caption),
+    ]).filter((node) => node !== null && node !== '');
+}
+function detailScreen() {
+    const route = view.detail.route;
+    const drawing = route &&
+        element('div', { class: 'route', role: 'img', 'aria-label': route.label }, ...route.nodes.flatMap((node, index) => {
+            const link = route.links[index];
+            return [
+                element('div', { class: `node${node.exit ? ' exit' : ''}${node.via ? ' via' : ''}` }, element('div', { class: 'dot' }, icon(node.icon, 18)), element('span', {}, node.label, node.note !== '' && element('small', {}, node.note))),
+                link ? element('div', { class: `link ${link.kind}` }, element('i'), link.mark !== '' && element('b', {}, link.mark)) : null,
+            ];
+        }));
+    return [
+        ...pageHead(view.labels.detail),
+        element('div', { class: 'page' }, drawing, view.detail.route_note !== null && element('p', { class: 'cap' }, view.detail.route_note), view.detail.caption !== null && element('p', { class: 'cap' }, view.detail.caption), ...sections(view.detail.sections, false)),
+    ];
+}
+function settingsScreen() {
+    return [...pageHead(view.labels.settings), element('div', { class: 'page' }, ...sections(view.settings, true))];
+}
+function sheetNode(content) {
+    return element('div', { class: 'scrim' }, element('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': content.label }, element('h2', {}, content.title), element('p', {}, ...spans(content.text)), element('div', { class: 'acts' }, ...content.actions.map(action => button(action)))));
+}
+function find(act, arg) {
+    return [...app.querySelectorAll('[data-act]')].find(node => node.dataset.act === act && (node.dataset.arg ?? '') === arg);
+}
+function render() {
+    // 다시 그리면 초점과 스크롤 위치가 사라진다. 그리기 전의 것을 기억했다가 같은 버튼으로 되돌린다.
+    const focused = document.activeElement instanceof HTMLElement && app.contains(document.activeElement) ? document.activeElement : null;
+    const key = focused?.dataset.act ? [focused.dataset.act, focused.dataset.arg ?? ''] : null;
+    const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
+    const open = sheet && view.sheets[sheet];
+    const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();
+    // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
+    app.replaceChildren(element('div', { class: 'win' }, element('div', { class: 'screen', inert: !!open }, ...content), open ? sheetNode(open) : null));
+    const scroller = app.querySelector('.page, .body');
+    if (scroller)
+        scroller.scrollTop = scroll;
+    const dialog = app.querySelector('.sheet');
+    const same = key && find(...key);
+    const target = dialog
+        ? (same && dialog.contains(same) ? same : dialog.querySelector('[data-focus]') ?? dialog.querySelector('button'))
+        : key
+            ? same ?? app.querySelector('footer .btn:not(:disabled)') ?? app.querySelector('button')
+            : null;
+    target?.focus({ preventScroll: true });
+}
+function command(name, arg) {
+    void window.__TAURI__.core.invoke('act', { name, arg });
+}
+function run(act, arg) {
+    if (view.busy && view.busy.act === act && (view.busy.arg ?? '') === arg)
+        return;
+    const hadSheet = sheet !== null;
+    const from = screen;
+    let local = true;
+    switch (act) {
+        case 'openSettings':
+            screen = 'settings';
+            break;
+        case 'openDetail':
+            screen = 'detail';
+            break;
+        case 'back':
+        case 'home':
+            screen = 'main';
+            break;
+        case 'openPicker':
+            sheet = 'pick';
+            break;
+        case 'askRelease':
+            sheet = 'release';
+            break;
+        case 'askCancel':
+            sheet = 'cancel';
+            break;
+        case 'closeSheet':
+            sheet = null;
+            break;
+        default:
+            local = false;
+            sheet = null;
+            command(act, arg === '' ? null : arg);
+    }
+    // 실패 상자는 다음 조작에 사라진다. 화면 안에서 끝나는 조작도 알린다.
+    if (local && view.failure)
+        command('touch', null);
+    if (!hadSheet && sheet !== null)
+        opener = [act, arg];
+    render();
+    const target = hadSheet && sheet === null && opener
+        ? find(...opener)
+        : act === 'back'
+            ? find(from === 'detail' ? 'openDetail' : 'openSettings', '')
+            : undefined;
+    target?.focus({ preventScroll: true });
+    if (sheet === null)
+        opener = null;
+}
+function update(next) {
+    // 서비스가 알린 상태가 바뀌면 열려 있던 확인 창을 닫는다. 바뀐 상태 위에서 옛 질문에 답하게 두지 않는다.
+    if (view && next.key !== view.key) {
+        sheet = null;
+        opener = null;
+    }
+    view = next;
+    if (sheet && !view.sheets[sheet])
+        sheet = null;
+    render();
+}
+document.addEventListener('click', event => {
+    const target = event.target.closest('[data-act]');
+    if (target)
+        run(target.dataset.act, target.dataset.arg ?? '');
+});
+document.addEventListener('keydown', event => {
+    const dialog = app.querySelector('.sheet');
+    if (event.key === 'Escape') {
+        if (sheet !== null)
+            run('closeSheet', '');
+        else if (screen !== 'main')
+            run('back', '');
+        return;
+    }
+    // 겹친 창이 열려 있으면 Tab이 그 안에서만 돈다.
+    if (event.key === 'Tab' && dialog) {
+        const items = [...dialog.querySelectorAll('button:not([disabled])')];
+        const index = items.indexOf(document.activeElement);
+        event.preventDefault();
+        items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
+    }
+});
+await window.__TAURI__.event.listen('view', event => update(event.payload));
+update(await window.__TAURI__.core.invoke('current'));
+export {};
