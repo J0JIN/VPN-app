@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use memory::{Failure, FailureKind, Memory};
 use service::{ActiveState, Exits, Refused, Reply};
-use view::{Observed, Reach, View};
+use view::{Config, Observed, Reach, View};
 
 /// 연결·복구·해제 중과 서비스가 답하지 않을 때의 조회 주기. 지난 시간 표시도 이 주기로 다시 계산한다.
 const TICK: Duration = Duration::from_secs(1);
@@ -100,7 +100,7 @@ impl Worker {
     }
 
     fn fast(&self) -> bool {
-        if self.in_flight || self.memory.busy.is_some() {
+        if self.in_flight || self.memory.busy.is_some() || self.memory.starting_elsewhere {
             return true;
         }
         match &self.observed {
@@ -112,7 +112,7 @@ impl Worker {
                     )
             }
             Some(Observed::Pending | Observed::Unreachable(_)) | None => true,
-            Some(Observed::Off | Observed::OffBlocked | Observed::NoConfig { .. }) => false,
+            Some(Observed::Off | Observed::OffBlocked(_) | Observed::NoConfig { .. }) => false,
         }
     }
 
@@ -144,7 +144,7 @@ impl Worker {
             // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
             Observed::Off if !self.in_flight => self.then_connect.take(),
             Observed::Off | Observed::Active(_) | Observed::Pending => None,
-            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked => {
+            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(_) => {
                 self.then_connect = None;
                 None
             }
@@ -158,13 +158,16 @@ impl Worker {
     fn ask(&mut self, now: u64, asked_twice: bool) -> Observed {
         let unreachable =
             |memory: &mut Memory| Observed::Unreachable(memory.reach(service::health(), now));
-        match service::status() {
+        let status = service::status();
+        self.memory.starting_elsewhere =
+            status == Ok(Reply::Starting) && self.memory.busy.is_none();
+        match status {
             Err(_) => unreachable(&mut self.memory),
             Ok(Reply::Pending) => Observed::Pending,
             // 차단이 걸렸는지 서비스가 아직 확인하지 못했다. 보던 화면을 그대로 두고(누른 버튼은 진행 표시),
             // 본 것이 없으면 확인 중으로 둔다. "연결하는 중"은 차단이 걸렸다는 뜻이라 앞질러 그리지 않는다.
             Ok(Reply::Starting) => match &self.observed {
-                Some(seen @ (Observed::Off | Observed::OffBlocked)) => seen.clone(),
+                Some(seen @ (Observed::Off | Observed::OffBlocked(_))) => seen.clone(),
                 // 차단됨에서 누른 다시 연결. 연결됨 같은 다른 상태를 보던 중이면 그 화면을 남기지 않는다.
                 Some(Observed::Active(seen)) if seen.state == ActiveState::Blocked => {
                     Observed::Active(seen.clone())
@@ -191,7 +194,14 @@ impl Worker {
             Ok(Reply::Off { killswitch_active }) => match self.exits() {
                 Err(_) => unreachable(&mut self.memory),
                 // 차단이 남았으면 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
-                Ok(_) if killswitch_active => Observed::OffBlocked,
+                Ok(Exits::Missing) if killswitch_active => Observed::OffBlocked(Config::Missing),
+                Ok(Exits::Unreadable(_)) if killswitch_active => {
+                    Observed::OffBlocked(Config::Unreadable)
+                }
+                Ok(Exits::List { exits, .. }) if killswitch_active && exits.is_empty() => {
+                    Observed::OffBlocked(Config::Unreadable)
+                }
+                Ok(Exits::List { .. }) if killswitch_active => Observed::OffBlocked(Config::Listed),
                 Ok(Exits::Missing) => Observed::NoConfig { unreadable: None },
                 Ok(Exits::Unreadable(sentence)) => Observed::NoConfig {
                     unreadable: Some(sentence),
@@ -269,7 +279,7 @@ impl Worker {
     fn disconnect(&mut self) {
         let (current, seen) = match &self.observed {
             Some(current @ Observed::Active(active)) => (current, Some(active.state)),
-            Some(current @ Observed::OffBlocked) => (current, None),
+            Some(current @ Observed::OffBlocked(_)) => (current, None),
             _ => return,
         };
         self.memory.pressed_disconnect(current, now());
@@ -294,7 +304,7 @@ impl Worker {
         let tell = matches!(
             (&self.observed, sent),
             (_, Sent::Start)
-                | (Some(Observed::Active(_) | Observed::OffBlocked), _)
+                | (Some(Observed::Active(_) | Observed::OffBlocked(_)), _)
                 | (Some(Observed::Off), Sent::Connect)
         );
         let (kind, detail) = match (result, sent) {

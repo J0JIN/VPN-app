@@ -2,7 +2,7 @@
 // View의 문자열(출구 이름, 서비스가 준 문장 포함)은 모두 글자로만 넣는다(textContent). HTML로 넣지 않는다.
 
 interface Span { text: string; bold: boolean }
-interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; focus: boolean }
+interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
 interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
 interface Row { label: string; value: string; muted: boolean }
 interface Card { icon: string; name: string; description: string; action: Action }
@@ -120,7 +120,7 @@ function button(action: Action, extra = ''): HTMLElement {
       'data-focus': action.focus,
       'aria-busy': busy ? 'true' : null,
       // 누른 뒤 상태가 바뀌기 전에는 다른 버튼을 누를 수 없다. 누른 버튼은 초점을 잃지 않게 살려 두고 누름만 무시한다.
-      disabled: view.busy !== null && !busy,
+      disabled: action.disabled || (view.busy !== null && !busy),
     },
     busy && icon('spin', 16),
     action.label,
