@@ -7,11 +7,12 @@ use std::ops::Range;
 
 /// 지울 때 시도하는 필터 키 수. 규칙이 이보다 많아지면 키가 남으므로 함께 올린다(복구 스크립트도).
 pub const MAX_FILTERS: usize = 64;
-pub const BLOCK_RULES: usize = 4;
-/// 앞의 이만큼(전체 차단과 루프백 허용)은 부팅용 필터로도 넣는다. BFE가 뜨기 전에는 DHCP도 막는다.
-pub const BOOT_RULES: usize = 8;
-/// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
-pub const BOOT_KEY_START: usize = 32;
+pub const BLOCK_RULES: usize = 8;
+/// 앞의 이만큼(차단과 루프백 허용)은 부팅용 필터로도 넣는다. BFE가 뜨기 전에는 DHCP도 막는다.
+pub const BOOT_RULES: usize = 12;
+/// 부팅용 필터의 키 번호 시작 두 벌. 다시 걸 때마다 번갈아 쓴다. 같은 키를 한 트랜잭션에서 지우고 다시 넣으면
+/// 조회는 되는데 BFE에 저장된 부팅용 필터는 사라진다(가상 머신에서 확인). 지우는 범위(MAX_FILTERS) 안이고 다른 키와 겹치지 않아야 한다.
+pub const BOOT_KEY_STARTS: [usize; 2] = [32, 32 + BOOT_RULES];
 /// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 넷이다(plan::check_destinations).
 pub const HOME_KEYS: Range<usize> = 59..63;
 /// 터널 허용의 키 번호.
@@ -29,12 +30,19 @@ pub enum Layer {
     ConnectV6,
     AcceptV4,
     AcceptV6,
+    /// 스택이 스스로 보내는 ICMP 오류
+    IcmpErrorV4,
+    IcmpErrorV6,
+    /// 전송 계층이 버린 받은 패킷. 여기서 막으면 스택이 RST로 답하지 않는다.
+    DiscardV4,
+    DiscardV6,
 }
 
 /// 같은 종류의 조건이 여럿이면 WFP는 그중 하나만 맞아도 통과시킨다(OR). 종류가 다르면 모두 맞아야 한다(AND).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
     Loopback,
+    NotLoopback,
     Protocol(u8),
     /// ICMP 규칙에서는 ICMP 유형이 이 칸에 들어간다(WFP의 FWPM_CONDITION_ICMP_TYPE가 같은 칸이다).
     LocalPort(u16),
@@ -76,6 +84,7 @@ const DHCPV6_SERVERS: Condition =
     Condition::RemoteNetworkV6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128);
 
 /// 나가는 연결과 들어오는 연결을 모두 막고, 루프백, DHCP, NDP만 허용한다. 집 출구는 이것만 영구로 둔다.
+/// 닫힌 포트로 온 패킷에 스택이 스스로 답하는 RST와 ICMP 오류는 연결 계층(ALE)을 거치지 않아 따로 막는다.
 /// DHCP와 NDP는 원격 주소를 링크 안(브로드캐스트, 링크 로컬, 링크 멀티캐스트)으로 묶어 인터넷으로 나가지 못하게 한다.
 pub fn base_rules() -> Vec<Rule> {
     use Condition::*;
@@ -90,6 +99,16 @@ pub fn base_rules() -> Vec<Rule> {
             conditions: Vec::new(),
         })
         .collect();
+    // 루프백은 빼야 이 기기 안의 닫힌 포트가 기다리지 않고 바로 실패한다.
+    for layer in [IcmpErrorV4, IcmpErrorV6, DiscardV4, DiscardV6] {
+        rules.push(Rule {
+            name: "homevpn block automatic reply",
+            layer,
+            permit: false,
+            weight: BLOCK_WEIGHT,
+            conditions: vec![NotLoopback],
+        });
+    }
     for layer in [ConnectV4, ConnectV6, AcceptV4, AcceptV6] {
         rules.push(permit("homevpn permit loopback", layer, vec![Loopback]));
     }
@@ -254,13 +273,24 @@ mod tests {
                 .iter()
                 .any(|rule| rule.layer == layer && rule.conditions.is_empty()));
         }
+        for layer in [
+            Layer::IcmpErrorV4,
+            Layer::IcmpErrorV6,
+            Layer::DiscardV4,
+            Layer::DiscardV6,
+        ] {
+            assert!(blocks
+                .iter()
+                .any(|rule| rule.layer == layer && rule.conditions == [Condition::NotLoopback]));
+        }
     }
 
     #[test]
     fn boot_rules_are_blocks_and_loopback_only() {
         let rules = rules();
-        assert!(rules.len() <= BOOT_KEY_START);
-        const { assert!(BOOT_KEY_START + BOOT_RULES <= HOME_KEYS.start) };
+        assert!(rules.len() <= BOOT_KEY_STARTS[0]);
+        const { assert!(BOOT_KEY_STARTS[0] + BOOT_RULES <= BOOT_KEY_STARTS[1]) };
+        const { assert!(BOOT_KEY_STARTS[1] + BOOT_RULES <= HOME_KEYS.start) };
         const { assert!(HOME_KEYS.end <= TUNNEL_KEY) };
         const { assert!(TUNNEL_KEY < MAX_FILTERS) };
         for rule in &rules[BLOCK_RULES..BOOT_RULES] {

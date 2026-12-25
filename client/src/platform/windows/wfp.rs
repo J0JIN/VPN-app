@@ -6,7 +6,7 @@
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
 use super::rules::{
-    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_START, BOOT_RULES, HOME_KEYS,
+    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_STARTS, BOOT_RULES, HOME_KEYS,
     MAX_FILTERS, TUNNEL_KEY,
 };
 use super::wide;
@@ -133,6 +133,10 @@ fn layer_key(layer: Layer) -> GUID {
         Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         Layer::AcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
         Layer::AcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        Layer::IcmpErrorV4 => FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4,
+        Layer::IcmpErrorV6 => FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6,
+        Layer::DiscardV4 => FWPM_LAYER_INBOUND_TRANSPORT_V4_DISCARD,
+        Layer::DiscardV6 => FWPM_LAYER_INBOUND_TRANSPORT_V6_DISCARD,
     }
 }
 
@@ -151,9 +155,13 @@ fn condition(
     values: &mut ConditionValues,
 ) -> FWPM_FILTER_CONDITION0 {
     let (field_key, match_type, value) = match condition {
-        Condition::Loopback => (
+        Condition::Loopback | Condition::NotLoopback => (
             FWPM_CONDITION_FLAGS,
-            FWP_MATCH_FLAGS_ALL_SET,
+            if matches!(condition, Condition::Loopback) {
+                FWP_MATCH_FLAGS_ALL_SET
+            } else {
+                FWP_MATCH_FLAGS_NONE_SET
+            },
             FWP_CONDITION_VALUE0 {
                 r#type: FWP_UINT32,
                 Anonymous: FWP_CONDITION_VALUE0_0 {
@@ -358,14 +366,25 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
     let engine = Engine::open()?;
     let app_id = AppId::current()?;
     engine.transaction(|engine| {
+        let mut boot_keys = BOOT_KEY_STARTS[0];
+        for index in 0..BOOT_RULES {
+            if filter_action(engine, BOOT_KEY_STARTS[0] + index)?.is_some() {
+                boot_keys = BOOT_KEY_STARTS[1];
+            }
+        }
         remove_all(engine)?;
         add_provider_and_sublayer(engine)?;
         for (index, rule) in rules.iter().enumerate() {
             add_filter(engine, index, rule, FWPM_FILTER_FLAG_PERSISTENT, &app_id)?;
         }
         for (index, rule) in rules.iter().take(BOOT_RULES).enumerate() {
-            let key = BOOT_KEY_START + index;
-            add_filter(engine, key, rule, FWPM_FILTER_FLAG_BOOTTIME, &app_id)?;
+            add_filter(
+                engine,
+                boot_keys + index,
+                rule,
+                FWPM_FILTER_FLAG_BOOTTIME,
+                &app_id,
+            )?;
         }
         Ok(())
     })
@@ -419,17 +438,25 @@ pub fn present() -> bool {
     let Ok(engine) = Engine::open() else {
         return false;
     };
-    let boot_blocks = BOOT_KEY_START..BOOT_KEY_START + BLOCK_RULES;
-    (0..BLOCK_RULES).chain(boot_blocks).all(|index| {
-        let key = filter_key(index);
-        let mut filter: *mut FWPM_FILTER0 = null_mut();
-        if unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } != 0 {
-            return false;
-        }
-        let blocks = unsafe { (*filter).action.r#type } == FWP_ACTION_BLOCK;
-        unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
-        blocks
-    })
+    let blocks = |start: usize| {
+        (start..start + BLOCK_RULES)
+            .all(|index| filter_action(&engine, index) == Ok(Some(FWP_ACTION_BLOCK)))
+    };
+    blocks(0) && BOOT_KEY_STARTS.into_iter().any(blocks)
+}
+
+/// 필터의 동작. 없으면 None.
+fn filter_action(engine: &Engine, index: usize) -> Result<Option<FWP_ACTION_TYPE>, String> {
+    let key = filter_key(index);
+    let mut filter: *mut FWPM_FILTER0 = null_mut();
+    let code = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) };
+    if code == FWP_E_FILTER_NOT_FOUND as u32 {
+        return Ok(None);
+    }
+    check("FwpmFilterGetByKey0", code)?;
+    let action = unsafe { (*filter).action.r#type };
+    unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
+    Ok(Some(action))
 }
 
 #[cfg(test)]

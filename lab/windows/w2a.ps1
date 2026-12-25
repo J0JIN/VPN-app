@@ -66,6 +66,24 @@ Check "3 필터 ${FiltersBlocked}개" ($count -eq $FiltersBlocked) "$count"
 Check-Blocked '3 HTTP, DNS, ping 막힘(IPv6은 캡처로)'
 Check '3 받은 DNS 서버(NAT)로 가는 질의도 막힘' (-not (Test-Dns '10.0.2.3'))
 
+'== 3-1. 이 기기 안의 닫힌 포트'
+# 자동 응답을 막는 필터가 루프백까지 막으면 거부되지 않고 시간 초과까지 기다린다
+$own = (Get-NetIPAddress -AddressFamily IPv4 -PrefixOrigin Dhcp | Select-Object -First 1).IPAddress
+foreach ($address in '127.0.0.1', '::1', $own) {
+    $family = ([Net.IPAddress]$address).AddressFamily
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $client = New-Object Net.Sockets.TcpClient $family
+    $reason = try { $client.Connect($address, 9); '연결됨' } catch { $_.Exception.InnerException.SocketErrorCode }
+    $client.Close()
+    Check "3-1 TCP $address 바로 거부" ($reason -eq 'ConnectionRefused' -and $watch.Elapsed.TotalSeconds -lt 5) "$reason, $([int]$watch.Elapsed.TotalMilliseconds)ms"
+    $udp = New-Object Net.Sockets.UdpClient $family
+    $udp.Client.ReceiveTimeout = 3000
+    $udp.Connect($address, 9)
+    $reason = try { [void]$udp.Send([byte[]](1), 1); [void]$udp.Client.Receive((New-Object byte[] 10)); '받음' } catch { $_.Exception.InnerException.SocketErrorCode }
+    $udp.Close()
+    Check "3-1 UDP $address 도달 불가를 받음" ($reason -eq 'ConnectionReset') "$reason"
+}
+
 '== 11. 연결 전에 맺은 TCP와 ping'
 $answered = $true
 try {
