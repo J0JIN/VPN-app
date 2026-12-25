@@ -1,0 +1,172 @@
+﻿# 서비스 시험 1: 등록, 권한, 연결과 해제, 서비스 강제 종료, 응답 없는 연결 바꾸기, 취소. 끝에 연결한 채 재부팅하고 svc-b.ps1이 이어 간다.
+. '\\vboxsvr\hvshare\svc-common.ps1'
+Remove-Item "$Results\sa-*.pcapng" -ErrorAction SilentlyContinue
+New-HomeConfig $ServiceConfig
+if (Get-Service HomeVPN -ErrorAction SilentlyContinue) { Invoke-HomeVpn $ServiceConfig service, uninstall }
+Invoke-HomeVpn $ServiceConfig disconnect
+$firewall = { @(Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue).Count }
+$firewallBefore = & $firewall
+
+'== 1. 등록'
+Invoke-HomeVpn $ServiceConfig service, install, 'S-1-1-0'
+Check '1 그룹 SID는 거부' ($code -eq 2 -and $output -match '사용자 계정의 SID가 아님' -and -not (Get-Service HomeVPN -ErrorAction SilentlyContinue))
+Copy-Item $Exe "$Local\homevpn.exe" -Force
+& "$Local\homevpn.exe" service install $UserSid 2>&1 | ForEach-Object { Hide "    $_" }
+Check '1 Program Files 밖의 실행 파일은 거부' ($LASTEXITCODE -eq 2 -and -not (Get-Service HomeVPN -ErrorAction SilentlyContinue))
+Remove-Item "$Local\homevpn.exe"
+Invoke-HomeVpn $ServiceConfig service, install, $UserSid | ForEach-Object { Hide $_ }
+Check '1 등록하고 시작함' ($code -eq 0)
+(Get-Service HomeVPN).WaitForStatus('Running', '00:00:10')
+$service = Get-CimInstance Win32_Service -Filter "Name='HomeVPN'"
+"    $(Hide $service.PathName) $($service.StartName) $($service.StartMode) $($service.State)"
+Check '1 LocalSystem, 자동 시작, 따옴표 있는 경로' ($service.StartName -eq 'LocalSystem' -and $service.StartMode -eq 'Auto' -and $service.PathName -eq "`"$Exe`" service run $UserSid" -and $service.State -eq 'Running')
+Check '1 등록만으로는 필터도 연결도 없음' ((Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
+Invoke-HomeVpn $ServiceConfig service, install, $UserSid | ForEach-Object { Hide $_ }
+Check '1 다시 등록은 거부' ($code -eq 2 -and $output -match '이미 있음')
+Invoke-HomeVpn $ServiceConfig service, run, $UserSid | ForEach-Object { Hide $_ }
+Check '1 service run을 직접 부르면 거부' ($code -eq 2 -and $output -match '서비스 관리자만')
+
+'== 2. 권한'
+Start-Agent user
+Start-Agent other
+$answer = Invoke-Agent user '"admin=$(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) sid=$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"'
+Check '2 정한 사용자의 일반 권한으로 돎(시험이 유효함)' ($answer -eq "admin=False sid=$UserSid")
+if ($failed) { Stop-Agent user; Stop-Agent other; "합계: 실패 $failed. 시험할 수 없어 멈춤"; exit $failed }
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '2 정한 사용자: 상태 조회' ($answer -match '"ok":true' -and $answer -match '"DISCONNECTED"')
+$answer = Invoke-Agent user (Request '{"command":"exits"}')
+Check '2 출구 목록은 이름과 종류만' ($answer -match '"home"' -and $answer -match '"seoul"' -and $answer -match '"connect_timeout_seconds":15' -and $answer -notmatch '\d+\.\d+\.\d+\.\d+|key|=')
+Move-Item $ServiceConfig "$ServiceConfig.away"
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Move-Item "$ServiceConfig.away" $ServiceConfig
+Check '2 설정 파일 없음을 따로 알림' ($answer -match '"kind":"no_config"')
+$answer = Invoke-Agent user (Request '{"command":"status","config":"C:\\x.json"}')
+Check '2 모르는 필드는 거부' ($answer -match '"ok":false')
+$answer = Invoke-Agent user (Connect-Text 'nowhere')
+Check '2 설정에 없는 출구는 거부' ($answer -match '설정에 없는 출구')
+$answer = Invoke-Agent user 'try { $p = New-Object IO.Pipes.NamedPipeServerStream("HomeVPN", "InOut", 4); "만들어짐" } catch { $_.Exception.GetBaseException().GetType().Name }'
+Check '2 같은 이름의 파이프를 만들지 못함' ($answer -ne '만들어짐' -and $answer -ne '답 없음')
+$answer = Invoke-Agent other (Request '{"command":"status"}')
+Check '2 다른 계정(LOCAL SERVICE)은 거부' ($answer -match 'UnauthorizedAccessException')
+$answer = Invoke-Agent user 'sc.exe stop HomeVPN; "code=$LASTEXITCODE"; sc.exe config HomeVPN start= disabled; "code=$LASTEXITCODE"; sc.exe delete HomeVPN; "code=$LASTEXITCODE"'
+Check '2 정한 사용자: 중지, 설정 변경, 삭제는 거부' (@([regex]::Matches($answer, 'code=5')).Count -eq 3 -and (Get-Service HomeVPN).Status -eq 'Running')
+Stop-Service HomeVPN -ErrorAction Stop
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '2 서비스가 멈추면 파이프가 없음' ($answer -match '예외 TimeoutException')
+$answer = Invoke-Agent user 'sc.exe query HomeVPN'
+Check '2 정한 사용자가 멈춤을 알 수 있음' ($answer -match 'STOPPED')
+$answer = Invoke-Agent other 'sc.exe start HomeVPN; "code=$LASTEXITCODE"'
+Check '2 다른 계정은 시작도 거부' ($answer -match 'code=5')
+$answer = Invoke-Agent user 'sc.exe start HomeVPN | Out-Null; "code=$LASTEXITCODE"'
+Start-Sleep 2
+Check '2 정한 사용자: 시작' ($answer -eq 'code=0' -and (Get-Service HomeVPN).Status -eq 'Running')
+
+'== 3. 연결'
+Send-Agent user (Connect-Text home)
+Wait-PipeState CONNECTED
+$answer = Receive-Agent user
+Check '3 정한 사용자의 연결' ($answer -match '"ok":true')
+Check '3 보호되지 않는 상태로 보인 적이 없음' ($seen[$seen.Count - 1] -eq 'CONNECTED/True' -and -not ($seen -match '/False|오류'))
+$connected = @(Get-ConnectProcess)
+Check '3 연결 프로세스 하나, 필터 수' ($connected.Count -eq 1 -and (Get-OwnFilterCount) -eq $FiltersHomeConnected) "$($connected.Count), $(Get-OwnFilterCount)"
+$address = "$(& curl.exe -4 -s -m 5 -w ' curl=%{errormsg} %{time_total}s' http://1.1.1.1/)".Trim()
+Check '3 송신 IP가 집' ($address -like "$HomeAddress*") $address
+$answer = Invoke-Agent user (Connect-Text home)
+Check '3 연결 중의 연결은 거부' ($answer -match '이미 연결돼')
+$answer = Invoke-Agent user (Connect-Text seoul)
+Check '3 다른 출구는 거부' ($answer -match '먼저 해제' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+$answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+Check '3 본 상태와 다르면 해제하지 않음' ($answer -match '"kind":"state_changed"' -and (Get-OwnFilterCount) -eq $FiltersHomeConnected)
+$saved = (Get-Item "$Data\state\state.json").LastWriteTime
+1..5 | ForEach-Object { Start-Sleep -Milliseconds 600; [void](Get-PipeStatus) }
+Check '3 조회가 상태 파일을 쓰지 않음' ((Get-Item "$Data\state\state.json").LastWriteTime -eq $saved)
+Check '3 Windows 방화벽 규칙이 생기지 않음' ((& $firewall) -eq $firewallBefore) "$firewallBefore -> $(& $firewall)"
+
+'== 4. 서비스 강제 종료'
+$servicePid = Get-ServicePid
+Start-Capture sa-service-killed
+Start-Flood
+Stop-Process -Id $servicePid -Force
+$killed = [Diagnostics.Stopwatch]::StartNew()
+while ((Get-ServicePid) -in 0, $servicePid -and $killed.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 100 }
+Check '4 서비스가 다시 뜸' ((Get-ServicePid) -notin 0, $servicePid) "$([math]::Round($killed.Elapsed.TotalSeconds, 1))초"
+Wait-PipeState CONNECTED 10
+Start-Sleep 3
+Stop-Flood '4'
+Stop-Capture sa-service-killed
+Check '4 같은 연결 프로세스로 CONNECTED' ($seen[$seen.Count - 1] -eq 'CONNECTED/True' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+
+'== 5. 응답 없는 연결 바꾸기'
+# 터널의 데이터는 연결 프로세스가 옮기므로 멈춰 세우면 터널만 응답하지 않는다. 앞 단계에서 서비스가 바뀌었으니 기록 파일로 찾는 것도 함께 본다
+Check '5 연결 프로세스를 멈춰 세움(시험이 유효함)' ([N.P]::NtSuspendProcess((Get-Process -Id $connected[0].ProcessId).Handle) -eq 0)
+Wait-PipeState BLOCKED
+$status = (Get-PipeStatus).status
+Check '5 BLOCKED, 차단 유지, 이유는 터널 응답 없음' ($status.state -eq 'BLOCKED' -and $status.killswitch_active -and $status.error -match '터널 응답 없음') $status.error
+$answer = Invoke-Agent user (Connect-Text seoul)
+Check '5 다른 출구로는 끝내지 않음' ($answer -match '먼저 해제' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+Start-Capture sa-replace
+Start-Flood
+Send-Agent user (Connect-Text home)
+Wait-PipeState CONNECTED
+$answer = Receive-Agent user
+Stop-Flood '5'
+Stop-Capture sa-replace
+Check '5 같은 출구로 다시 연결' ($answer -match '"ok":true' -and $seen[$seen.Count - 1] -eq 'CONNECTED/True' -and -not ($seen -match '/False|오류'))
+$replaced = @(Get-ConnectProcess)
+Check '5 연결 프로세스가 새것 하나' ($replaced.Count -eq 1 -and $replaced[0].ProcessId -ne $connected[0].ProcessId)
+$answer = Invoke-Agent user (Disconnect-Text CONNECTED)
+Check '5 정한 사용자의 해제' ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
+
+'== 6. 서비스가 띄우지 않은 연결'
+Start-Connect
+Wait-Connect
+[void][N.P]::NtSuspendProcess($holder.Handle)
+Wait-PipeState BLOCKED
+$answer = Invoke-Agent user (Connect-Text home)
+Check '6 관리자가 직접 띄운 연결은 끝내지 않음' ($answer -match '이 서비스가 띄우지 않아' -and -not $holder.HasExited -and (Get-OwnFilterCount) -eq $FiltersHomeConnected)
+Stop-Process -Id $holder.Id -Force
+Start-Sleep 1
+$answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+Check '6 끝난 뒤 해제' ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0)
+
+'== 7. 연결을 시작하자마자 취소'
+function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까지 차단이 이어지는지
+    $answer = Invoke-Agent user (Connect-Text $Exit)
+    $state = (Get-PipeStatus).status
+    Check "7 ${Name}: CONNECTING이고 차단됨(시험이 유효함)" ($answer -match '"ok":true' -and $state.state -eq 'CONNECTING' -and $state.killswitch_active) $state.state
+    $script:cancelled = (Get-ConnectProcess)[0]
+    $filters = Get-OwnFilterCount
+    Send-Agent user "`$w = [Diagnostics.Stopwatch]::StartNew(); $(Disconnect-Text CONNECTING); `$w.Elapsed.TotalSeconds"
+    $counts = @(); $pending = 0
+    $file = 'C:\Users\Public\hvsvc-user\answer.txt'
+    while (-not (Test-Path $file) -and $counts.Count -lt 200) {
+        $alive = @(Get-Process -Id $script:cancelled.ProcessId -ErrorAction SilentlyContinue).Count
+        $count = Get-OwnFilterCount
+        # 필터를 읽은 뒤에도 연결 프로세스가 살아 있을 때만 센다
+        if ($alive -and (Get-Process -Id $script:cancelled.ProcessId -ErrorAction SilentlyContinue)) { $counts += $count }
+        if ((Get-PipeStatus).pending.command -eq 'disconnect') { $pending++ }
+    }
+    $answer = Receive-Agent user
+    Check "7 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
+    "    연결 프로세스가 사는 동안의 필터 수: $($counts -join ' ') (시작 $filters), 해제 중으로 답한 횟수 $pending"
+    Check "7 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" (-not ($counts | Where-Object { $_ -lt $FiltersHomeBlocked }))
+}
+$mixed = [IO.File]::ReadAllText($ServiceConfig) | ConvertFrom-Json
+$mixed.exits.seoul.public_key = [Convert]::ToBase64String([byte[]](1..32))
+[IO.File]::WriteAllText($ServiceConfig, ($mixed | ConvertTo-Json -Depth 5))
+Test-Cancel '서울' seoul
+Send-Request udp-off
+Send-Request relay-off
+Test-Cancel '집' home
+Send-Request udp-on
+Send-Request relay-on
+
+'== 8. 연결한 채 재부팅'
+$answer = Invoke-Agent user (Connect-Text home)
+Wait-PipeState CONNECTED
+Check '8 재부팅 전 CONNECTED' ($seen[$seen.Count - 1] -eq 'CONNECTED/True')
+Stop-Agent user
+Stop-Agent other
+"합계: 실패 $failed. 재부팅"
+"exit=$failed" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii
+Restart-Computer -Force
