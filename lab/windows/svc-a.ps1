@@ -61,6 +61,16 @@ Check '2 설치 뒤에 권한이 풀린 파일이 생기면 연결을 거부' ($
 $answer = Invoke-Agent user (Disconnect-Text DISCONNECTED)
 Check '2 그때의 해제는 파일을 건드리지 않음' ($answer -match '상태 파일은 남김' -and (& $logs) -eq $before)
 Remove-Item $loose
+$outside = 'C:\Users\Public\hvsvc-ca.pem'
+$original = [IO.File]::ReadAllText($ServiceConfig)
+$changed = $original | ConvertFrom-Json
+Copy-Item $changed.homes.home.control_ca $outside
+$changed.homes.home.control_ca = $outside
+[IO.File]::WriteAllText($ServiceConfig, ($changed | ConvertTo-Json -Depth 5))
+$answer = Invoke-Agent user (Connect-Text home)
+Check '2 일반 사용자가 바꿀 수 있는 곳의 CA는 거부' ($answer -match '관리자만' -and -not (Get-ConnectProcess))
+[IO.File]::WriteAllText($ServiceConfig, $original)
+Remove-Item $outside
 $answer = Invoke-Agent user 'try { $p = New-Object IO.Pipes.NamedPipeServerStream("HomeVPN", "InOut", 4); "만들어짐" } catch { $_.Exception.GetBaseException().GetType().Name }'
 Check '2 같은 이름의 파이프를 만들지 못함' ($answer -ne '만들어짐' -and $answer -ne '답 없음')
 $answer = Invoke-Agent other (Request '{"command":"status"}')

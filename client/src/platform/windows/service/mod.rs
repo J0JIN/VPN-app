@@ -317,7 +317,8 @@ fn check_files() -> Result<(), String> {
     if !config.exists() {
         return Ok(());
     }
-    let state = crate::load_config()?.state_dir;
+    let config = crate::load_config()?;
+    let state = &config.state_dir;
     let inside = state.starts_with(directory)
         && !state
             .components()
@@ -328,6 +329,20 @@ fn check_files() -> Result<(), String> {
             state.display(),
             directory.display()
         ));
+    }
+    // CA나 키를 바꿔 놓으면 다른 곳을 집으로 믿고 연결한다. 설정 폴더 밖에 있을 수도 있다.
+    let home_files = config.homes.values().flat_map(|home| {
+        [
+            &home.control_ca,
+            &home.control_certificate,
+            &home.control_key,
+        ]
+    });
+    for file in home_files.chain([&config.private_key_file]) {
+        // 아직 없는 파일은 만들 수 있는 사람을 본다. 없다는 것은 연결할 때 알린다.
+        let missing = !file.exists();
+        let place = file.parent().filter(|_| missing).unwrap_or(file);
+        access::check_admin_only(place)?;
     }
     Ok(())
 }
