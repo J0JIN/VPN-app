@@ -36,7 +36,7 @@ mod turn;
 use config::{Config, Exit};
 use plan::{Event, PathMode, Saved, State};
 use std::fs;
-use std::net::{SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -141,16 +141,18 @@ fn verify(exit: &Exit, reach_check: SocketAddrV4, timeout: Duration) -> Result<(
         }
     }
     log("송신 IP 확인");
-    check_forwarding(reach_check, deadline, &|| false)?;
+    check_forwarding(reach_check, exit.tunnel_address, deadline, &|| false)?;
     log("전달 확인");
     Ok(())
 }
 
 /// 터널을 거쳐 출구 밖의 대상과 TCP 연결이 맺어지는지 본다. 출구의 전달과 주소 변환이 동작한다는 증거다.
 /// 연결만 보고 응답은 읽지 않으므로 대상이 무엇을 답하든 송신 IP 판정에는 영향이 없다.
+/// 집 출구에서는 대상이 차단표가 허용한 제어 서버일 수 있다. 터널 밖으로 이어진 연결은 증거가 아니므로 내 주소도 본다.
 /// cancelled가 참이 되면 마감 전에 멈춘다.
 fn check_forwarding(
     target: SocketAddrV4,
+    tunnel_address: Ipv4Addr,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -161,7 +163,14 @@ fn check_forwarding(
         let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
         let attempt = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
         match TcpStream::connect_timeout(&target.into(), attempt) {
-            Ok(_) => return Ok(()),
+            Ok(stream) => {
+                return match stream.local_addr() {
+                    Ok(local) if local.ip() == tunnel_address => Ok(()),
+                    local => Err(format!(
+                        "전달 확인 실패({target}): 터널 밖으로 이어짐({local:?})"
+                    )),
+                }
+            }
             Err(error) if Instant::now() >= deadline => {
                 return Err(format!("전달 확인 실패({target}): {error}"))
             }
@@ -526,5 +535,24 @@ fn main() -> ExitCode {
             log(&error);
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarding_check_rejects_connections_outside_the_tunnel() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(target) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let check = |tunnel| check_forwarding(target, tunnel, deadline, &|| false);
+        assert_eq!(check(Ipv4Addr::LOCALHOST), Ok(()));
+        assert!(check(Ipv4Addr::new(10, 99, 0, 1))
+            .unwrap_err()
+            .contains("터널 밖으로 이어짐"));
     }
 }

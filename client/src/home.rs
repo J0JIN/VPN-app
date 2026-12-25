@@ -6,9 +6,9 @@
 //! 차단표는 처음에 건다. 이 프로세스의 소켓만(Linux는 표시 FWMARK, Windows는 실행 파일로 구별) 바깥으로 나갈 수 있고,
 //! 나갈 곳은 단계마다 좁힌다: 제어 서버와 STUN → 그에 더해 중계 서버와 Home Agent가 알려 준 후보
 //! → ICE가 고른 상대 하나(중계면 중계 서버).
-//! Linux는 마지막 단계에도 제어 서버를 남긴다.
+//! 복구할 때 다시 부르는 제어 서버는 마지막 단계에도 남긴다.
 //!
-//! 이어졌던 경로가 끊기면(Linux) RECOVERING으로 바꾸고 같은 집으로 처음부터 다시 잇는다. 그동안 차단표, 터널 인터페이스,
+//! 이어졌던 경로가 끊기면 RECOVERING으로 바꾸고 같은 집으로 처음부터 다시 잇는다. 그동안 차단표, 터널 인터페이스,
 //! 터널 경로, DNS는 그대로라 일반 트래픽은 터널로만 향하고, 갈 곳이 없어 사라진다.
 
 use crate::config::{Config, Exit, Home};
@@ -34,6 +34,8 @@ const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// 복구는 5분 동안 되풀이하므로 조회를 줄여 같은 제한(분당 120회) 안에 머문다.
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// 한 번의 복구 시도와 대기가 연결 제한 시간보다 이만큼 넘게 걸리면 절전한 것으로 본다.
+const SLEPT: Duration = Duration::from_secs(60);
 /// 복구 시도 사이의 대기(초). 마지막 값을 되풀이한다.
 const RECOVERY_DELAYS: [u64; 4] = [1, 2, 5, 10];
 
@@ -144,16 +146,18 @@ struct Tunnel {
     exit: Exit,
 }
 
-/// 자격 증명을 받아 중계 서버에 할당한다. 돌려주는 것은 중계 서버의 주소다.
+/// 자격 증명을 받아 중계 서버에 할당한다. 안쪽 값은 중계 서버의 주소나 중계를 쓰지 못하는 까닭이고,
+/// 바깥 오류는 차단표를 바꾸지 못한 것이다(auto라도 이 시도를 끝낸다).
 fn add_relay(
     home: &Home,
     control: &ControlClient,
     session: &str,
     link: &mut IceLink,
-) -> Result<SocketAddrV4, String> {
-    let credentials = control
-        .relay_credentials(session)
-        .map_err(|error| control::relay_refusal(&error))?;
+) -> Result<Result<SocketAddrV4, String>, String> {
+    let credentials = match control.relay_credentials(session) {
+        Ok(credentials) => credentials,
+        Err(error) => return Ok(Err(control::relay_refusal(&error))),
+    };
     if let Some(percent) = credentials.used_percent {
         crate::log(&format!("이번 달 중계 한도의 {percent}%를 씀"));
     }
@@ -162,8 +166,9 @@ fn add_relay(
         Destination::Udp(home.stun_server),
         Destination::Udp(credentials.server),
     ])?;
-    link.add_relay(&credentials, &signals::stopping)?;
-    Ok(credentials.server)
+    Ok(link
+        .add_relay(&credentials, &signals::stopping)
+        .map(|()| credentials.server))
 }
 
 /// 차단표, 후보 교환, ICE, WireGuard, 정책 라우팅, DNS까지. 검증은 어댑터가 도는 동안 한다.
@@ -176,8 +181,7 @@ fn establish(
     mut recovery: Option<&mut Recovery>,
 ) -> Result<Tunnel, Failure> {
     let control_server = Destination::Tcp(home.control_server);
-    let stun_server = Destination::Udp(home.stun_server);
-    net::apply_home_killswitch(&[control_server.clone(), stun_server.clone()])?;
+    net::apply_home_killswitch(&[control_server.clone(), Destination::Udp(home.stun_server)])?;
     crate::log("차단표 적용");
     // 처음 연결할 때는 아직 터널 경로가 없다. 복구할 때는 바깥 주소가 바뀌었을 수 있다.
     #[cfg(target_os = "linux")]
@@ -211,7 +215,7 @@ fn establish(
     }
     let relay = match mode {
         PathMode::Direct => Err("--path direct".to_string()),
-        PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link),
+        PathMode::Auto | PathMode::Relay => add_relay(home, &control, &session.session, &mut link)?,
     };
     let exhausted = matches!(&relay, Err(error) if error == control::RELAY_QUOTA_EXHAUSTED);
     if let Some(recovery) = recovery.as_deref_mut() {
@@ -246,15 +250,13 @@ fn establish(
             OFFER_POLL_INTERVAL
         });
     };
-    let mut destinations = vec![control_server.clone()];
-    if mode != PathMode::Relay {
-        destinations.push(Destination::UdpHosts(candidate_addresses(&offer)));
-        destinations.push(stun_server);
-    }
-    if let Ok(server) = &relay {
-        destinations.push(Destination::Udp(*server));
-    }
-    net::apply_home_killswitch(&destinations)?;
+    net::apply_home_killswitch(&plan::check_destinations(
+        home.control_server,
+        home.stun_server,
+        candidate_addresses(&offer),
+        relay.as_ref().ok().copied(),
+        mode,
+    ))?;
     crate::log("후보 교환");
     link.start(&offer, true, &|_| true)?;
     link.connect(deadline, &signals::stopping)
@@ -273,12 +275,8 @@ fn establish(
         _ => return Err("선택된 경로가 요청과 맞지 않음".into()),
     };
     // 이제 나갈 곳은 선택된 상대(중계면 중계 서버) 하나다. 선택된 쌍이 다른 상대로 바뀌면 막혀 경로 단절이 된다.
-    // 연결 뒤에는 제어 서버를 부르지 않아 Windows에서는 그 허용도 뺀다.
-    let mut destinations = vec![Destination::Udp(remote)];
-    if cfg!(target_os = "linux") {
-        destinations.insert(0, control_server);
-    }
-    net::apply_home_killswitch(&destinations)?;
+    // 제어 서버는 복구할 때 다시 부르므로 남긴다.
+    net::apply_home_killswitch(&[control_server, Destination::Udp(remote)])?;
     crate::log(&format!(
         "ICE 연결: {} {} ↔ {} {}",
         pair[0].0, pair[0].1, pair[1].0, pair[1].1
@@ -300,14 +298,12 @@ fn establish(
     };
     let exit = tunnel_exit(home, adapter);
     let private_key = crate::read_private_key(&config.private_key_file)?;
-    if recovery.is_none() {
-        net::setup_tunnel(&exit, &private_key)?;
-        net::setup_routing(None)?;
-    }
-    #[cfg(target_os = "linux")]
     if recovery.is_some() {
         net::set_peer(&exit, &private_key)?;
     } else {
+        net::setup_tunnel(&exit, &private_key)?;
+        net::setup_routing(None)?;
+        #[cfg(target_os = "linux")]
         net::allow_replies(&net::host_addresses(&[INTERFACE])?)?;
     }
     let wireguard = SocketAddr::from((Ipv4Addr::LOCALHOST, net::tunnel_listen_port()?));
@@ -356,7 +352,7 @@ fn verify(exit: &Exit, deadline: Instant, abandoned: &AtomicBool) -> Result<Ipv4
     };
     crate::log(&format!("집 송신 IP(Agent 진단 포트): {home_ip}"));
     let target = exit.reach_check.expect("집 출구는 전달 확인 대상이 있음");
-    crate::check_forwarding(target, deadline, &cancelled)?;
+    crate::check_forwarding(target, exit.tunnel_address, deadline, &cancelled)?;
     crate::log("전달 확인");
     Ok(home_ip)
 }
@@ -452,12 +448,7 @@ fn run_tunnel(
     Outcome::Failed { event, error }
 }
 
-/// Windows는 주소가 사라진 것을 아직 보지 않는다(ice.rs의 recovers).
-const PATH_CUT: &str = if cfg!(target_os = "linux") {
-    "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)"
-} else {
-    "경로 단절(ICE 동의 확인 실패)"
-};
+const PATH_CUT: &str = "경로 단절(ICE 동의 확인 실패 또는 이 기기의 주소가 사라짐)";
 
 /// 끊긴 경로를 같은 집으로 다시 잇는다. 다른 출구는 시도하지 않고 --path도 처음 값을 지킨다.
 fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut Saved) -> Outcome {
@@ -465,7 +456,7 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
         event: Event::VerificationFailed,
         error: format!("{error}: {PATH_CUT}"),
     };
-    let limit = Instant::now() + RECOVERY_LIMIT;
+    let mut limit = Instant::now() + RECOVERY_LIMIT;
     let mut recovery = Recovery {
         was_relayed: saved.path == Some(LinkPath::Relay),
         last_chance: false,
@@ -478,6 +469,7 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
     }
     crate::log(&format!("{name}: RECOVERING ({PATH_CUT})"));
     for attempt in 0.. {
+        let started = Instant::now();
         let timeout = Duration::from_secs(config.connect_timeout_seconds);
         let deadline = limit.min(Instant::now() + timeout);
         let error = match establish(config, home, mode, saved, deadline, Some(&mut recovery)) {
@@ -506,6 +498,10 @@ fn recover(config: &Config, name: &str, home: &Home, mode: PathMode, saved: &mut
                 return Outcome::Stopped;
             }
             std::thread::sleep(LOOP_WAIT.min(resume.saturating_duration_since(Instant::now())));
+        }
+        // Windows의 Instant는 절전한 시간도 센다. 한 번의 시도는 이렇게 길 수 없으므로 자다 깬 것이다. 5분을 새로 센다.
+        if started.elapsed() > timeout + SLEPT {
+            limit = Instant::now() + RECOVERY_LIMIT;
         }
         if Instant::now() >= limit {
             return blocked(format!("5분 안에 복구하지 못함({error})"));
@@ -581,8 +577,7 @@ pub fn connect(
             error: failure.error,
         },
     };
-    // Windows의 복구는 아직 없다(차단표 전환을 가상 머신에서 확인한 뒤 켠다).
-    while cfg!(target_os = "linux") && matches!(outcome, Outcome::Cut) {
+    while matches!(outcome, Outcome::Cut) {
         outcome = recover(config, name, home, mode, &mut saved);
     }
     let (event, error) = match outcome {
@@ -612,6 +607,14 @@ pub fn connect(
     };
     saved.last_checked_unix = Some(crate::now_unix());
     crate::block(&mut saved, event, error)?;
+    // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널 허용이 사라진 지금은 다시 걸 수 있다.
+    #[cfg(windows)]
+    if !net::killswitch_present() {
+        crate::log(&match net::restore_home_killswitch() {
+            Ok(()) => "차단표가 없어 다시 걸었음. 그 사이 보호되지 않았을 수 있음".to_string(),
+            Err(error) => format!("차단표 다시 걸기 실패: {error}"),
+        });
+    }
     crate::store(config, &saved)?;
     #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(holder::pid_path(config));

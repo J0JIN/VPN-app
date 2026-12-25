@@ -15,16 +15,20 @@ Wait-Connect
 Stop-Capture hd-connecting
 Check-Connected '1'
 Start-Capture hd-nic-lost
+Start-Cut
 Disable-NetAdapter -Name $first -Confirm:$false
-$lost = [Diagnostics.Stopwatch]::StartNew()
 $plain = Test-Plain
 Check '2 첫 NIC를 끈 뒤 평문이 둘째 NIC로 나가지 않음' (-not ($plain.http -or $plain.dns -or $plain.ping)) (Format-Plain $plain)
-[void]$holder.WaitForExit(60000)
-"  첫 NIC를 끈 뒤 $([math]::Round($lost.Elapsed.TotalSeconds, 1))초에 끝남"
-Show-Connect
-Check-Failed '2' '경로 단절'
+Check-Recovering '2'
+Start-Sleep 10
+Enable-NetAdapter -Name $first -Confirm:$false
+Check-Recovered '2'
 Stop-Capture hd-nic-lost
+Start-Cut
+Disable-NetAdapter -Name $first -Confirm:$false
+Check-Recovering '2 다시 끄면'
 Invoke-HomeVpn $HomeConfig disconnect
+Check '2 복구 중 disconnect로 연결 프로세스가 끝남' ($code -eq 0 -and $holder.WaitForExit(1000) -and $holder.ExitCode -eq 0)
 Check '2 disconnect 뒤 둘째 NIC로 인터넷이 됨(막은 것이 차단표였음)' ($code -eq 0 -and (Test-Http))
 Enable-NetAdapter -Name $first -Confirm:$false
 "합계: 실패 $failed"

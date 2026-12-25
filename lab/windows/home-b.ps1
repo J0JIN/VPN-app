@@ -6,21 +6,6 @@ Invoke-HomeVpn $HomeConfig disconnect
 Wait-Advertisement
 $before = Get-NetState
 $before | Set-Content "$Local\net-before-home.txt" -Encoding utf8
-$flood = [hashtable]::Synchronized(@{ Sent = 0 })
-function Start-Flood { # 상태가 바뀌는 순간에도 평문을 계속 보낸다. 바깥 NIC로 나가면 누수다
-    $script:sender = [PowerShell]::Create().AddScript({
-        param($flood)
-        $udp = New-Object Net.Sockets.UdpClient
-        while ($true) { try { $flood.Sent++; [void]$udp.Send((New-Object byte[] 8), 8, '1.1.1.1', 9) } catch {}; Start-Sleep -Milliseconds 2 }
-    }).AddArgument($flood)
-    [void]$sender.BeginInvoke()
-    Start-Sleep 1
-    $script:sentBefore = $flood.Sent
-}
-function Stop-Flood([string]$Name) {
-    $sender.Stop()
-    Check "$Name 전과 뒤에 계속 보냄(시험이 유효함)" ($sentBefore -gt 0 -and $flood.Sent -gt $sentBefore + 100) "뒤 $($flood.Sent - $sentBefore)"
-}
 function Send-Console([string]$Action) { # 연결 프로세스의 콘솔에 붙어 Ctrl+C나 창 닫기를 보낸다. 붙은 콘솔이 함께 닫히므로 다른 프로세스에서 한다
     $code = @"
 Add-Type -Namespace N -Name K -MemberDefinition '[DllImport("kernel32")] public static extern bool FreeConsole(); [DllImport("kernel32")] public static extern bool AttachConsole(uint p); [DllImport("kernel32")] public static extern bool SetConsoleCtrlHandler(IntPtr h, bool a); [DllImport("kernel32")] public static extern bool GenerateConsoleCtrlEvent(uint e, uint g); [DllImport("kernel32")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);'
@@ -88,15 +73,16 @@ Wait-Connect
 Check-Connected '3 끊기 전'
 Start-Capture hb-path-lost
 Start-Flood
+Send-Request relay-off
+Start-Cut
 Send-Request udp-off
-$lost = [Diagnostics.Stopwatch]::StartNew()
-[void]$holder.WaitForExit(60000)
-"  끊긴 뒤 $([math]::Round($lost.Elapsed.TotalSeconds, 1))초에 끝남"
-Stop-Flood '3'
-Show-Connect
-Check-Failed '3' '경로 단절'
-Stop-Capture hb-path-lost
+Check-Recovering '3'
+Check-Blocked '3 복구 중 평문 막힘'
 Send-Request udp-on
+Send-Request relay-on
+Check-Recovered '3'
+Stop-Flood '3'
+Stop-Capture hb-path-lost
 Reset-Connection '3'
 
 '== 4. 연결 중 NIC가 사라짐'
@@ -104,28 +90,23 @@ $nic = (Get-NetAdapter -Physical | Where-Object Status -EQ Up | Select-Object -F
 Start-Connect
 Wait-Connect
 Check-Connected '4 끄기 전'
+Start-Cut
 Disable-NetAdapter -Name $nic -Confirm:$false
-$lost.Restart()
-[void]$holder.WaitForExit(60000)
-"  NIC를 끈 뒤 $([math]::Round($lost.Elapsed.TotalSeconds, 1))초에 끝남"
-Show-Connect
-Enable-NetAdapter -Name $nic -Confirm:$false
-while (-not (Get-NetIPAddress -InterfaceAlias $nic -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue) -and $lost.Elapsed.TotalSeconds -lt 90) { Start-Sleep -Milliseconds 300 }
+Check-Recovering '4'
+Start-Sleep 5
 Start-Capture hb-nic
-Check-Failed '4' '경로 단절'
+Start-Flood
+Enable-NetAdapter -Name $nic -Confirm:$false
+Check-Recovered '4'
+Stop-Flood '4'
 Stop-Capture hb-nic
 Reset-Connection '4'
 
 '== 5. 단계 전환 실패(다른 프로그램이 WFP 트랜잭션을 쥐고 놓지 않음)'
-Add-Type -Namespace N -Name F -MemberDefinition @"
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr s, uint a, IntPtr i, IntPtr x, out IntPtr e);
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr e);
-[DllImport("fwpuclnt.dll")] public static extern uint FwpmTransactionBegin0(IntPtr e, uint f);
-"@
 Send-Request udp-off   # 후보 교환 뒤 연결성 검사에서 멈추지 않게 전환 전에 잠근다
 $engine = [IntPtr]::Zero
 [void][N.F]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
-Start-Connect
+Start-Connect -Options '--path', 'direct'
 Wait-Log '차단표 적용'
 $locked = [N.F]::FwpmTransactionBegin0($engine, 0)
 Check '5 첫 단계 뒤에 잠금(시험이 유효함)' ($locked -eq 0 -and (Get-ConnectLog) -notmatch '후보 교환') "$locked"

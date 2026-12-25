@@ -7,9 +7,9 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::{SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,6 +91,8 @@ pub struct ControlClient {
     config: Arc<ClientConfig>,
     /// 클라이언트의 차단표 아래에서는 터널 밖으로 보내는 소켓만 제어 서버에 닿는다.
     outside_tunnel: bool,
+    /// 처음 이어진 연결의 내 주소. Windows에서 다음 요청이 같은 NIC를 쓴다. 연결을 다시 시도할 때는 새로 만든다.
+    local: OnceLock<Ipv4Addr>,
 }
 
 fn unreachable(context: &str) -> impl Fn(std::io::Error) -> ControlError + '_ {
@@ -132,6 +134,7 @@ impl ControlClient {
             address,
             config: Arc::new(config),
             outside_tunnel: false,
+            local: OnceLock::new(),
         })
     }
 
@@ -152,7 +155,12 @@ impl ControlClient {
         let connection = ClientConnection::new(self.config.clone(), server_name)
             .map_err(|error| ControlError::Unreachable(format!("TLS 시작 실패: {error}")))?;
         let socket = if self.outside_tunnel {
-            crate::net::tcp_connect_outside_tunnel(self.address, TIMEOUT)
+            crate::net::tcp_connect_outside_tunnel(self.address, self.local.get().copied(), TIMEOUT)
+                .inspect(|stream| {
+                    if let Ok(SocketAddr::V4(local)) = stream.local_addr() {
+                        let _ = self.local.set(*local.ip());
+                    }
+                })
         } else {
             TcpStream::connect_timeout(&self.address.into(), TIMEOUT)
         }

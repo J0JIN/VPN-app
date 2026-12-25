@@ -1,17 +1,19 @@
 //! 집 직접 연결이 쓰는 소켓: NIC 주소 목록, 터널 밖으로 묶기, 읽기 기다리기.
 
 use super::{last_error, os_error};
+use crate::plan::INTERFACE;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::ptr::null_mut;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IF_MAX_STRING_SIZE;
 use windows_sys::Win32::Networking::WinSock::{
-    setsockopt, IpDadStatePreferred, WSAIoctl, WSAPoll, AF_INET, IPPROTO_IP, IP_UNICAST_IF, POLLIN,
-    SIO_UDP_CONNRESET, SOCKET, WSAPOLLFD,
+    bind, connect, setsockopt, socket, IpDadStatePreferred, WSAIoctl, WSAPoll, AF_INET,
+    INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_TCP, IP_UNICAST_IF, POLLIN, POLLOUT,
+    SIO_UDP_CONNRESET, SOCKADDR_IN, SOCKET, SOCK_STREAM, WSAEWOULDBLOCK, WSAPOLLFD,
 };
 
 struct Address {
@@ -69,7 +71,7 @@ pub fn host_addresses(excluded_interfaces: &[&str]) -> Result<Vec<Ipv4Addr>, Str
 
 /// 이 주소가 있는 NIC로만 내보낸다. 주소에 바인드한 것만으로도 그 NIC로 나가지만, 약한 호스트 송신이 켜져 있으면
 /// 터널 경로를 따라갈 수 있다. NIC가 사라지면 다른 길로 나가지 않고 송신이 실패한다.
-pub fn keep_outside_tunnel(socket: &UdpSocket, address: Ipv4Addr) -> Result<(), String> {
+pub fn keep_outside_tunnel(socket: &impl AsRawSocket, address: Ipv4Addr) -> Result<(), String> {
     let index = addresses()?
         .into_iter()
         .find(|item| item.address == address)
@@ -78,7 +80,7 @@ pub fn keep_outside_tunnel(socket: &UdpSocket, address: Ipv4Addr) -> Result<(), 
         .to_be();
     let result = unsafe {
         setsockopt(
-            raw_socket(socket),
+            socket.as_raw_socket() as SOCKET,
             IPPROTO_IP,
             IP_UNICAST_IF,
             (&index as *const u32).cast(),
@@ -91,12 +93,106 @@ pub fn keep_outside_tunnel(socket: &UdpSocket, address: Ipv4Addr) -> Result<(), 
     Ok(())
 }
 
-/// 터널을 만들기 전에만 닿는다. 연결 뒤에는 차단표가 제어 서버를 막아 따로 묶지 않는다.
+fn socket_address(address: SocketAddrV4) -> SOCKADDR_IN {
+    SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: address.port().to_be(),
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(address.ip().octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    }
+}
+
+/// local이 있는 NIC로만 나가는 연결을 시작한다. std는 연결 전 소켓 옵션을 줄 수 없어 소켓을 직접 만든다.
+fn start_connect(local: Ipv4Addr, address: SocketAddrV4) -> std::io::Result<TcpStream> {
+    let raw = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+    if raw == INVALID_SOCKET {
+        return Err(last_error());
+    }
+    let stream = unsafe { TcpStream::from_raw_socket(raw as u64) };
+    keep_outside_tunnel(&stream, local).map_err(std::io::Error::other)?;
+    stream.set_nonblocking(true)?;
+    let size = size_of::<SOCKADDR_IN>() as i32;
+    let local = socket_address(SocketAddrV4::new(local, 0));
+    if unsafe { bind(raw, (&local as *const SOCKADDR_IN).cast(), size) } != 0 {
+        return Err(last_error());
+    }
+    let remote = socket_address(address);
+    if unsafe { connect(raw, (&remote as *const SOCKADDR_IN).cast(), size) } != 0 {
+        let error = last_error();
+        if error.raw_os_error() != Some(WSAEWOULDBLOCK) {
+            return Err(error);
+        }
+    }
+    Ok(stream)
+}
+
+/// 터널이 떠 있어도 바깥 NIC로 연결한다. 어느 NIC에 길이 있는지 모르므로 모두 함께 시작해 먼저 된 것을 쓴다.
+/// 이미 이어진 적이 있는 주소(local)를 알면 그것만 쓴다. 요청마다 모든 NIC로 보내면 제어 서버의 연결 제한에 닿는다.
 pub fn tcp_connect_outside_tunnel(
+    address: SocketAddrV4,
+    local: Option<Ipv4Addr>,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    let locals = match local {
+        Some(local) => vec![local],
+        None => host_addresses(&[INTERFACE]).map_err(std::io::Error::other)?,
+    };
+    connect_from_any(&locals, address, timeout)
+}
+
+fn connect_from_any(
+    locals: &[Ipv4Addr],
     address: SocketAddrV4,
     timeout: Duration,
 ) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&address.into(), timeout)
+    // std가 Winsock을 초기화하게 한다.
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let mut error = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+    let mut pending = Vec::new();
+    for local in locals {
+        match start_connect(*local, address) {
+            Ok(stream) => pending.push(stream),
+            Err(failure) => error = failure,
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while !pending.is_empty() {
+        // 응답 없는 회선에서도 disconnect가 바로 듣게 나눠 기다린다.
+        if crate::signals::stopping() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let sockets: Vec<SOCKET> = pending
+            .iter()
+            .map(|stream| stream.as_raw_socket() as SOCKET)
+            .collect();
+        let ready = poll(&sockets, POLLOUT, left.min(Duration::from_millis(200)))
+            .map_err(std::io::Error::other)?;
+        let mut waiting = Vec::new();
+        for (stream, ready) in pending.into_iter().zip(ready) {
+            if !ready {
+                waiting.push(stream);
+                continue;
+            }
+            let connected = stream
+                .take_error()
+                .and_then(|failure| failure.map_or(Ok(()), Err))
+                .and_then(|()| stream.set_nonblocking(false));
+            match connected {
+                Ok(()) => return Ok(stream),
+                Err(failure) => error = failure,
+            }
+        }
+        pending = waiting;
+    }
+    Err(error)
 }
 
 /// 보낸 UDP에 돌아온 ICMP 도달 불가를 수신 오류로 받지 않는 소켓. 닿지 않는 후보 하나가 다른 수신을 방해하지 않게 한다.
@@ -131,11 +227,15 @@ pub fn raw_socket(socket: &UdpSocket) -> RawSocket {
 
 /// 소켓마다 읽을 것이 있는지.
 pub fn readable(sockets: &[RawSocket], timeout: Duration) -> Result<Vec<bool>, String> {
+    poll(sockets, POLLIN, timeout)
+}
+
+fn poll(sockets: &[RawSocket], events: i16, timeout: Duration) -> Result<Vec<bool>, String> {
     let mut poll_sockets: Vec<WSAPOLLFD> = sockets
         .iter()
         .map(|&fd| WSAPOLLFD {
             fd,
-            events: POLLIN,
+            events,
             revents: 0,
         })
         .collect();
@@ -157,6 +257,23 @@ pub fn readable(sockets: &[RawSocket], timeout: Duration) -> Result<Vec<bool>, S
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    /// 길이 없는 NIC가 섞여 있어도 되는 쪽으로 잇고, 모두 안 되면 기다리지 않고 실패한다.
+    #[test]
+    fn tcp_uses_whichever_address_connects() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let unknown = Ipv4Addr::new(203, 0, 113, 1);
+        let wait = Duration::from_secs(5);
+        let stream = connect_from_any(&[unknown, Ipv4Addr::LOCALHOST], address, wait).unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+        assert!(connect_from_any(&[unknown], address, wait).is_err());
+        assert!(connect_from_any(&[], address, wait).is_err());
+        drop(listener);
+        assert!(connect_from_any(&[Ipv4Addr::LOCALHOST], address, wait).is_err());
+    }
 
     /// 이 옵션이 없으면 닫힌 포트로 보낸 뒤의 수신이 ConnectionReset으로 실패한다.
     #[test]
@@ -200,6 +317,11 @@ mod tests {
         let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
         assert!(host_addresses(&aliases).unwrap().is_empty());
         let unknown = Ipv4Addr::new(203, 0, 113, 1);
+        // ice.rs가 주소가 사라진 것을 이 종류로 알아본다.
+        assert_eq!(
+            UdpSocket::bind((unknown, 0)).unwrap_err().kind(),
+            ErrorKind::AddrNotAvailable
+        );
         assert!(keep_outside_tunnel(&bind_udp(Ipv4Addr::LOCALHOST).unwrap(), unknown).is_err());
     }
 }

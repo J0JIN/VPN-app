@@ -24,7 +24,7 @@ $revoked = [Diagnostics.Stopwatch]::StartNew()
 [void]$holder.WaitForExit(60000)
 "  폐기한 뒤 $([math]::Round($revoked.Elapsed.TotalSeconds, 1))초에 끝남"
 Show-Connect
-Check-Failed '2' '경로 단절'
+Check-Failed '2' '제어 서버 거부 403.*경로 단절'
 Start-Connect
 Wait-Connect
 Check-Failed '2 폐기 뒤 connect:' '제어 서버 거부 403'

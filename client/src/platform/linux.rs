@@ -393,6 +393,7 @@ pub fn readable(fds: &[RawSocket], timeout: Duration) -> Result<Vec<bool>, Strin
 /// 연결 전에 표시를 단 TCP 연결. std는 연결 전 소켓 옵션을 줄 수 없어 소켓을 직접 만든다.
 pub fn tcp_connect_outside_tunnel(
     address: SocketAddrV4,
+    _local: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> std::io::Result<TcpStream> {
     use std::os::fd::FromRawFd;

@@ -217,16 +217,27 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
 /// 프로세스가 죽거나 재부팅하면 허용만 사라진다. 바꾸지 못하면 이전 단계의 허용도 거둔다.
 pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
     let mut permits = lock(&HOME_PERMITS);
-    let current = match permits.take() {
-        Some(current) => current,
-        None => {
-            wfp::apply(&rules::base_rules())?;
-            wfp::HomePermits::open()?
+    let current = permits.take();
+    // 터널이 떠 있으면(복구) 그 허용이 남아 있어 차단표를 다시 걸 수 없다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
+    if tunnel().is_some() {
+        if !wfp::present() {
+            return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
         }
+    } else if current.is_none() {
+        wfp::apply(&rules::base_rules())?;
+    }
+    let current = match current {
+        Some(current) => current,
+        None => wfp::HomePermits::open()?,
     };
     current.replace(&rules::home_rules(destinations))?;
     *permits = Some(current);
     Ok(())
+}
+
+/// 바깥 허용이 없는 차단표를 다시 건다. 터널을 내린 뒤에만 된다.
+pub fn restore_home_killswitch() -> Result<(), String> {
+    wfp::apply(&rules::base_rules())
 }
 
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
@@ -273,6 +284,15 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
         adapter,
     });
     Ok(())
+}
+
+/// 피어를 지우고 다시 넣는다. 같은 피어라도 이전 핸드셰이크 기록이 사라져 새 핸드셰이크를 하게 된다(가상 머신에서 확인).
+/// 연결 확인이 이름 풀이를 보지 않으므로 DNS도 다시 넣는다.
+pub fn set_peer(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
+    let tunnel = tunnel();
+    let adapter = &tunnel.as_ref().ok_or("터널 어댑터가 없음")?.adapter;
+    adapter.configure(exit, private_key)?;
+    ip::set_dns(adapter.luid(), &exit.dns)
 }
 
 /// 터널 어댑터에 전체 IPv4 경로를 둔다. WireGuardNT가 게이트웨이로 가는 자기 패킷이 터널로 되돌아가지 않게 경로를 고르므로

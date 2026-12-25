@@ -1,9 +1,9 @@
 #!/bin/bash
-# Windows 집 출구 시험의 집 쪽. Linux PC의 격리된 네임스페이스 안에서 제어 서버, STUN, Home Agent를 띄우고
+# Windows 집 출구 시험의 집 쪽. Linux PC의 격리된 네임스페이스 안에서 제어 서버, STUN, 중계 서버, Home Agent를 띄우고
 # 유닉스 소켓(.lab/w/*.sock)으로만 밖과 잇는다. 호스트의 네트워크와 실제 Agent는 건드리지 않는다.
 # 개발 PC의 lab/windows/home_lab.py가 ssh로 실행하고, 그 ssh가 끊기면 네임스페이스와 함께 모두 끝난다.
 #
-#   pub(10.0.2.2 제어·STUN, 1.1.1.1 인터넷 역할) - home(203.0.113.20 Home Agent)
+#   pub(10.0.2.2 제어·STUN·중계, 1.1.1.1 인터넷 역할) - home(203.0.113.20 Home Agent)
 #
 # 10.0.2.2는 VirtualBox NAT 안의 게스트가 보는 호스트 주소다. 게스트와 Agent가 같은 주소로 제어 서버를 부르게 한다.
 # 입력(.lab/w): windows.csr, windows.fingerprint, windows.pub. 출력: windows.pem, ca.pem, home.pub
@@ -44,11 +44,28 @@ admin sign windows "$W/windows.csr" --expect "$(cat "$W/windows.fingerprint")" -
 admin register windows client "$W/windows.pem" "$(cat "$W/windows.pub")" > /dev/null
 admin pair windows home > /dev/null
 cp $C/ca.pem "$W/ca.pem"
-ip netns exec pub python3 -m control.server --dir $C --port 8443 2> "$W/control.log" &
+mkdir $R/relay
+ip netns exec pub python3 -m control.server --dir $C --port 8443 --relay $SERVER:3479 \
+  --relay-grants $R/relay/grants.json --relay-usage $R/relay/usage.json 2> "$W/control.log" &
+"$BIN" relay init $R/relay/usage.json
+cat > $R/turn.sh << EOF
+while :; do
+  "$BIN" relay --public $SERVER:3479 --listen $SERVER:3479 --grants $R/relay/grants.json --usage $R/relay/usage.json \$(cat $R/limit 2> /dev/null) 2>> "$W/turn.log" &
+  echo \$! > $R/turn.pid
+  wait
+done
+EOF
+cat > $R/quota.sh << EOF
+echo "--limit-bytes 1" > $R/limit  # 한 번이라도 썼으면 다시 뜰 때 소진으로 기록한다
+kill \$(cat $R/turn.pid)
+for i in \$(seq 50); do grep -q '"exhausted":true' $R/relay/usage.json && echo ok && break; sleep 0.1; done
+EOF
+: > "$W/turn.log"
+ip netns exec pub bash $R/turn.sh &
 ip netns exec pub python3 lab/exit_servers.py http 80 "$W/http.log" &
 ip netns exec pub python3 lab/exit_servers.py http 443 "$W/https.log" &
 ip netns exec pub python3 lab/exit_servers.py dns 1.1.1.1 example.com 192.0.2.80 "$W/dns.log" &
-ip netns exec pub env HV_REVOKE="python3 -m control.admin --dir $C revoke windows" python3 lab/windows/home_lab.py remote "$W" 2> "$W/relay.log" &
+ip netns exec pub env HV_REVOKE="python3 -m control.admin --dir $C revoke windows" HV_QUOTA="bash $R/quota.sh" python3 lab/windows/home_lab.py remote "$W" 2> "$W/relay.log" &
 for i in $(seq 50); do [ -S "$W/udp.sock" ] && grep -q op=listen "$W/control.log" && break; sleep 0.1; done
 cat > $R/agent.json << EOF
 {"peer": "windows", "peer_public_key": "$(cat "$W/windows.pub")", "peer_tunnel_address": "10.99.0.1",

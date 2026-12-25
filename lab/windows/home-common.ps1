@@ -3,7 +3,7 @@
 $HomeConfig = "$Data\home.json"
 $HomeAddress = '203.0.113.20'                # 집의 송신 IP. 실제 인터넷에는 없는 주소라 이 값이 보이면 집으로 나간 것이다
 $FiltersHomeBlocked = 18                     # 영구 14개와 부팅용 루프백 허용 4개
-$FiltersHomeConnected = 20                   # 고른 상대와 터널 허용이 더 있다
+$FiltersHomeConnected = 21                   # 제어 서버, 고른 상대, 터널 허용이 더 있다
 function New-HomeConfig([string]$Path, [hashtable]$Change = @{}) {
     New-Config $Path "$Data\private.key"
     $config = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
@@ -25,10 +25,10 @@ function Send-Request([string]$Command) { # 호스트의 home_lab.py에 시키�
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ("$(Get-Content "$Share\home\ack" -ErrorAction SilentlyContinue)" -ne $number) { if ($watch.Elapsed.TotalSeconds -gt 20) { throw "호스트가 답하지 않음: $Command" }; Start-Sleep -Milliseconds 200 }
 }
-function Start-Connect([string]$Config = $HomeConfig, [string]$Exit = 'home') {
+function Start-Connect([string]$Config = $HomeConfig, [string]$Exit = 'home', [string[]]$Options = @()) {
     $env:HOMEVPN_CONFIG = $Config
     $script:watch = [Diagnostics.Stopwatch]::StartNew()
-    $script:holder = Start-Process $Exe -ArgumentList connect, $Exit -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\connect.txt" -RedirectStandardOutput "$Local\connect-out.txt"
+    $script:holder = Start-Process $Exe -ArgumentList (@('connect', $Exit) + $Options) -PassThru -WindowStyle Hidden -RedirectStandardError "$Local\connect.txt" -RedirectStandardOutput "$Local\connect-out.txt"
     $null = $holder.Handle
 }
 function Get-ConnectLog { (Get-Content "$Local\connect.txt", "$Local\connect-out.txt" -Encoding utf8 -ErrorAction SilentlyContinue) -join "`n" }
@@ -68,3 +68,47 @@ function Reset-Connection([string]$Name) {
     Check "$Name disconnect: 종료 코드 0, 연결 프로세스 끝남, 어댑터와 필터 없음" ($code -eq 0 -and $holder.WaitForExit(1000) -and (Get-Adapters) -eq 0 -and (Get-OwnFilterCount) -eq 0)
     if ($before) { Compare-NetState "$Name 기준과 같음" $before }
 }
+$flood = [hashtable]::Synchronized(@{ Sent = 0 })
+function Start-Flood { # 상태가 바뀌는 순간에도 평문을 계속 보낸다. 바깥 NIC로 나가면 누수다
+    $script:sender = [PowerShell]::Create().AddScript({
+        param($flood)
+        $udp = New-Object Net.Sockets.UdpClient
+        while ($true) { try { $flood.Sent++; [void]$udp.Send((New-Object byte[] 8), 8, '1.1.1.1', 9) } catch {}; Start-Sleep -Milliseconds 2 }
+    }).AddArgument($flood)
+    [void]$sender.BeginInvoke()
+    Start-Sleep 1
+    $script:sentBefore = $flood.Sent
+}
+function Stop-Flood([string]$Name) {
+    $sender.Stop()
+    Check "$Name 전과 뒤에 계속 보냄(시험이 유효함)" ($sentBefore -gt 0 -and $flood.Sent -gt $sentBefore + 100) "뒤 $($flood.Sent - $sentBefore)"
+}
+function Get-Recoveries { @((Get-ConnectLog) -split 'home: RECOVERING').Count - 1 }
+function Start-Cut { # 끊기 바로 전에 부른다
+    $script:recoveries = Get-Recoveries
+    $script:cut = [Diagnostics.Stopwatch]::StartNew()
+}
+function Check-Recovering([string]$Name, [int]$Seconds = 20) {
+    while ((Get-Recoveries) -le $recoveries -and -not $holder.HasExited -and $cut.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 50 }
+    $elapsed = [math]::Round($cut.Elapsed.TotalSeconds, 1)
+    Check "$Name RECOVERING, 터널은 그대로" ((Get-Recoveries) -gt $recoveries -and -not $holder.HasExited -and (Get-Adapters) -eq 1 -and (Get-TunnelPermitCount) -eq 1) "끊고 ${elapsed}초"
+}
+function Check-Recovered([string]$Name, [string]$Path = 'direct', [int]$Seconds = 90) {
+    $done = { (Get-Recoveries) -gt $recoveries -and @((Get-ConnectLog) -split 'home: RECOVERING')[-1] -match "home: CONNECTED \(경로 $Path\)" }
+    while (-not (& $done) -and -not $holder.HasExited -and $cut.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 50 }
+    $elapsed = [math]::Round($cut.Elapsed.TotalSeconds, 1)
+    Check "$Name 같은 연결 프로세스로 다시 CONNECTED, 경로 $Path" ((& $done) -and -not $holder.HasExited) "끊고 ${elapsed}초"
+    Check-Connected "$Name 복구 뒤"
+    Check "$Name 복구 뒤 바깥 허용은 제어 서버와 상대 하나" ("$(Get-OutsidePermits)" -eq 'home TCP home UDP' -and (Get-OwnFilterCount) -eq $FiltersHomeConnected) "$(Get-OutsidePermits), 필터 $(Get-OwnFilterCount)"
+    $seen = "$(& curl.exe -4 -s -m 5 http://1.1.1.1/)".Trim()
+    Check "$Name 복구 뒤 송신 IP가 집" ($seen -eq $HomeAddress) $seen
+}
+Add-Type -Namespace N -Name F -MemberDefinition @"
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr s, uint a, IntPtr i, IntPtr x, out IntPtr e);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr e);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmTransactionBegin0(IntPtr e, uint f);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr e, ref Guid k);
+"@
+# 앞 시험이 중간에 멈췄으면 끊어 둔 경로가 남아 있다
+Send-Request udp-on
+Send-Request relay-on
