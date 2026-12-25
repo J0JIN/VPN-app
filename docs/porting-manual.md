@@ -729,7 +729,7 @@ Lightsail 방화벽의 UDP 3478도 닫는다.
 
 **설정.** Home Agent(7.3)와 클라이언트 `homes.<이름>`의 `stun_server`에 `<서울 서버 공인 IPv4>:3478`을 넣는다. 실험용 `homevpn peer`는 STUN 설정이 없고 `--server` 주소의 3478 고정이다.
 
-### 6.11 중계 서버(M3) **[실험망과 실서버 설치 실행 확인. 실제 회선의 중계는 미확인]**
+### 6.11 중계 서버(M3) **[실험망과 실서버 실행 확인. 실제 회선은 `--path relay` 1회]**
 
 직접 연결이 안 되는 클라이언트와 Home Agent를 잇는 별도 서비스 `homevpn relay`다. 프로토콜과 인증은 `rtc-turn` 0.21.4의 서버 모듈이 맡고, 소켓, 권한 판단, 집계는 `client/src/relay.rs`와 `quota.rs`가 한다. 클라이언트와 Agent는 `connect --path auto|relay`에서 이 서버를 쓴다([usage.md](usage.md), 실험망은 `make lab-home-relay`).
 
@@ -901,7 +901,7 @@ Agent가 쓰는 서버 쪽 서비스(제어 서버, STUN 응답기)는 모두 �
 
 **실서버 제어 서버도 이 변경을 포함해야 Agent가 붙는다.** 이전 서버에서는 `GET /peers`가 404라 Agent가 확인 실패로 보고 연결하지 않으며, 유예가 지나면 BLOCKED가 된다. 이전 API는 그대로 지원하므로 기존 클라이언트에는 영향이 없다.
 
-#### 중계 권한(M3) **[실험망 실행 확인. 실서버는 목록 갱신까지 확인]**
+#### 중계 권한(M3) **[실험망과 실서버 실행 확인. 실서버의 폐기와 쌍 취소는 미확인]**
 
 제어 서버를 `--relay <공인 IPv4:포트> --relay-grants <파일>`로 띄우면 `GET /sessions/<id>/relay`가 중계(TURN) 자격 증명을 주고, 지금 중계해도 되는 세션의 목록을 1초마다 파일로 바꿔 쓴다. 두 옵션이 없으면 중계를 쓰지 않고, 요청은 `relay_unavailable`로 거부된다. 제어 서버 유닛은 이 옵션을 켜지 않고, 중계 서버를 설치할 때(6.11) 덧붙인다. `--relay-usage <파일>`을 주면 이번 달 한도를 다 썼을 때 자격 증명 대신 `relay_quota_exhausted`로 답한다.
 

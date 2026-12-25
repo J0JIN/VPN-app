@@ -103,7 +103,19 @@ sudo bash scripts/install-agent.sh
 
 10분이 지나 Agent가 멈췄으면 `systemctl start`로 켜지 말고 설치 명령을 다시 실행한다. `start`로 켜면 되돌림 예약이 없다.
 
+### 갱신
+
 갱신도 같은 명령이다. 갱신 때도 자동 시작을 끄고 되돌림을 예약하므로, 확인 뒤 다시 `--confirm`을 한다.
+
+유닛과 설정이 그대로면 실행 파일만 바꿔도 된다. 2026-12-25에 중계를 아는 판으로 바꿀 때 이렇게 했다. 중계에 필요한 설정 항목은 없다. 중계 주소와 자격 증명은 세션마다 제어 서버가 준다.
+
+1. 클라이언트를 `disconnect`한다. 상태가 `WAITING`이고 `last_check_unix`가 최근인지 본다.
+2. 새 실행 파일을 `/usr/local/bin/homevpn.new`로 설치하고(`install -m 0755`) 해시를 비교한 뒤, 그 파일로 `agent check`를 돌린다. 여기까지는 돌고 있는 Agent에 영향이 없다.
+3. 지금 실행 파일, 유닛, 설정을 root만 읽는 폴더에 백업한다.
+4. `systemctl stop homevpn-agent` → `mv -f /usr/local/bin/homevpn.new /usr/local/bin/homevpn` → `systemctl start homevpn-agent`.
+5. `WAITING`이 되고 `last_check_unix`가 시작한 뒤의 시각인지, 돌고 있는 프로세스의 실행 파일이 새 해시인지 본다.
+
+되돌리기는 백업한 실행 파일로 2번(해시 비교까지), 4번, 5번을 다시 한다. 시작 실패가 되풀이된 뒤면 `systemctl start` 앞에 `systemctl reset-failed homevpn-agent`를 한다. 이전 판 Agent도 새 제어 서버, 새 클라이언트와 직접 경로로 연결된다(실험망). `--path relay`는 되지 않는다.
 
 ## 4. 설치 직후 확인 목록 (사용자와 함께, 10분 안에)
 
@@ -182,6 +194,7 @@ sudo rm -f /var/lib/homevpn-agent/ip_forward.original /var/lib/homevpn-agent/int
   - 설치 스크립트와 `--confirm`, firewalld 연동. 유닛의 샌드박스 안에서 nft, `ip`, WireGuard netlink, `ip_forward` 쓰기가 된다.
   - 설치 전후의 기본 경로, 규칙, DNS, `ip_forward`가 같다. 새 SSH 접속이 된다. SIGKILL 뒤 다시 뜨고, 멈추면 표와 인터페이스가 사라진다.
 - 실제 집 PC 재부팅(2026-12-24, 1회): 손대지 않은 상태에서 Agent가 부팅 약 8초 뒤 자동으로 시작됐다. 기본 경로, 규칙, DNS는 설치 전과 같고 열린 포트는 재부팅 전과 같았다. 그 뒤 휴대폰 핫스팟의 Windows 노트북이 직접 경로로 연결됐다.
+- 실제 집 PC의 갱신(2026-12-25, 1회): 실행 파일만 바꿨다. 멈춘 때부터 `WAITING`까지 1초였고 다시 시작한 횟수는 0이다. 기본 경로, 규칙, DNS, `ip_forward`, 열린 TCP 포트는 전후로 같았다. 갱신한 Agent로 같은 날 실제 노트북이 직접 5회, 중계 1회 연결됐다. 이전 판으로 되돌리는 것은 실행하지 않았다.
 - 실행하지 않음: 되돌림 타이머가 실제로 Agent를 멈추는 것, `--remove`.
 - 알려진 사항:
   - 정리 표시 파일(`interface.created`, `ip_forward.original`)은 `/var/lib`에 있어 정전·재부팅을 넘어 남는다. 유닛에서는 멈출 때마다 ExecStopPost가 지우므로, 남는 것은 Agent가 돌던 중 전원이 나간 경우뿐이다. 그 경우 다음 시작 때 이전 `ip_forward` 원래 값을 그대로 쓴다.
