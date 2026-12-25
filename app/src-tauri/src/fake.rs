@@ -11,6 +11,7 @@
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
 //!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
 //!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
+//!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 
 use std::sync::Mutex;
@@ -84,6 +85,10 @@ impl Fake {
             "next" => self.next = value.into(),
             "leave" => self.leave = value.into(),
             "fail" => self.fail = Some(value.into()),
+            "pending" => {
+                self.starting_until =
+                    (value == "connect").then(|| Instant::now() + Duration::from_secs(10));
+            }
             "state" => {
                 self.leaving_until = None;
                 self.connecting_until = None;
