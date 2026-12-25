@@ -589,6 +589,25 @@ fn main(
             actions: vec![action("다시 확인", "recheck", "pri")],
             ..View::default()
         },
+        // 이 상태에서는 서비스가 연결을 거부한다. 해제만 된다(명세 15.13절).
+        Screen::OffBlocked(_, Vpn::Unknown) => View {
+            tone: "warn",
+            icon: "stop",
+            title: "인터넷이 막혀 있습니다".into(),
+            // 꺼졌는지 서비스도 모른다. "VPN은 꺼져 있는데"라고 하지 않는다.
+            sub: vec![
+                bold("어느 출구에 연결돼 있었는지 알 수 없습니다."),
+                plain(" HomeVPN의 연결 기록을 읽지 못했습니다."),
+            ],
+            band: "인터넷 막힘 · 풀려면 아래 버튼을 누르세요".into(),
+            band_icon: "stop",
+            todo: Some(Notice {
+                text: "지금은 바로 연결할 수 없습니다. 다시 보호하려면 먼저 차단을 푼 뒤 출구를 골라 연결하세요. 차단을 푼 때부터 새 연결이 확인될 때까지는 VPN 없이 지금 회선으로 나갑니다.".into(),
+                ..Notice::default()
+            }),
+            actions: vec![action("보호 없이 인터넷 쓰기…", "askRelease", "")],
+            ..View::default()
+        },
         Screen::Off | Screen::OffBlocked(..) => {
             let blocked = matches!(screen, Screen::OffBlocked(..));
             // 막혀 있는데 설정이 없거나 깨져 출구 칸을 그릴 수 없다(명세 15.10절).
@@ -607,11 +626,6 @@ fn main(
             icon: if blocked { "stop" } else { "off" },
             title: if blocked { "인터넷이 막혀 있습니다" } else { "VPN이 꺼져 있습니다" }.into(),
             sub: match screen {
-                // 꺼졌는지 서비스도 모른다. "VPN은 꺼져 있는데"라고 하지 않는다.
-                Screen::OffBlocked(_, Vpn::Unknown) => vec![
-                    bold("어느 출구에 연결돼 있었는지 알 수 없습니다."),
-                    plain(" HomeVPN의 연결 기록을 읽지 못했습니다."),
-                ],
                 Screen::OffBlocked(..) => vec![bold("VPN은 꺼져 있는데 차단이 남아 있습니다.")],
                 // 서비스가 연결을 막 받았으면 차단이 이미 걸려 있을 수 있다.
                 _ if memory.starting => Vec::new(),
@@ -993,6 +1007,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                 Screen::Off => "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요.",
                 Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
                 Screen::OffBlocked(_, Vpn::Off) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
+                Screen::OffBlocked(_, Vpn::Unknown) => "연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 푼 뒤 다시 연결하세요.",
                 Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
                 Screen::Leaving if late => "해제가 끝나지 않아 연결을 보내지 않았습니다.",
                 // 표에 없는 화면에서는 무엇이 안 됐는지만 말한다.
@@ -1377,7 +1392,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     /// 명세 0.2절의 표. 표가 새로 나오면 이 파일만 바꾼다.
-    const MATRIX: &str = include_str!("../tests/matrix8-first-r5.md");
+    const MATRIX: &str = include_str!("../tests/matrix8-first-r6.md");
 
     fn memory() -> Memory {
         Memory {
@@ -1600,7 +1615,6 @@ mod tests {
         assert_eq!(off.band_short, "연결을 시작하는 중");
         assert!(off.sub.is_empty());
         let lost = Observed::OffBlocked(Config::Listed, Vpn::Unknown);
-        assert_eq!(view(&lost, &waiting, NOW).band, BLOCKED_BAND);
         assert!(text(&view(&lost, &memory(), NOW).sub).starts_with("어느 출구에"));
         assert!(off
             .cards
