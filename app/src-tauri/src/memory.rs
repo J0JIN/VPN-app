@@ -61,9 +61,9 @@ pub struct Memory {
     pub leaving: Option<Leaving>,
     pub failure: Option<Failure>,
     pub busy: Option<Busy>,
-    /// 서비스가 연결을 막 받았는데 진행 표시를 붙일 누른 버튼이 없다(다른 창이나 명령줄이 시작했거나,
-    /// 이 앱의 연결 명령에 답이 이미 왔다). 연결 버튼을 막고 기다린다.
-    pub starting_elsewhere: bool,
+    /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
+    /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
+    pub starting: bool,
     pub firewall_note: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
@@ -141,7 +141,7 @@ impl Memory {
                     since: now,
                 });
             }
-            Observed::OffBlocked(_) => {
+            Observed::OffBlocked(..) => {
                 self.firewall_note = false;
                 if !self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.leaving = None;

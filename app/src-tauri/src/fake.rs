@@ -4,7 +4,7 @@
 //! 조작: 임시 폴더의 `homevpn-fake.txt`에 한 줄에 하나씩 적으면 다음 요청 때 읽고 파일을 지운다.
 //!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일
 //!   service ok|stopped|hung|missing        서비스
-//!   state off|connecting|connected|recovering|blocked
+//!   state off|connecting|connected|recovering|blocked|lost   (lost는 차단됨인데 출구를 모름)
 //!   exit home|seoul                        지금 상태의 출구
 //!   path direct|relay
 //!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
@@ -43,6 +43,8 @@ struct Fake {
     connected_at: Option<Instant>,
     /// 해제가 진행 중이다. 안쪽이 None이면 끝나지 않는다.
     leaving_until: Option<Option<Instant>>,
+    /// 차단됨인데 출구를 모른다.
+    lost: bool,
     stale: bool,
     stale_reply: Option<Reply>,
 }
@@ -97,6 +99,7 @@ impl Fake {
                 self.leaving_until = None;
                 self.connecting_until = None;
                 self.starting_until = None;
+                self.lost = value == "lost";
                 let exit = self
                     .active
                     .take()
@@ -206,6 +209,9 @@ pub fn status() -> Result<Reply, Unreachable> {
         if fake.starting_until.is_some() {
             return Ok(Reply::Starting);
         }
+        if fake.lost {
+            return Ok(Reply::BlockedUnknown);
+        }
         let Some(mut active) = fake.active.clone() else {
             return Ok(Reply::Off {
                 killswitch_active: fake.off_rules,
@@ -275,6 +281,8 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
             return Err(Refused::Failed("이미 연결돼 있음".into()));
         }
         fake.off_rules = false;
+        fake.lost = false;
+        fake.starting_until = None;
         fake.starting_until = Some(Instant::now() + START_TIME);
         fake.active = Some(fake.made(exit.into(), ActiveState::Connecting, None));
         fake.connecting_until = Some(Instant::now() + CONNECT_TIME);
@@ -294,10 +302,23 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
         if fake.leaving_until.is_some() {
             return Err(Refused::Busy);
         }
-        let state = fake.active.as_ref().map(|active| active.state);
-        if fake.starting_until.is_some() || seen != state || (seen.is_none() && !fake.off_rules) {
+        let state = if fake.lost {
+            Some(ActiveState::Blocked)
+        } else {
+            fake.active.as_ref().map(|active| active.state)
+        };
+        // 시작하는 동안의 해제는 seen: CONNECTING으로 온다. 실제 서비스는 시작을 마친 뒤 해제한다.
+        let starting = fake.starting_until.is_some();
+        let expected = if starting {
+            Some(ActiveState::Connecting)
+        } else {
+            state
+        };
+        if seen != expected || (seen.is_none() && !fake.off_rules) {
             return Err(Refused::Stale("상태가 바뀌어 해제하지 않음".into()));
         }
+        fake.lost = false;
+        fake.starting_until = None;
         let cloud_cancel = state == Some(ActiveState::Connecting)
             && fake
                 .active
