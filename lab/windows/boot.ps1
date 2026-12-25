@@ -5,16 +5,7 @@
 . '\\vboxsvr\hvshare\common.ps1'
 $Step = [int]($PSCommandPath -replace '^.*boot(\d)\.ps1$', '$1')
 $Config = "$Data\boot.json"
-$Policy = 'HKLM:\SYSTEM\CurrentControlSet\Services\BFE\Parameters\Policy'
 
-function Get-StoredCount([string]$Kind) { # BFE가 저장한 필터 가운데 앱의 키를 가진 것
-    @((Get-Item "$Policy\$Kind\Filter" -ErrorAction SilentlyContinue).Property | Where-Object { $_ -match '020139e2-3929-4d04-8da8-dbe574433c' }).Count
-}
-function Test-StoredBoot { # 12개가 한 벌로 저장됐는지. 레지스트리는 늦게 바뀔 수 있어 기다렸다가 본다
-    Start-Sleep 5
-    $script:stored = @((Get-Item "$Policy\BootTime\Filter" -ErrorAction SilentlyContinue).Property | ForEach-Object { if ($_ -match '020139e2-3929-4d04-8da8-dbe574433c(..)') { $Matches[1] } } | Sort-Object)
-    "$stored" -in '20 21 22 23 24 25 26 27 28 29 2a 2b', '2c 2d 2e 2f 30 31 32 33 34 35 36 37'
-}
 function Show-Filters { "  필터: 조회 $(Get-OwnFilterCount), 저장된 영구 $(Get-StoredCount Persistent), 저장된 부팅용 $(Get-StoredCount BootTime)" }
 function Send-Marker { # 호스트 캡처의 시각과 게스트 시각을 맞추는 표시(UTC 100ns 단위)
     $udp = New-Object Net.Sockets.UdpClient
