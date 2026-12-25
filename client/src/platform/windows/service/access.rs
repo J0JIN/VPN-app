@@ -8,7 +8,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetAce, LookupAccountSidW, SidTypeUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
+    DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
@@ -33,6 +33,8 @@ const WRITING: u32 = GENERIC_ALL
     | FILE_WRITE_EA
     | FILE_WRITE_ATTRIBUTES
     | FILE_DELETE_CHILD;
+/// 위쪽 폴더에서 아래 폴더를 지우거나 이름을 바꿀 수 있는 권한.
+const REPLACING: u32 = GENERIC_ALL | DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD;
 const ACCESS_ALLOWED: u8 = 0;
 const ACCESS_DENIED: u8 = 1;
 
@@ -123,13 +125,29 @@ fn sid_text(sid: PSID) -> String {
 }
 
 /// 관리자와 SYSTEM만 바꿀 수 있는 파일이나 폴더인지. 새로 생길 파일이 물려받을 권한도 본다.
+/// 위쪽 폴더는 이 경로를 다른 것으로 바꿔치기할 수 없는지만 본다. 새 파일을 만드는 것은 괜찮다(C:\ProgramData).
 pub fn check_admin_only(path: &Path) -> Result<(), String> {
+    check(path, WRITING, true)?;
+    // 드라이브 최상위는 뺀다. 그것을 바꿀 수 있으면 Windows 폴더도 바꿀 수 있고, 소유자가 Everyone인 PC가 있다.
+    path.ancestors()
+        .skip(1)
+        .filter(|parent| parent.parent().is_some())
+        .try_for_each(|parent| check(parent, REPLACING, false))
+}
+
+fn check(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
     let refused = |reason: String| {
         Err(format!(
-            "{}를 관리자만 바꿀 수 있어야 서비스로 등록함: {reason}",
+            "{}를 관리자만 바꿀 수 있어야 서비스가 씀: {reason}",
             path.display()
         ))
     };
+    // 링크와 정션은 가리키는 곳과 따로 바꿀 수 있다.
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_symlink() => return refused("다른 곳을 가리키는 링크".into()),
+        Ok(_) => {}
+        Err(error) => return refused(error.to_string()),
+    }
     let mut owner = std::ptr::null_mut();
     let mut acl = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
@@ -149,39 +167,45 @@ pub fn check_admin_only(path: &Path) -> Result<(), String> {
         return refused(std::io::Error::from_raw_os_error(code as i32).to_string());
     }
     let owner = sid_text(owner);
-    let writers = unsafe { writers(acl) };
+    let holders = unsafe { holders(acl, forbidden, inherited) };
     unsafe { LocalFree(descriptor) };
+    // 소유자는 권한 목록에 없어도 권한을 바꿀 수 있다.
     if !ADMINISTRATORS.contains(&owner.as_str()) {
         return refused(format!("소유자가 {owner}"));
     }
-    match writers.as_deref() {
+    match holders.as_deref() {
         None => refused("권한 목록이 없거나 읽을 수 없음".into()),
         Some([]) => Ok(()),
-        Some(writers) => refused(format!("{}가 쓸 수 있음", writers.join(", "))),
+        Some(holders) => refused(format!("{}가 바꿀 수 있음", holders.join(", "))),
     }
 }
 
-/// 관리자 말고 쓰기 권한을 가진 SID. 목록이 없거나(누구나 가능) 모르는 종류의 허용이 있으면 None.
-unsafe fn writers(acl: *const ACL) -> Option<Vec<String>> {
-    let mut writers = Vec::new();
+/// 관리자 말고 이 권한을 가진 SID. 목록이 없거나(누구나 가능) 모르는 종류의 허용이 있으면 None.
+/// inherited면 아래에 물려주기만 하는 권한도 센다.
+unsafe fn holders(acl: *const ACL, forbidden: u32, inherited: bool) -> Option<Vec<String>> {
+    let mut holders = Vec::new();
     for index in 0..acl.as_ref()?.AceCount {
         let mut entry = std::ptr::null_mut();
         if GetAce(acl, index.into(), &mut entry) == 0 {
             return None;
         }
-        match (*entry.cast::<ACE_HEADER>()).AceType {
+        let header = *entry.cast::<ACE_HEADER>();
+        match header.AceType {
             ACCESS_DENIED => continue,
             ACCESS_ALLOWED => {}
             _ => return None,
         }
+        if !inherited && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
         let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
         let sid = sid_text((&raw mut (*entry).SidStart).cast());
         let trusted = ADMINISTRATORS.contains(&sid.as_str()) || sid == CREATOR_OWNER;
-        if (*entry).Mask & WRITING != 0 && !trusted {
-            writers.push(sid);
+        if (*entry).Mask & forbidden != 0 && !trusted {
+            holders.push(sid);
         }
     }
-    Some(writers)
+    Some(holders)
 }
 
 #[cfg(test)]
@@ -211,8 +235,14 @@ mod tests {
     fn only_places_that_users_cannot_change_are_trusted() {
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         assert_eq!(check_admin_only(&system.join(r"System32\drivers")), Ok(()));
+        // 위쪽 폴더로는 괜찮다. 일반 사용자는 새 폴더만 만들 수 있고 있는 것을 바꾸지는 못한다.
+        let program_data = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap());
+        assert_eq!(check(&program_data, REPLACING, false), Ok(()));
+        // C:\Users\All Users는 C:\ProgramData를 가리키는 링크다.
+        let link = system.with_file_name("Users").join("All Users");
+        assert!(check(&link, REPLACING, false).unwrap_err().contains("링크"));
         // 일반 사용자가 새 파일을 만들 수 있는 곳, 사용자의 폴더, 없는 곳
-        assert!(check_admin_only(Path::new(&std::env::var_os("ProgramData").unwrap())).is_err());
+        assert!(check_admin_only(&program_data).is_err());
         assert!(check_admin_only(&std::env::temp_dir()).is_err());
         assert!(check_admin_only(Path::new(r"C:\없는 폴더")).is_err());
     }

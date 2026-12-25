@@ -144,6 +144,7 @@ impl Commands {
             .try_lock()
             .map_err(|_| Failure::new(Kind::Busy, "다른 연결이나 해제를 처리하는 중"))?;
         let config = crate::load_config()?;
+        super::check_files()?;
         if !config.exits.contains_key(exit) && !config.homes.contains_key(exit) {
             return Err("설정에 없는 출구".to_string().into());
         }

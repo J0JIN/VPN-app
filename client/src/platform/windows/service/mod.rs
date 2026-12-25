@@ -162,7 +162,7 @@ pub fn install(sid: &str) -> Result<ExitCode, String> {
             program.display()
         ));
     }
-    check_config_directory()?;
+    check_files()?;
     let mut command_line = vec![u16::from(b'"')];
     command_line.extend(program.as_os_str().encode_wide());
     command_line.extend(wide(&format!("\" service run {}", user.sid())));
@@ -293,8 +293,13 @@ fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<()
     })
 }
 
-/// 서비스는 이 폴더의 설정대로 SYSTEM 권한으로 파일을 쓴다. 일반 사용자가 바꿀 수 있으면 그 권한을 얻는 셈이다.
-fn check_config_directory() -> Result<(), String> {
+/// 서비스가 SYSTEM으로 실행하고 읽고 쓰는 곳을 일반 사용자가 바꿀 수 있으면 그 사용자가 SYSTEM 권한을 얻는 셈이다.
+/// 설정은 설치한 뒤에도 바뀌므로 등록할 때와 연결할 때마다 본다.
+fn check_files() -> Result<(), String> {
+    let program =
+        std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
+    access::check_admin_only(&program)?;
+    access::check_admin_only(&program.with_file_name("wireguard.dll"))?;
     let config = std::path::PathBuf::from(crate::config_path());
     let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
     access::check_admin_only(directory)?;
@@ -309,7 +314,7 @@ fn check_config_directory() -> Result<(), String> {
             .any(|part| part == std::path::Component::ParentDir);
     if !inside {
         return Err(format!(
-            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스로 등록하지 않음",
+            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스가 쓰지 않음",
             state.display(),
             directory.display()
         ));
