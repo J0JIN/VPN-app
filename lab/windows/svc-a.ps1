@@ -14,6 +14,15 @@ Copy-Item $Exe "$Local\homevpn.exe" -Force
 & "$Local\homevpn.exe" service install $UserSid 2>&1 | ForEach-Object { Hide "    $_" }
 Check '1 Program Files 밖의 실행 파일은 거부' ($LASTEXITCODE -eq 2 -and -not (Get-Service HomeVPN -ErrorAction SilentlyContinue))
 Remove-Item "$Local\homevpn.exe"
+# 아무나 바꿀 수 있는 파일. 서비스가 SYSTEM으로 쓰는 폴더에 하나라도 있으면 안 된다
+$loose = "$Data\loose.txt"
+function Set-Loose { Set-Content $loose ''; & icacls.exe $loose /grant '*S-1-1-0:F' | Out-Null }
+Set-Loose
+foreach ($config in $ServiceConfig, "$(Split-Path $Exe)\other.json") {
+    Invoke-HomeVpn $config service, install, $UserSid | ForEach-Object { Hide $_ }
+    Check '1 설정 폴더에 아무나 바꿀 수 있는 파일이 있으면 거부(HOMEVPN_CONFIG와 상관없음)' ($code -eq 2 -and $output -match '관리자만' -and -not (Get-Service HomeVPN -ErrorAction SilentlyContinue)) $config
+}
+Remove-Item $loose
 Invoke-HomeVpn $ServiceConfig service, install, $UserSid | ForEach-Object { Hide $_ }
 Check '1 등록하고 시작함' ($code -eq 0)
 (Get-Service HomeVPN).WaitForStatus('Running', '00:00:10')
@@ -44,6 +53,14 @@ $answer = Invoke-Agent user (Request '{"command":"status","config":"C:\\x.json"}
 Check '2 모르는 필드는 거부' ($answer -match '"ok":false')
 $answer = Invoke-Agent user (Connect-Text 'nowhere')
 Check '2 설정에 없는 출구는 거부' ($answer -match '설정에 없는 출구')
+Set-Loose
+$logs = { "$(Get-ChildItem $Data -Recurse -Filter '*connect.log' | ForEach-Object { "$($_.Name) $($_.LastWriteTime.Ticks)" })" }
+$before = & $logs
+$answer = Invoke-Agent user (Connect-Text home)
+Check '2 설치 뒤에 권한이 풀린 파일이 생기면 연결을 거부' ($answer -match '관리자만' -and -not (Get-ConnectProcess) -and (Get-OwnFilterCount) -eq 0)
+$answer = Invoke-Agent user (Disconnect-Text DISCONNECTED)
+Check '2 그때의 해제는 파일을 건드리지 않음' ($answer -match '상태 파일은 남김' -and (& $logs) -eq $before)
+Remove-Item $loose
 $answer = Invoke-Agent user 'try { $p = New-Object IO.Pipes.NamedPipeServerStream("HomeVPN", "InOut", 4); "만들어짐" } catch { $_.Exception.GetBaseException().GetType().Name }'
 Check '2 같은 이름의 파이프를 만들지 못함' ($answer -ne '만들어짐' -and $answer -ne '답 없음')
 $answer = Invoke-Agent other (Request '{"command":"status"}')

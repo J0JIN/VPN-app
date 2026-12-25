@@ -143,8 +143,7 @@ impl Commands {
             .changing
             .try_lock()
             .map_err(|_| Failure::new(Kind::Busy, "다른 연결이나 해제를 처리하는 중"))?;
-        let config = crate::load_config()?;
-        super::check_files()?;
+        let config = super::trusted_config()?;
         if !config.exits.contains_key(exit) && !config.homes.contains_key(exit) {
             return Err("설정에 없는 출구".to_string().into());
         }
@@ -208,6 +207,10 @@ impl Commands {
         *last = None;
         let (observed, _) = self.observe()?;
         requests::check_disconnect(&observed, seen)?;
+        if let Err(error) = super::check_files() {
+            super::release_without_files()?;
+            return Err(format!("연결과 차단은 풀었지만 상태 파일은 남김: {error}").into());
+        }
         let log = log_path(&config, "disconnect");
         let status = homevpn(&["disconnect"], &log)?
             .wait()

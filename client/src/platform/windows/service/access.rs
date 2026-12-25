@@ -135,6 +135,24 @@ pub fn check_admin_only(path: &Path) -> Result<(), String> {
         .try_for_each(|parent| check(parent, REPLACING, false))
 }
 
+/// 폴더 안에 이미 있는 것도 모두 관리자만 바꿀 수 있는지. 옮겨 온 파일은 옛 권한을 그대로 가진다.
+pub fn check_contents(directory: &Path) -> Result<(), String> {
+    let failed = |error| format!("{} 읽기 실패: {error}", directory.display());
+    for entry in std::fs::read_dir(directory).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let checked = check(&path, WRITING, true);
+        // 연결 프로세스가 상태를 바꿔 쓰는 동안 임시 파일은 사라질 수 있다.
+        let Ok(found) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        checked?;
+        if found.is_dir() {
+            check_contents(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn check(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
     let refused = |reason: String| {
         Err(format!(
@@ -241,6 +259,18 @@ mod tests {
         // C:\Users\All Users는 C:\ProgramData를 가리키는 링크다.
         let link = system.with_file_name("Users").join("All Users");
         assert!(check(&link, REPLACING, false).unwrap_err().contains("링크"));
+        // 폴더 안에 사용자의 파일이 하나라도 있으면 거부한다.
+        assert_eq!(
+            check_contents(&system.join(r"System32\drivers\etc")),
+            Ok(())
+        );
+        let directory = std::env::temp_dir().join(format!("homevpn-access-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        assert_eq!(check_contents(&directory), Ok(()));
+        std::fs::write(directory.join("state.json"), "").unwrap();
+        let refused = check_contents(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(refused.unwrap_err().contains("state.json"));
         // 일반 사용자가 새 파일을 만들 수 있는 곳, 사용자의 폴더, 없는 곳
         assert!(check_admin_only(&program_data).is_err());
         assert!(check_admin_only(&std::env::temp_dir()).is_err());

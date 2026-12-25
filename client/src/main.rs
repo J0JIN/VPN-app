@@ -426,8 +426,8 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
     let mut saved = match load_saved(config) {
         Ok(saved) => saved,
         // 조회가 실패로 끝나면 화면에서 해제할 수도 없다. disconnect는 깨진 상태 파일도 정리한다.
-        // 열 수도 없는 것(권한 없는 사용자)은 깨진 것이 아니므로 그대로 실패한다.
-        Err(error) if fs::File::open(state_path(config)).is_ok() => {
+        // Linux에서 열 수도 없는 것(권한 없는 사용자)은 깨진 것이 아니므로 그대로 실패한다. Windows의 조회는 관리자 권한으로만 돈다.
+        Err(error) if cfg!(windows) || fs::File::open(state_path(config)).is_ok() => {
             let report = plan::unreadable(
                 format!("{error}. disconnect하면 정리됨"),
                 net::killswitch_present(),

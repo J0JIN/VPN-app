@@ -114,7 +114,7 @@ def main():
     present, edges = blocks(records, end)
     marks = [(start, text) for kind, start, _, text in records if kind == "mark"]
     failures = bad_sockets(rest[0] if rest else None)
-    print(f"게스트가 내보낸 패킷 {len(packets)}, 시계 차이의 폭 {drift * 1000:.0f}ms, 차단표 경계 {len(edges)}개(폭 최대 {max(b - a for a, b, _ in edges[1:]) * 1000:.0f}ms)")
+    print(f"게스트가 내보낸 패킷 {len(packets)}, 시계 차이의 폭 {drift * 1000:.0f}ms, 차단표 경계 {len(edges)}개(폭 최대 {max((b - a for a, b, _ in edges[1:]), default=0) * 1000:.0f}ms)")
 
     def covering(spans, time):
         return any(span[0] <= time <= span[1] for span in spans)
@@ -122,7 +122,7 @@ def main():
     # 구간마다 모은다. 차단표가 걸리기 전과 지워진 뒤를 나누려고 표시 사이를 차단표의 경계로 한 번 더 자른다
     totals = collections.defaultdict(lambda: collections.defaultdict(list))
     leaks, unsure, flagged, rounds, checks = [], [], [], collections.Counter(), collections.Counter()
-    gaps, unseen, protected = [], [], False
+    gaps, unseen, protected, released = [], [], False, False
     times = [packet[0] for packet in packets]
     probes = [record for record in records if record[0] in ("http", "dns", "ping", "tcp6")]
     probe_times = [record[1] for record in probes]
@@ -141,12 +141,14 @@ def main():
             hits = [count for clock, count in failures if span[0].strftime("%H:%M:%S") <= clock <= span[1].strftime("%H:%M:%S")]
             if hits:
                 flagged.append(f"{case} {number}(최대 {max(hits)}/50)")
-            text, protected = "꺼짐", False
+            text, protected, released = "꺼짐", False, False
             unseen.append(f"{case} {number}")
         elif text.startswith("회차 끝"):
             continue
         elif text in RELEASING:
-            protected = False
+            if text != "해제됨" and usable and not protected and not released:
+                gaps.append(f"{case} {number}: 해제할 때까지 차단이 걸린 적 없음")
+            protected, released = False, True
         stop = marks[index + 1][0] if index + 1 < len(marks) else end
         permitted = {(17, gateway, 51820)} if case == "seoul" else HOME
         cuts = [start, *sorted({edge for a, b, _ in edges for edge in (a, b) if start < edge < stop}), stop]

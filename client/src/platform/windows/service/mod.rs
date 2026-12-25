@@ -116,6 +116,7 @@ unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
 }
 
 pub fn run(sid: &str) -> Result<ExitCode, String> {
+    use_default_config();
     let _ = USER.set(User::parse(sid)?);
     // 스레드 하나만 죽은 채 도는 서비스가 되지 않게 전체를 끝낸다. SCM이 다시 띄운다.
     std::panic::set_hook(Box::new(|_| std::process::exit(1)));
@@ -146,6 +147,7 @@ fn manager(access: u32) -> Result<Handle, String> {
 /// 지금 실행 파일을 서비스로 등록하고 시작한다. sid의 사용자는 관리자 승인 없이 연결하고 해제할 수 있게 된다.
 /// 설정과 연결은 건드리지 않는다.
 pub fn install(sid: &str) -> Result<ExitCode, String> {
+    use_default_config();
     let user = User::parse(sid)?;
     user.check_exists()?;
     let program =
@@ -253,6 +255,7 @@ fn configure(service: &Handle, user: &User) -> Result<(), String> {
 /// 서비스를 멈추고, 연결과 차단을 푼 뒤 등록을 지운다. 해제하지 못하면 등록을 남긴다.
 /// 차단을 남긴 채 지우면 인터넷이 막힌 PC에 풀 프로그램이 없게 된다.
 pub fn uninstall() -> Result<ExitCode, String> {
+    use_default_config();
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = opened("OpenServiceW", unsafe {
         OpenServiceW(
@@ -263,13 +266,13 @@ pub fn uninstall() -> Result<ExitCode, String> {
     })?;
     // 해제하는 동안 정한 사용자가 다시 시작하면 지운 뒤에도 서비스가 남아 연결을 받는다.
     set_start_type(&service, SERVICE_DISABLED)?;
-    let released = stop(&service).and_then(|()| release());
-    if released.is_err() {
-        set_start_type(&service, SERVICE_AUTO_START)?;
+    if let Err(error) = stop(&service).and_then(|()| release()) {
+        let restored = set_start_type(&service, SERVICE_AUTO_START);
+        let restored = restored.map_or_else(|error| format!(" {error}."), |()| String::new());
+        return Err(format!(
+            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{restored} 다시 service uninstall할 것"
+        ));
     }
-    released.map_err(|error| {
-        format!("{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음(서비스는 멈춤)")
-    })?;
     checked("DeleteService", unsafe { DeleteService(service.0) })?;
     crate::log("서비스를 지움");
     Ok(ExitCode::SUCCESS)
@@ -293,20 +296,27 @@ fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<()
     })
 }
 
+/// 서비스는 환경 변수를 물려받지 않아 늘 기본 설정을 읽는다. 등록하고 지울 때도 같은 설정을 본다.
+fn use_default_config() {
+    std::env::remove_var("HOMEVPN_CONFIG");
+}
+
 /// 서비스가 SYSTEM으로 실행하고 읽고 쓰는 곳을 일반 사용자가 바꿀 수 있으면 그 사용자가 SYSTEM 권한을 얻는 셈이다.
-/// 설정은 설치한 뒤에도 바뀌므로 등록할 때와 연결할 때마다 본다.
+/// 설치한 뒤에도 바뀔 수 있으므로 등록할 때와, 서비스가 파일을 쓰거나 지우기 전마다 본다.
 fn check_files() -> Result<(), String> {
     let program =
         std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
+    // 실행 파일 옆에 새 DLL을 넣을 수 있어도 안 된다.
+    access::check_admin_only(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
     access::check_admin_only(&program)?;
     access::check_admin_only(&program.with_file_name("wireguard.dll"))?;
     let config = std::path::PathBuf::from(crate::config_path());
     let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
     access::check_admin_only(directory)?;
+    access::check_contents(directory)?;
     if !config.exists() {
         return Ok(());
     }
-    access::check_admin_only(&config)?;
     let state = crate::load_config()?.state_dir;
     let inside = state.starts_with(directory)
         && !state
@@ -314,15 +324,17 @@ fn check_files() -> Result<(), String> {
             .any(|part| part == std::path::Component::ParentDir);
     if !inside {
         return Err(format!(
-            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스가 쓰지 않음",
+            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스가 쓰지 않음(대소문자도 같아야 함)",
             state.display(),
             directory.display()
         ));
     }
-    if state.exists() {
-        access::check_admin_only(&state)?;
-    }
     Ok(())
+}
+
+fn trusted_config() -> Result<crate::config::Config, String> {
+    check_files()?;
+    crate::load_config()
 }
 
 fn stop(service: &Handle) -> Result<(), String> {
@@ -361,13 +373,17 @@ fn wait_for(service: &Handle, state: SERVICE_STATUS_CURRENT_STATE) -> Result<(),
 }
 
 fn release() -> Result<(), String> {
-    match crate::load_config() {
+    match trusted_config() {
         Ok(config) => crate::disconnect(&config).map(|_| ()),
-        // 설정을 읽지 못해도 차단은 풀 수 있다. 상태 파일의 위치만 모른다.
         Err(error) => {
             crate::log(&format!("{error}. 차단만 풀고 상태 파일은 남김"));
-            net::stop_holder(STATE_TIMEOUT)?;
-            net::remove_killswitch()
+            release_without_files()
         }
     }
+}
+
+/// 설정을 읽지 못하거나 믿을 수 없어도 연결과 차단은 풀 수 있다. 파일은 건드리지 않는다.
+fn release_without_files() -> Result<(), String> {
+    net::stop_holder(STATE_TIMEOUT)?;
+    net::remove_killswitch()
 }
