@@ -1111,6 +1111,7 @@ fn detail(screen: &Screen, exit: Option<&Words>, now: u64) -> Detail {
     connection.push(row(
         "마지막 확인",
         match (screen, active.and_then(|active| active.last_checked_unix)) {
+            (Screen::Unknown(Reach::Checking), _) => "확인 중".to_string(),
             (Screen::Unknown(_), _) => "서비스 응답 없음".to_string(),
             (Screen::On(_), Some(checked)) => ago(now.saturating_sub(checked)),
             (Screen::On(_), None) => MISSING.to_string(),
@@ -1240,7 +1241,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     /// 명세 0.2절의 표. 표가 새로 나오면 이 파일만 바꾼다.
-    const MATRIX: &str = include_str!("../tests/matrix8-first-r2.md");
+    const MATRIX: &str = include_str!("../tests/matrix8-first-r3.md");
 
     fn memory() -> Memory {
         Memory {
