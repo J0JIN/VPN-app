@@ -366,9 +366,12 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
     let engine = Engine::open()?;
     let app_id = AppId::current()?;
     engine.transaction(|engine| {
-        let used = (0..BOOT_RULES)
-            .any(|index| filter_action(engine, BOOT_KEY_STARTS[0] + index).is_some());
-        let boot_keys = BOOT_KEY_STARTS[usize::from(used)];
+        let mut boot_keys = BOOT_KEY_STARTS[0];
+        for index in 0..BOOT_RULES {
+            if filter_action(engine, BOOT_KEY_STARTS[0] + index)?.is_some() {
+                boot_keys = BOOT_KEY_STARTS[1];
+            }
+        }
         remove_all(engine)?;
         add_provider_and_sublayer(engine)?;
         for (index, rule) in rules.iter().enumerate() {
@@ -437,21 +440,23 @@ pub fn present() -> bool {
     };
     let blocks = |start: usize| {
         (start..start + BLOCK_RULES)
-            .all(|index| filter_action(&engine, index) == Some(FWP_ACTION_BLOCK))
+            .all(|index| filter_action(&engine, index) == Ok(Some(FWP_ACTION_BLOCK)))
     };
     blocks(0) && BOOT_KEY_STARTS.into_iter().any(blocks)
 }
 
-/// 필터의 동작. 없거나 읽지 못하면 None.
-fn filter_action(engine: &Engine, index: usize) -> Option<FWP_ACTION_TYPE> {
+/// 필터의 동작. 없으면 None.
+fn filter_action(engine: &Engine, index: usize) -> Result<Option<FWP_ACTION_TYPE>, String> {
     let key = filter_key(index);
     let mut filter: *mut FWPM_FILTER0 = null_mut();
-    if unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) } != 0 {
-        return None;
+    let code = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut filter) };
+    if code == FWP_E_FILTER_NOT_FOUND as u32 {
+        return Ok(None);
     }
+    check("FwpmFilterGetByKey0", code)?;
     let action = unsafe { (*filter).action.r#type };
     unsafe { FwpmFreeMemory0(&mut filter as *mut _ as *mut *mut c_void) };
-    Some(action)
+    Ok(Some(action))
 }
 
 #[cfg(test)]
