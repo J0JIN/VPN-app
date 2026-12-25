@@ -16,7 +16,7 @@ const BUSY_LIMIT_SECONDS: u64 = 45;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     pub act: String,
-    pub arg: Option<String>,
+    pub argument: Option<String>,
     /// 연결 취소와 해제. 누른 뒤에는 화면이 "보호 중"이나 "막힘"을 말하지 않아야 한다.
     pub release: bool,
     pub since: u64,
@@ -62,7 +62,8 @@ pub struct Memory {
     pub home_connected: bool,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
     pub connect_timeout_seconds: Option<u64>,
-    pub unreachable_since: Option<u64>,
+    /// 서비스가 답하지 않기 시작한 때와 그때의 서비스 상태. 상태가 바뀌면(멈춤에서 시작됨 등) 다시 센다.
+    pub unreachable_since: Option<(u64, Health)>,
 }
 
 impl Memory {
@@ -81,9 +82,7 @@ impl Memory {
         if !matches!(next, Observed::Unreachable(_)) {
             self.unreachable_since = None;
         }
-        if self.busy.as_ref().is_some_and(|busy| {
-            busy.pressed_on != key(next) || now.saturating_sub(busy.since) > BUSY_LIMIT_SECONDS
-        }) {
+        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next)) {
             self.busy = None;
         }
         match next {
@@ -139,17 +138,25 @@ impl Memory {
         }
     }
 
+    /// 명령의 답도 받았는데 상태가 끝내 바뀌지 않으면 버튼을 되살린다. 답을 기다리는 동안에는 부르지 않는다.
+    pub fn expire_busy(&mut self, now: u64) {
+        if matches!(&self.busy, Some(busy) if now.saturating_sub(busy.since) > BUSY_LIMIT_SECONDS) {
+            self.busy = None;
+            self.leaving = None;
+        }
+    }
+
     /// 연결이나 서비스 시작을 보내기 직전에 부른다. 화면은 그대로 두고 누른 버튼만 진행으로 보인다.
     pub fn pressed(
         &mut self,
         act: &str,
-        arg: Option<String>,
+        argument: Option<String>,
         current: Option<&Observed>,
         now: u64,
     ) {
         self.busy = Some(Busy {
             act: act.into(),
-            arg,
+            argument,
             release: false,
             since: now,
             pressed_on: current.map(key).unwrap_or_default(),
@@ -172,7 +179,7 @@ impl Memory {
         });
         self.busy = Some(Busy {
             act: "disconnect".into(),
-            arg: None,
+            argument: None,
             release: true,
             since: now,
             pressed_on: key(current),
@@ -181,7 +188,11 @@ impl Memory {
 
     /// 서비스가 답하지 않을 때 무엇으로 보일지. 판정 전에는 버튼도 다시 시작 안내도 없는 모습이다.
     pub fn reach(&mut self, health: Health, now: u64) -> Reach {
-        let since = *self.unreachable_since.get_or_insert(now);
+        let since = match self.unreachable_since {
+            Some((since, seen)) if seen == health => since,
+            _ => now,
+        };
+        self.unreachable_since = Some((since, health));
         let waited = now.saturating_sub(since);
         match health {
             _ if waited < REACH_GRACE_SECONDS => Reach::Checking,
@@ -283,17 +294,9 @@ mod tests {
         assert!(memory.leaving.is_some());
         // 상태가 끝내 바뀌지 않으면 한도 뒤에 버튼을 되살린다.
         memory.pressed("connect", Some("home".into()), Some(&Observed::Off), 20);
-        memory.observe(
-            Some(&Observed::Off),
-            &Observed::Off,
-            20 + BUSY_LIMIT_SECONDS,
-        );
+        memory.expire_busy(20 + BUSY_LIMIT_SECONDS);
         assert!(memory.busy.is_some());
-        memory.observe(
-            Some(&Observed::Off),
-            &Observed::Off,
-            21 + BUSY_LIMIT_SECONDS,
-        );
+        memory.expire_busy(21 + BUSY_LIMIT_SECONDS);
         assert_eq!(memory.busy, None);
     }
 
@@ -303,11 +306,13 @@ mod tests {
         assert_eq!(memory.reach(Health::Stopped, 100), Reach::Checking);
         assert_eq!(memory.reach(Health::Stopped, 102), Reach::Checking);
         assert_eq!(memory.reach(Health::Stopped, 103), Reach::Stopped);
-        assert_eq!(memory.reach(Health::NotInstalled, 103), Reach::NotInstalled);
-        // 뜨는 중일 수 있어 더 기다린다.
-        assert_eq!(memory.reach(Health::Running, 110), Reach::Checking);
-        assert_eq!(memory.reach(Health::Running, 111), Reach::Hung);
-        memory.observe(None, &Observed::Off, 104);
-        assert_eq!(memory.reach(Health::Stopped, 105), Reach::Checking);
+        // 멈춰 있던 서비스가 시작되면 뜨는 동안을 처음부터 다시 기다린다.
+        assert_eq!(memory.reach(Health::Running, 200), Reach::Checking);
+        assert_eq!(memory.reach(Health::Running, 210), Reach::Checking);
+        assert_eq!(memory.reach(Health::Running, 211), Reach::Hung);
+        assert_eq!(memory.reach(Health::NotInstalled, 211), Reach::Checking);
+        assert_eq!(memory.reach(Health::NotInstalled, 214), Reach::NotInstalled);
+        memory.observe(None, &Observed::Off, 215);
+        assert_eq!(memory.reach(Health::Stopped, 216), Reach::Checking);
     }
 }

@@ -79,7 +79,7 @@ pub struct Action {
     /// 화면 쪽이 아는 이름: connect, disconnect, reconnect, recheck, start, dismissNote(서비스나 기억을 바꿈),
     /// askRelease, askCancel, openPicker, openDetail, closeSheet(화면 안에서만).
     pub act: &'static str,
-    pub arg: Option<String>,
+    pub argument: Option<String>,
     /// 화면 글자가 같은 버튼을 가르는 접근성 이름.
     pub name: Option<String>,
     /// "pri"(주 버튼), "txt"(글자 버튼), ""(보통).
@@ -125,7 +125,7 @@ fn row(label: &str, value: impl Into<String>) -> Row {
 pub struct Card {
     pub icon: &'static str,
     pub name: String,
-    pub desc: String,
+    pub description: String,
     pub action: Action,
 }
 
@@ -140,7 +140,7 @@ pub struct Cards {
 pub struct ExitRow {
     pub icon: &'static str,
     pub title: String,
-    pub desc: String,
+    pub description: String,
     pub pick: Option<Action>,
 }
 
@@ -202,7 +202,7 @@ pub struct Detail {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BusyView {
     pub act: String,
-    pub arg: Option<String>,
+    pub argument: Option<String>,
     /// 1초가 지나도 바뀌지 않아 "기다리는 중" 한 줄을 보인다.
     pub waiting: bool,
 }
@@ -252,7 +252,7 @@ pub struct View {
 struct Words {
     name: String,
     full: String,
-    desc: String,
+    description: String,
     icon: &'static str,
     node: String,
     /// "(으)로".
@@ -269,7 +269,7 @@ fn known_words(memory: &Memory, configured: &str) -> Words {
         return Words {
             name: "출구".into(),
             full: "출구".into(),
-            desc: configured.into(),
+            description: configured.into(),
             icon: "server",
             node: "출구".into(),
             toward: "로",
@@ -284,7 +284,7 @@ fn known_words(memory: &Memory, configured: &str) -> Words {
         .count();
     let mut words = words(kind);
     if same_kind > 1 {
-        words.desc = configured.into();
+        words.description = configured.into();
     }
     words
 }
@@ -294,7 +294,7 @@ fn words(kind: Kind) -> Words {
         Kind::Home => Words {
             name: "집".into(),
             full: "우리 집".into(),
-            desc: "우리 집 인터넷 회선".into(),
+            description: "우리 집 인터넷 회선".into(),
             icon: "home",
             node: "집 PC".into(),
             toward: "으로",
@@ -304,7 +304,7 @@ fn words(kind: Kind) -> Words {
         Kind::Cloud => Words {
             name: "서울".into(),
             full: "서울 서버".into(),
-            desc: "AWS 서울 서버".into(),
+            description: "AWS 서울 서버".into(),
             icon: "server",
             node: "서울 서버".into(),
             toward: "로",
@@ -463,7 +463,7 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         .filter(|_| !matches!(screen, Screen::Leaving))
         .map(|busy| BusyView {
             act: busy.act.clone(),
-            arg: busy.arg.clone(),
+            argument: busy.argument.clone(),
             waiting: now.saturating_sub(busy.since) >= 1,
         });
     view.band_short = match screen {
@@ -508,7 +508,7 @@ fn main(
     } else {
         " 다른 출구로 넘어가지 않습니다."
     };
-    let exit_arg = exit_name.map(String::from);
+    let exit_argument = exit_name.map(String::from);
     let release = action("보호 없이 인터넷 쓰기…", "askRelease", "txt");
     match screen {
         Screen::NoConfig(unreadable) => View {
@@ -555,7 +555,8 @@ fn main(
                 text: "같은 종류의 출구가 둘 이상인 설정은 아직 앱이 다루지 못합니다. 명령줄에서 연결하세요.".into(),
                 ..Notice::default()
             }),
-            cards: (!unsupported).then(|| Cards {
+            // 차단이 남았는데 설정을 읽지 못해 출구를 모르면 해제 버튼만 남는다.
+            cards: (!unsupported && !memory.exits.is_empty()).then(|| Cards {
                 title: if single { "출구" } else { "출구를 골라 연결" }.into(),
                 items: memory
                     .exits
@@ -565,12 +566,12 @@ fn main(
                         Card {
                             icon: words.icon,
                             action: Action {
-                                arg: Some(known.name.clone()),
+                                argument: Some(known.name.clone()),
                                 name: Some(format!("{}{} 연결", words.name, words.toward)),
                                 ..action("연결", "connect", "pri")
                             },
                             name: words.name,
-                            desc: words.desc,
+                            description: words.description,
                         }
                     })
                     .collect(),
@@ -697,7 +698,7 @@ fn main(
             }),
             actions: vec![
                 Action {
-                    arg: exit_arg,
+                    argument: exit_argument,
                     ..action("다시 연결", "connect", "pri")
                 },
                 release,
@@ -717,7 +718,7 @@ fn main(
             }),
             actions: vec![
                 Action {
-                    arg: exit_arg,
+                    argument: exit_argument,
                     ..action("해제 후 다시 연결", "reconnect", "pri")
                 },
                 action("연결 해제", "disconnect", ""),
@@ -782,6 +783,14 @@ fn main(
     }
 }
 
+/// 취소나 해제를 누른 때부터 이 시간이 지나면 "끝나지 않음"이다.
+pub fn late_seconds(memory: &Memory) -> u64 {
+    memory
+        .connect_timeout_seconds
+        .unwrap_or(UNKNOWN_CONNECT_TIMEOUT_SECONDS)
+        + LATE_MARGIN_SECONDS
+}
+
 /// 취소하거나 해제하는 중. 차단이 이미 풀렸을 수 있으므로 "막힘"이라고 말하지 않는다.
 fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
     let (cancel, open, since) = memory
@@ -792,11 +801,7 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
         });
     // 서울 연결의 취소는 진행 중인 검증이 끝나야 끝난다.
     let slow = cancel && exit.is_some_and(|exit| !exit.home);
-    let limit = memory
-        .connect_timeout_seconds
-        .unwrap_or(UNKNOWN_CONNECT_TIMEOUT_SECONDS)
-        + LATE_MARGIN_SECONDS;
-    let late = now.saturating_sub(since) > limit;
+    let late = now.saturating_sub(since) > late_seconds(memory);
     let (band, band_icon) = if open {
         (LEAKING_BAND, "warn")
     } else if late {
@@ -853,13 +858,13 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
         Screen::Unknown(_) => Some(ExitRow {
             icon: exit.icon,
             title: format!("마지막으로 알려진 출구: {}", exit.name),
-            desc: "지금도 그런지는 알 수 없습니다".into(),
+            description: "지금도 그런지는 알 수 없습니다".into(),
             pick: None,
         }),
         _ => Some(ExitRow {
             icon: exit.icon,
             title: format!("출구: {}", exit.name),
-            desc: exit.desc.clone(),
+            description: exit.description.clone(),
             pick: can_pick.then(|| action("바꾸기", "openPicker", "")),
         }),
     }
@@ -1088,7 +1093,7 @@ fn detail(screen: &Screen, exit: Option<&Words>, now: u64) -> Detail {
             Some(exit) if matches!(screen, Screen::Unknown(_)) => {
                 format!("{} (마지막으로 알려진 출구)", exit.name)
             }
-            Some(exit) => format!("{} · {}", exit.name, exit.desc),
+            Some(exit) => format!("{} · {}", exit.name, exit.description),
         },
     )];
     let path = match active.and_then(|active| active.path) {
@@ -1398,11 +1403,10 @@ mod tests {
         };
         let mark = match &view.detail.route {
             None => "그리지 않음(출구를 모름)",
-            Some(route) => route
-                .links
-                .iter()
-                .find(|link| !link.mark.is_empty())
-                .map_or("(글자 없음)", |link| link.mark),
+            Some(route) => match route.links[0].mark {
+                "" => "(글자 없음)",
+                mark => mark,
+            },
         };
         format!(
             "주소: {} / 그림의 첫 구간: {mark} / 마지막 확인: {}",
@@ -1568,16 +1572,13 @@ mod tests {
 
     #[test]
     fn 끝나지_않음은_누른_때부터_연결_제한_시간에_여유를_더해_판정한다() {
-        for (exit, late_title) in [
-            ("seoul", "취소가 끝나지 않았습니다"),
-            ("home", "취소가 끝나지 않았습니다"),
-        ] {
+        for exit in ["seoul", "home"] {
             let limit = 15 + LATE_MARGIN_SECONDS;
             let (observed, mut memory) = pending(exit, true, false, NOW - limit);
             memory.connect_timeout_seconds = Some(15);
             assert_eq!(view(&observed, &memory, NOW).title, "연결을 취소하는 중");
             let late = view(&observed, &memory, NOW + 1);
-            assert_eq!(late.title, late_title);
+            assert_eq!(late.title, "취소가 끝나지 않았습니다");
             assert!(late.actions.is_empty());
         }
     }
@@ -1605,7 +1606,7 @@ mod tests {
             pressed.busy,
             Some(BusyView {
                 act: "connect".into(),
-                arg: Some("home".into()),
+                argument: Some("home".into()),
                 waiting: false
             })
         );
@@ -1684,7 +1685,7 @@ mod tests {
         let connected = Observed::Active(active("home-2", ActiveState::Connected));
         let view = view(&connected, &memory, NOW);
         assert_eq!(view.title, "우리 집으로 연결됨");
-        assert_eq!(view.exit_row.unwrap().desc, "home-2");
+        assert_eq!(view.exit_row.unwrap().description, "home-2");
         assert_eq!(view.actions[0].label, "연결 해제");
     }
 

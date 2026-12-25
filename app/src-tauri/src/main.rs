@@ -39,7 +39,7 @@ enum Sent {
 enum Message {
     Act {
         name: String,
-        arg: Option<String>,
+        argument: Option<String>,
     },
     /// 보낸 명령에 서비스가 답했다.
     Done(Sent, Result<(), Refused>),
@@ -68,6 +68,8 @@ struct Worker {
     in_flight: bool,
     /// "해제 후 다시 연결": 해제가 끝나 꺼짐을 보면 이 출구로 연결을 보낸다.
     then_connect: Option<String>,
+    /// 그 예약을 누른 때. 해제가 "끝나지 않음"이 되는 시간을 넘기면 예약을 버린다.
+    then_connect_since: u64,
 }
 
 impl Worker {
@@ -79,7 +81,7 @@ impl Worker {
             match messages.recv_timeout(TICK) {
                 Ok(message) => {
                     match message {
-                        Message::Act { name, arg } => self.act(&name, arg),
+                        Message::Act { name, argument } => self.act(&name, argument),
                         Message::Done(sent, result) => self.done(sent, result),
                     }
                     self.publish(true);
@@ -103,10 +105,11 @@ impl Worker {
         }
         match &self.observed {
             Some(Observed::Active(active)) => {
-                matches!(
-                    active.state,
-                    ActiveState::Connecting | ActiveState::Recovering
-                )
+                active.awaiting_recovery
+                    || matches!(
+                        active.state,
+                        ActiveState::Connecting | ActiveState::Recovering
+                    )
             }
             Some(Observed::Pending | Observed::Unreachable(_)) | None => true,
             Some(Observed::Off | Observed::OffBlocked | Observed::NoConfig { .. }) => false,
@@ -130,13 +133,21 @@ impl Worker {
         let now = now();
         let next = self.ask(now, false);
         self.memory.observe(self.observed.as_ref(), &next, now);
+        if !self.in_flight {
+            self.memory.expire_busy(now);
+        }
+        // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
+        if now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory) {
+            self.then_connect = None;
+        }
         let fire = match next {
-            Observed::Off => self.then_connect.take(),
-            Observed::Unreachable(_) | Observed::NoConfig { .. } => {
+            // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
+            Observed::Off if !self.in_flight => self.then_connect.take(),
+            Observed::Off | Observed::Active(_) | Observed::Pending => None,
+            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked => {
                 self.then_connect = None;
                 None
             }
-            Observed::Active(_) | Observed::Pending | Observed::OffBlocked => None,
         };
         self.observed = Some(next);
         if let Some(exit) = fire {
@@ -153,8 +164,10 @@ impl Worker {
             // 차단이 걸렸는지 서비스가 아직 확인하지 못했다. 보던 화면을 그대로 두고(누른 버튼은 진행 표시),
             // 본 것이 없으면 확인 중으로 둔다. "연결하는 중"은 차단이 걸렸다는 뜻이라 앞질러 그리지 않는다.
             Ok(Reply::Starting) => match &self.observed {
-                Some(seen @ (Observed::Off | Observed::OffBlocked | Observed::Active(_))) => {
-                    seen.clone()
+                Some(seen @ (Observed::Off | Observed::OffBlocked)) => seen.clone(),
+                // 차단됨에서 누른 다시 연결. 연결됨 같은 다른 상태를 보던 중이면 그 화면을 남기지 않는다.
+                Some(Observed::Active(seen)) if seen.state == ActiveState::Blocked => {
+                    Observed::Active(seen.clone())
                 }
                 _ => Observed::Unreachable(Reach::Checking),
             },
@@ -177,6 +190,8 @@ impl Worker {
             }
             Ok(Reply::Off { killswitch_active }) => match self.exits() {
                 Err(_) => unreachable(&mut self.memory),
+                // 차단이 남았으면 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
+                Ok(_) if killswitch_active => Observed::OffBlocked,
                 Ok(Exits::Missing) => Observed::NoConfig { unreadable: None },
                 Ok(Exits::Unreadable(sentence)) => Observed::NoConfig {
                     unreadable: Some(sentence),
@@ -184,7 +199,6 @@ impl Worker {
                 Ok(Exits::List { exits, .. }) if exits.is_empty() => Observed::NoConfig {
                     unreadable: Some(String::new()),
                 },
-                Ok(Exits::List { .. }) if killswitch_active => Observed::OffBlocked,
                 Ok(Exits::List { .. }) => Observed::Off,
             },
         }
@@ -192,18 +206,21 @@ impl Worker {
 
     fn exits(&mut self) -> Result<Exits, service::Unreachable> {
         let answer = service::exits()?;
-        if let Exits::List {
-            exits,
-            connect_timeout_seconds,
-        } = &answer
-        {
-            self.memory.exits = exits.clone();
-            self.memory.connect_timeout_seconds = Some(*connect_timeout_seconds);
+        match &answer {
+            Exits::List {
+                exits,
+                connect_timeout_seconds,
+            } => {
+                self.memory.exits = exits.clone();
+                self.memory.connect_timeout_seconds = Some(*connect_timeout_seconds);
+            }
+            // 읽지 못한 설정의 옛 출구로 연결 칸을 그리지 않는다.
+            Exits::Missing | Exits::Unreadable(_) => self.memory.exits.clear(),
         }
         Ok(answer)
     }
 
-    fn act(&mut self, name: &str, arg: Option<String>) {
+    fn act(&mut self, name: &str, argument: Option<String>) {
         // 실패 상자는 다음 조작에 사라진다.
         self.memory.failure = None;
         if self.in_flight {
@@ -212,7 +229,7 @@ impl Worker {
         self.then_connect = None;
         match name {
             "connect" => {
-                if let Some(exit) = arg {
+                if let Some(exit) = argument {
                     self.connect(exit);
                 }
             }
@@ -220,7 +237,8 @@ impl Worker {
             "reconnect" => {
                 self.disconnect();
                 if self.in_flight {
-                    self.then_connect = arg;
+                    self.then_connect = argument;
+                    self.then_connect_since = now();
                 }
             }
             "start" => {
@@ -304,8 +322,8 @@ fn current(shared: State<Shared>) -> View {
 }
 
 #[tauri::command]
-fn act(shared: State<Shared>, name: String, arg: Option<String>) {
-    let _ = shared.messages.send(Message::Act { name, arg });
+fn act(shared: State<Shared>, name: String, argument: Option<String>) {
+    let _ = shared.messages.send(Message::Act { name, argument });
 }
 
 fn main() {
@@ -332,6 +350,7 @@ fn main() {
                 observed: None,
                 in_flight: false,
                 then_connect: None,
+                then_connect_since: 0,
             };
             std::thread::spawn(move || worker.run(received));
             Ok(())

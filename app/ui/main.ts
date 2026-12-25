@@ -2,10 +2,10 @@
 // View의 문자열(출구 이름, 서비스가 준 문장 포함)은 모두 글자로만 넣는다(textContent). HTML로 넣지 않는다.
 
 interface Span { text: string; bold: boolean }
-interface Action { label: string; act: string; arg: string | null; name: string | null; kind: string; focus: boolean }
+interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; focus: boolean }
 interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
 interface Row { label: string; value: string; muted: boolean }
-interface Card { icon: string; name: string; desc: string; action: Action }
+interface Card { icon: string; name: string; description: string; action: Action }
 interface Sheet { label: string; title: string; text: Span[]; actions: Action[] }
 interface RouteNode { icon: string; label: string; note: string; exit: boolean; via: boolean }
 interface Section { title: string; rows: Row[]; caption: string | null }
@@ -26,10 +26,10 @@ interface View {
   note: string | null;
   detail_link: Action | null;
   cards: { title: string; items: Card[]; caption: string | null } | null;
-  exit_row: { icon: string; title: string; desc: string; pick: Action | null } | null;
+  exit_row: { icon: string; title: string; description: string; pick: Action | null } | null;
   actions: Action[];
   hint: string | null;
-  busy: { act: string; arg: string | null; waiting: boolean } | null;
+  busy: { act: string; argument: string | null; waiting: boolean } | null;
   sheets: { pick: Sheet | null; release: Sheet | null; cancel: Sheet | null };
   detail: {
     route: { label: string; nodes: RouteNode[]; links: { kind: string; mark: string }[] } | null;
@@ -105,7 +105,7 @@ function details(text: string | null): Node | null {
 }
 
 function isBusy(action: Action): boolean {
-  return view.busy !== null && view.busy.act === action.act && view.busy.arg === action.arg;
+  return view.busy !== null && view.busy.act === action.act && view.busy.argument === action.argument;
 }
 
 function button(action: Action, extra = ''): HTMLElement {
@@ -115,7 +115,7 @@ function button(action: Action, extra = ''): HTMLElement {
     {
       class: `btn ${action.kind} ${extra}`.trim(),
       'data-act': action.act,
-      'data-arg': action.arg,
+      'data-argumentument': action.argument,
       'aria-label': action.name,
       'data-focus': action.focus,
       'aria-busy': busy ? 'true' : null,
@@ -160,7 +160,7 @@ function mainScreen(): HTMLElement[] {
           'div',
           { class: 'pick' },
           icon(card.icon, 20),
-          element('div', {}, element('b', {}, card.name), element('small', {}, card.desc)),
+          element('div', {}, element('b', {}, card.name), element('small', {}, card.description)),
           button(card.action),
         ),
       ),
@@ -172,7 +172,7 @@ function mainScreen(): HTMLElement[] {
       'div',
       { class: 'exitrow' },
       icon(view.exit_row.icon, 20),
-      element('div', {}, element('b', {}, view.exit_row.title), element('small', {}, view.exit_row.desc)),
+      element('div', {}, element('b', {}, view.exit_row.title), element('small', {}, view.exit_row.description)),
       view.exit_row.pick && button(view.exit_row.pick),
     );
   const waiting = view.busy?.waiting ? element('small', { class: 'hint' }, view.labels.waiting) : null;
@@ -293,21 +293,24 @@ function sheetNode(content: Sheet): HTMLElement {
   );
 }
 
-function find(act: string, arg: string): HTMLElement | undefined {
-  return [...app.querySelectorAll<HTMLElement>('[data-act]')].find(node => node.dataset.act === act && (node.dataset.arg ?? '') === arg);
+function find(act: string, argument: string): HTMLElement | undefined {
+  return [...app.querySelectorAll<HTMLElement>('[data-act]')].find(node => node.dataset.act === act && (node.dataset.argument ?? '') === argument);
 }
 
 function render(): void {
   // 다시 그리면 초점과 스크롤 위치가 사라진다. 그리기 전의 것을 기억했다가 같은 버튼으로 되돌린다.
   const focused = document.activeElement instanceof HTMLElement && app.contains(document.activeElement) ? document.activeElement : null;
-  const key: [string, string] | null = focused?.dataset.act ? [focused.dataset.act, focused.dataset.arg ?? ''] : null;
+  const key: [string, string] | null = focused?.dataset.act ? [focused.dataset.act, focused.dataset.argument ?? ''] : null;
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
+  const opened = [...app.querySelectorAll('details')].map(node => node.open);
   const open = sheet && view.sheets[sheet];
   const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();
   // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
   app.replaceChildren(element('div', { class: 'win' }, element('div', { class: 'screen', inert: !!open }, ...content), open ? sheetNode(open) : null));
   const scroller = app.querySelector('.page, .body');
   if (scroller) scroller.scrollTop = scroll;
+  // 펼쳐 둔 "자세히"가 다시 그릴 때마다 접히지 않게 한다.
+  app.querySelectorAll('details').forEach((node, index) => (node.open = opened[index] ?? false));
   const dialog = app.querySelector<HTMLElement>('.sheet');
   const same = key && find(...key);
   const target = dialog
@@ -318,12 +321,12 @@ function render(): void {
   target?.focus({ preventScroll: true });
 }
 
-function command(name: string, arg: string | null): void {
-  void window.__TAURI__.core.invoke('act', { name, arg });
+function command(name: string, argument: string | null): void {
+  void window.__TAURI__.core.invoke('act', { name, argument });
 }
 
-function run(act: string, arg: string): void {
-  if (view.busy && view.busy.act === act && (view.busy.arg ?? '') === arg) return;
+function run(act: string, argument: string): void {
+  if (view.busy && view.busy.act === act && (view.busy.argument ?? '') === argument) return;
   const hadSheet = sheet !== null;
   const from = screen;
   let local = true;
@@ -339,11 +342,11 @@ function run(act: string, arg: string): void {
     default:
       local = false;
       sheet = null;
-      command(act, arg === '' ? null : arg);
+      command(act, argument === '' ? null : argument);
   }
   // 실패 상자는 다음 조작에 사라진다. 화면 안에서 끝나는 조작도 알린다.
   if (local && view.failure) command('touch', null);
-  if (!hadSheet && sheet !== null) opener = [act, arg];
+  if (!hadSheet && sheet !== null) opener = [act, argument];
   render();
   const target =
     hadSheet && sheet === null && opener
@@ -355,7 +358,10 @@ function run(act: string, arg: string): void {
   if (sheet === null) opener = null;
 }
 
+let started = false;
+
 function update(next: View): void {
+  started = true;
   // 서비스가 알린 상태가 바뀌면 열려 있던 확인 창을 닫는다. 바뀐 상태 위에서 옛 질문에 답하게 두지 않는다.
   if (view && next.key !== view.key) {
     sheet = null;
@@ -368,7 +374,7 @@ function update(next: View): void {
 
 document.addEventListener('click', event => {
   const target = (event.target as Element).closest<HTMLElement>('[data-act]');
-  if (target) run(target.dataset.act!, target.dataset.arg ?? '');
+  if (target) run(target.dataset.act!, target.dataset.argument ?? '');
 });
 
 document.addEventListener('keydown', event => {
@@ -383,9 +389,12 @@ document.addEventListener('keydown', event => {
     const items = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled])')];
     const index = items.indexOf(document.activeElement as HTMLElement);
     event.preventDefault();
-    items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
+    const next = index < 0 ? (event.shiftKey ? items.length - 1 : 0) : index + (event.shiftKey ? -1 : 1);
+    items[(next + items.length) % items.length]?.focus();
   }
 });
 
 await window.__TAURI__.event.listen<View>('view', event => update(event.payload));
-update(await window.__TAURI__.core.invoke<View>('current'));
+const first = await window.__TAURI__.core.invoke<View>('current');
+// 기다리는 사이에 더 새 값이 이벤트로 왔으면 그것을 둔다.
+if (!started) update(first);
