@@ -127,8 +127,8 @@ function button(action: Action, extra = ''): HTMLElement {
       'aria-label': action.name,
       'data-focus': action.focus,
       'aria-busy': busy ? 'true' : null,
-      // 누른 버튼은 초점을 잃지 않게 살려 두고 누름만 무시한다. 다른 버튼을 막을지는 화면 값이 정한다.
-      disabled: action.disabled,
+      // 막을지는 화면 값이 정한다. disabled를 쓰면 초점을 잃으므로 탭 순서에 남기고 누름만 무시한다.
+      'aria-disabled': action.disabled ? 'true' : null,
     },
     busy && icon('spin', 16),
     action.label,
@@ -195,7 +195,7 @@ function mainScreen(): HTMLElement[] {
       'div',
       { class: `hero t-${view.tone}`, 'aria-live': 'polite' },
       element('span', { class: 'badge' }, icon(view.icon, 26)),
-      element('h1', {}, view.title),
+      element('h1', { tabindex: '-1' }, view.title),
       element('p', {}, ...spans(view.sub), details(view.sub_detail)),
     ),
     element(
@@ -312,6 +312,7 @@ function render(): void {
   // 다시 그리면 초점과 스크롤 위치가 사라진다. 그리기 전의 것을 기억했다가 같은 버튼으로 되돌린다.
   const focused = document.activeElement instanceof HTMLElement && app.contains(document.activeElement) ? document.activeElement : null;
   const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
+  const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
   const opened = [...app.querySelectorAll('details')].map(node => node.open);
   const open = sheet && view.sheets[sheet];
@@ -327,8 +328,11 @@ function render(): void {
   const target = dialog
     ? (same && dialog.contains(same) ? same : dialog.querySelector<HTMLElement>('[data-focus]') ?? dialog.querySelector('button'))
     : key
-      ? same ?? app.querySelector<HTMLElement>('footer .btn:not(:disabled)') ?? app.querySelector('button')
-      : null;
+      ? // 누른 버튼이 없어졌으면 그 화면의 첫 주 버튼, 없으면 제목.
+        same ?? app.querySelector<HTMLElement>('.btn.pri:not([aria-disabled])') ?? app.querySelector<HTMLElement>('h1') ?? app.querySelector('button')
+      : onTitle
+        ? app.querySelector<HTMLElement>('h1')
+        : null;
   target?.focus({ preventScroll: true });
 }
 
@@ -385,7 +389,7 @@ function update(next: View): void {
 
 document.addEventListener('click', event => {
   const target = (event.target as Element).closest(`[${ACT}]`);
-  if (target) run(...pressed(target));
+  if (target && target.getAttribute('aria-disabled') !== 'true') run(...pressed(target));
 });
 
 document.addEventListener('keydown', event => {

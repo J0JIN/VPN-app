@@ -31,6 +31,12 @@ pub struct Leaving {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     Connect,
+    /// 서비스가 설정을 이유로 연결을 거부했다.
+    ConnectConfig,
+    /// 어느 출구인지 모르는 채 연결이 눌렸다.
+    ConnectNoExit,
+    /// "해제 후 다시 연결"에서 해제 뒤의 연결을 보내지 않고 버렸다.
+    Reconnect,
     Release,
     Cancel,
     Start,
@@ -42,6 +48,8 @@ pub enum FailureKind {
 pub struct Failure {
     pub kind: FailureKind,
     pub detail: String,
+    /// 명령이 서비스에 닿지 못했다. 전해졌는지 알 수 없다.
+    pub unreached: bool,
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +83,13 @@ impl Memory {
 
     /// 새로 본 것을 반영한다. 화면 값을 만들기 전에 부른다.
     pub fn observe(&mut self, previous: Option<&Observed>, next: &Observed, now: u64) {
-        if previous.map(key) != Some(key(next)) {
+        // 응답 없음 안에서 판정만 바뀐 것으로는 실패 상자를 지우지 않는다(명세 15.12절).
+        let judging = matches!(
+            (previous, next),
+            (Some(Observed::Unreachable(_)), Observed::Unreachable(_))
+        );
+        let changed = previous.map(key) != Some(key(next));
+        if changed && !judging {
             self.failure = None;
         }
         if !matches!(next, Observed::Unreachable(_)) {

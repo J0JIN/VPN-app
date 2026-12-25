@@ -12,6 +12,7 @@
 //!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
 //!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
 //!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
+//!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 
 use std::sync::Mutex;
@@ -42,6 +43,8 @@ struct Fake {
     connected_at: Option<Instant>,
     /// 해제가 진행 중이다. 안쪽이 None이면 끝나지 않는다.
     leaving_until: Option<Option<Instant>>,
+    stale: bool,
+    stale_reply: Option<Reply>,
 }
 
 static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
@@ -85,6 +88,7 @@ impl Fake {
             "next" => self.next = value.into(),
             "leave" => self.leave = value.into(),
             "fail" => self.fail = Some(value.into()),
+            "stale" => self.stale = value == "on",
             "pending" => {
                 self.starting_until =
                     (value == "connect").then(|| Instant::now() + Duration::from_secs(10));
@@ -193,6 +197,9 @@ pub fn status() -> Result<Reply, Unreachable> {
         if !fake.reachable() {
             return Err(Unreachable);
         }
+        if let Some(reply) = fake.stale_reply.take() {
+            return Ok(reply);
+        }
         if fake.leaving_until.is_some() {
             return Ok(Reply::Pending);
         }
@@ -255,7 +262,7 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
             return Err(Refused::Unreachable);
         }
         if fake.failing("connect") {
-            return Err(Refused::Failed("설정 오류: exits.seoul.endpoint".into()));
+            return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
         }
         if fake.leaving_until.is_some() || fake.starting_until.is_some() {
             return Err(Refused::Busy);
@@ -296,6 +303,9 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
                 .active
                 .as_ref()
                 .is_some_and(|active| kind(&active.exit) == Kind::Cloud);
+        if fake.stale {
+            fake.stale_reply = fake.active.clone().map(Reply::Active);
+        }
         fake.connecting_until = None;
         fake.off_rules = false;
         fake.leaving_until = Some(match (fake.leave.as_str(), cloud_cancel) {

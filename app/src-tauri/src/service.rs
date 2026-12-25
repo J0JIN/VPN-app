@@ -81,6 +81,8 @@ pub enum Refused {
     Unreachable,
     /// 서비스가 알린 문장.
     Failed(String),
+    /// 설정을 이유로 거부했다(no_config).
+    NoConfig(String),
     /// 화면이 본 상태가 서비스의 지금 상태와 달라 거부됐다. 서비스가 알린 문장.
     Stale(String),
     /// 다른 연결이나 해제를 처리하는 중이다. 다시 조회해 그 화면을 보이면 된다.

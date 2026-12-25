@@ -483,8 +483,8 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     // 출구가 하나뿐이면 바꿀 곳이 없어 바꾸기를 두지 않는다.
     let can_pick = screen.can_pick() && memory.exits.len() > 1;
     view.exit_row = exit_row(&screen, exit.as_ref(), can_pick);
-    if failure.is_some() {
-        // 실패 상자가 뜬 동안 그 화면의 다른 안내는 접는다.
+    if failure.is_some() && !matches!(screen, Screen::Leaving) {
+        // 실패 상자가 뜬 동안 그 화면의 다른 안내는 접는다. 끝나지 않는 해제의 손 복구 안내는 남긴다.
         view.todo = None;
         if let Some(cards) = &mut view.cards {
             cards.caption = None;
@@ -500,10 +500,15 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
             action.disabled = !pressed && !releases;
         }
     } else if memory.starting_elsewhere {
-        buttons(&mut view)
-            .filter(|action| action.act == "connect")
-            .for_each(|action| action.disabled = true);
-        view.hint = Some(WAITING.into());
+        let mut waiting = false;
+        for action in buttons(&mut view).filter(|action| action.act == "connect") {
+            action.disabled = true;
+            waiting = true;
+        }
+        // 막을 연결 버튼이 없는 화면의 안내는 덮지 않는다.
+        if waiting {
+            view.hint = Some(WAITING.into());
+        }
     }
     view.sheets = sheets(&screen, memory.from_off, can_pick);
     view.detail = detail(&screen, exit.as_ref(), now);
@@ -929,10 +934,35 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
 }
 
 fn failure_notice(failure: &Failure, screen: &Screen) -> Notice {
+    let unreached = "서비스가 응답하지 않았습니다.";
     let (title, text) = match failure.kind {
         FailureKind::Connect => (
             "연결을 시작하지 못했습니다",
+            if failure.unreached {
+                format!("{unreached} 연결 명령이 전해졌는지 알 수 없습니다.")
+            } else {
+                "상태는 그대로입니다. 다시 해 보세요.".into()
+            },
+        ),
+        FailureKind::ConnectConfig => (
+            "연결을 시작하지 못했습니다",
             "상태는 그대로입니다. 설정 파일을 확인한 뒤 다시 해 보세요.".to_string(),
+        ),
+        FailureKind::ConnectNoExit => (
+            "연결을 시작하지 못했습니다",
+            "어느 출구로 연결할지 알 수 없습니다. 상태는 그대로입니다.".to_string(),
+        ),
+        // 본문은 다시 조회한 화면으로 고른다(명세 15.12절).
+        FailureKind::Reconnect => (
+            "다시 연결하지 못했습니다",
+            match screen {
+                Screen::Off => "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요.",
+                Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
+                Screen::OffBlocked(_) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
+                Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
+                _ => "해제가 끝나지 않아 연결을 보내지 않았습니다.",
+            }
+            .to_string(),
         ),
         // 둘째 문장은 실패 뒤 다시 조회한 상태로 고른다(명세 15.8절).
         FailureKind::Release | FailureKind::Cancel => (
@@ -942,6 +972,11 @@ fn failure_notice(failure: &Failure, screen: &Screen) -> Notice {
                 "해제하지 못했습니다"
             },
             match screen {
+                _ if failure.unreached => return Notice {
+                    title: Some(if failure.kind == FailureKind::Cancel { "취소하지 못했습니다" } else { "해제하지 못했습니다" }.into()),
+                    text: format!("{unreached} 해제 명령이 전해졌는지 알 수 없습니다. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."),
+                    ..Notice::default()
+                },
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(_) => "인터넷은 계속 막혀 있습니다. 다시 해 보고, 되풀이되면 사용 설명서의 손 복구 절차를 따르세요.",
                 Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
                 Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
@@ -1628,6 +1663,7 @@ mod tests {
         let failed = Memory {
             failure: Some(Failure {
                 kind: FailureKind::Release,
+                unreached: false,
                 detail: "차단표 삭제 실패".into(),
             }),
             ..memory()
@@ -1648,6 +1684,7 @@ mod tests {
         let failed = Memory {
             failure: Some(Failure {
                 kind: FailureKind::Cancel,
+                unreached: false,
                 detail: String::new(),
             }),
             ..memory()
@@ -1709,6 +1746,60 @@ mod tests {
             .map(|card| card.action.disabled)
             .collect();
         assert_eq!(disabled, [false, true]);
+    }
+
+    #[test]
+    fn 실패_상자의_문장은_경우마다_다르다() {
+        let text = |kind, unreached, observed: &Observed| {
+            let mut memory = memory();
+            memory.failure = Some(Failure {
+                kind,
+                detail: String::new(),
+                unreached,
+            });
+            let notice = view(observed, &memory, NOW).failure.unwrap();
+            (notice.title.unwrap(), notice.text)
+        };
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        assert!(text(FailureKind::ConnectConfig, false, &Observed::Off)
+            .1
+            .contains("설정 파일"));
+        assert!(!text(FailureKind::Connect, false, &Observed::Off)
+            .1
+            .contains("설정 파일"));
+        assert!(text(FailureKind::Connect, true, &Observed::Off)
+            .1
+            .contains("전해졌는지"));
+        assert!(text(FailureKind::ConnectNoExit, false, &blocked)
+            .1
+            .contains("어느 출구"));
+        let (title, body) = text(FailureKind::Cancel, true, &blocked);
+        assert_eq!(title, "취소하지 못했습니다");
+        assert!(body.contains("손 복구"));
+        let (title, body) = text(FailureKind::Reconnect, false, &Observed::Off);
+        assert_eq!(title, "다시 연결하지 못했습니다");
+        assert!(body.contains("지금은 VPN 없이 나갑니다"));
+        let unknown = Observed::Unreachable(Reach::Stopped);
+        assert!(text(FailureKind::Reconnect, false, &unknown)
+            .1
+            .contains("알 수 없습니다"));
+    }
+
+    #[test]
+    fn 응답_없음_안에서_판정이_바뀌어도_실패_상자는_남는다() {
+        let mut memory = memory();
+        let failure = Failure {
+            kind: FailureKind::Reconnect,
+            detail: String::new(),
+            unreached: false,
+        };
+        memory.failure = Some(failure);
+        let checking = Observed::Unreachable(Reach::Checking);
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        memory.observe(Some(&checking), &stopped, NOW);
+        assert!(memory.failure.is_some());
+        memory.observe(Some(&stopped), &Observed::Off, NOW);
+        assert!(memory.failure.is_none());
     }
 
     #[test]

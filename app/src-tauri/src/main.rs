@@ -150,13 +150,17 @@ impl Worker {
             self.connect(exit);
         }
         if dropped {
-            // 예약한 연결을 조용히 버리지 않는다.
-            self.fail(FailureKind::Connect, String::new());
+            // 예약한 연결을 조용히 버리지 않는다. 뒤늦게 다시 보내지도 않는다.
+            self.fail(FailureKind::Reconnect);
         }
     }
 
-    fn fail(&mut self, kind: FailureKind, detail: String) {
-        self.memory.failure = Some(Failure { kind, detail });
+    fn fail(&mut self, kind: FailureKind) {
+        self.memory.failure = Some(Failure {
+            kind,
+            detail: String::new(),
+            unreached: false,
+        });
     }
 
     fn ask(&mut self, now: u64, asked_twice: bool) -> Observed {
@@ -235,20 +239,22 @@ impl Worker {
     }
 
     fn act(&mut self, name: &str, argument: Option<String>) {
-        // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다(그동안 다른 버튼은 막혀 있고, 해제 계열만 눌린다).
-        // 실제 서비스에서는 연결의 답이 늦으면 그동안 취소가 먹지 않는다. 파이프를 넣을 때 고친다.
+        // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다. 실제 서비스에서는 연결의 답이 늦으면
+        // 그동안 해제가 먹지 않는다. 파이프를 넣을 때 고친다. 그때까지는 버려진 해제를 상자로 알린다.
         if self.in_flight {
+            let releasing = matches!(&self.memory.busy, Some(busy) if busy.release);
+            if matches!(name, "disconnect" | "reconnect") && !releasing {
+                self.fail(FailureKind::Busy);
+            }
             return;
         }
         // 실패 상자는 다음 조작에 사라진다.
         self.memory.failure = None;
         self.then_connect = None;
         match name {
-            "connect" => match argument {
-                Some(exit) => self.connect(exit),
-                // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않는다.
-                None => self.fail(FailureKind::Connect, String::new()),
-            },
+            // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
+            "connect" | "reconnect" if argument.is_none() => self.fail(FailureKind::ConnectNoExit),
+            "connect" => self.connect(argument.unwrap_or_default()),
             "disconnect" => self.disconnect(),
             "reconnect" => {
                 self.disconnect();
@@ -297,7 +303,15 @@ impl Worker {
         let cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
         // 답이 왔다. 결과는 조회로 보고, 다시 조회한 상태가 그대로면 버튼이 되살아난다
         // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
-        self.memory.busy = None;
+        // 서비스는 0.5초 안에 다시 물으면 앞의 답을 준다. 받아들여진 해제는 다른 상태를 볼 때까지
+        // "해제하는 중"으로 둔다(끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다). 그 밖에는 기다렸다 조회한다.
+        let leaving = matches!(sent, Sent::Disconnect) && result.is_ok();
+        if !leaving {
+            if result.is_ok() {
+                std::thread::sleep(FRESH_ANSWER_WAIT);
+            }
+            self.memory.busy = None;
+        }
         if result.is_err() {
             self.memory.leaving = None;
             self.then_connect = None;
@@ -316,18 +330,24 @@ impl Worker {
         };
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
+            (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
             (_, Sent::Connect) => FailureKind::Connect,
             (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
             (_, Sent::Disconnect) => FailureKind::Release,
             (_, Sent::Start) => FailureKind::Start,
         };
+        let unreached = matches!(refused, Refused::Unreachable);
         let detail = match refused {
-            Refused::Failed(detail) | Refused::Stale(detail) => detail,
+            Refused::Failed(detail) | Refused::Stale(detail) | Refused::NoConfig(detail) => detail,
             // 서비스에 닿지 못했으면 서비스의 문장이 없다.
             Refused::Busy | Refused::Unreachable => String::new(),
         };
         if tell {
-            self.fail(kind, detail);
+            self.memory.failure = Some(Failure {
+                kind,
+                detail,
+                unreached,
+            });
         }
     }
 }
