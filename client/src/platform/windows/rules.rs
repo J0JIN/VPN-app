@@ -10,8 +10,9 @@ pub const MAX_FILTERS: usize = 64;
 pub const BLOCK_RULES: usize = 8;
 /// 앞의 이만큼(차단과 루프백 허용)은 부팅용 필터로도 넣는다. BFE가 뜨기 전에는 DHCP도 막는다.
 pub const BOOT_RULES: usize = 12;
-/// 부팅용 필터의 키 번호 시작. 지우는 범위(MAX_FILTERS) 안이고 일반 규칙과 겹치지 않아야 한다.
-pub const BOOT_KEY_START: usize = 32;
+/// 부팅용 필터의 키 번호 시작 두 벌. 다시 걸 때마다 번갈아 쓴다. 같은 키를 한 트랜잭션에서 지우고 다시 넣으면
+/// 조회는 되는데 BFE에 저장된 부팅용 필터는 사라진다(가상 머신에서 확인). 지우는 범위(MAX_FILTERS) 안이고 다른 키와 겹치지 않아야 한다.
+pub const BOOT_KEY_STARTS: [usize; 2] = [32, 32 + BOOT_RULES];
 /// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 넷이다(plan::check_destinations).
 pub const HOME_KEYS: Range<usize> = 59..63;
 /// 터널 허용의 키 번호.
@@ -287,8 +288,9 @@ mod tests {
     #[test]
     fn boot_rules_are_blocks_and_loopback_only() {
         let rules = rules();
-        assert!(rules.len() <= BOOT_KEY_START);
-        const { assert!(BOOT_KEY_START + BOOT_RULES <= HOME_KEYS.start) };
+        assert!(rules.len() <= BOOT_KEY_STARTS[0]);
+        const { assert!(BOOT_KEY_STARTS[0] + BOOT_RULES <= BOOT_KEY_STARTS[1]) };
+        const { assert!(BOOT_KEY_STARTS[1] + BOOT_RULES <= HOME_KEYS.start) };
         const { assert!(HOME_KEYS.end <= TUNNEL_KEY) };
         const { assert!(TUNNEL_KEY < MAX_FILTERS) };
         for rule in &rules[BLOCK_RULES..BOOT_RULES] {

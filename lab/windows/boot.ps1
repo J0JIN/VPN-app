@@ -1,6 +1,6 @@
 ﻿# 부팅 구간의 누수 시험. runner의 jobs에 71-boot0.ps1 ... 78-boot7.ps1로 복사해 넣으면 부팅마다 한 단계씩 돈다.
 # 호스트는 VM이 꺼질 때마다 새 nictrace 파일로 다시 켠다. 판정은 judge_capture.py로 한다.
-#   0: 이전 빌드로 차단 -> 재시작   1: 대조 확인, 새 빌드로 차단 -> 종료   2~5: 차단 유지 확인 -> 재시작, 종료를 번갈아
+#   0: 이전 빌드로 차단 -> 재시작   1: 대조 확인, 새 빌드로 차단 -> 종료   2~5: 차단 유지 확인, 해제 없이 다시 연결 -> 재시작, 종료를 번갈아
 #   6: 확인 뒤 disconnect -> 재시작   7: 처음과 같은지, 복구 스크립트가 부팅용 필터도 지우는지
 . '\\vboxsvr\hvshare\common.ps1'
 $Step = [int]($PSCommandPath -replace '^.*boot(\d)\.ps1$', '$1')
@@ -42,6 +42,10 @@ switch ($Step) {
         Copy-Item "$Share\bin\homevpn.exe" $Exe -Force
         Set-Block
         Show-Filters
+    }
+    { $_ -in 2..5 } { # 해제하지 않고 다시 건다. 같은 키로 다시 넣으면 저장된 부팅용 필터가 사라져 다음 부팅 초기에 샌다
+        foreach ($round in 1..($Step - 1)) { Set-Block }
+        Check "$Step 다시 $($Step - 1)번 연결한 뒤 저장된 부팅용 필터 12개" ((Get-StoredCount BootTime) -eq 12) "$(Get-StoredCount BootTime)"
     }
     6 {
         Check '6 disconnect 전에는 부팅용 필터가 저장돼 있음' ((Get-StoredCount BootTime) -eq 12)
