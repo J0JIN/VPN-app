@@ -53,6 +53,13 @@ pub struct Failure {
 }
 
 /// 알림을 고르는 데 쓰는 기억(명세 15.7절).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// 확인 불가의 알림만 나갔다. 연결은 끊긴 적이 없을 수 있다.
+    UnknownOnly,
+    Other,
+}
+
 #[derive(Debug, Default)]
 pub struct Told {
     /// 마지막으로 알려진 상태. 확인 불가는 여기에 들지 않는다(꺼짐 → 확인 불가 → 꺼짐은 바뀐 것이 아니다).
@@ -62,9 +69,8 @@ pub struct Told {
     /// 이어지는 확인 불가를 이미 알렸다.
     pub unknown: bool,
     pub recovering_at: Option<u64>,
-    pub reconnected_at: Option<u64>,
-    /// 이 앱에서 시작한 연결이 진행 중이다. 그 성공은 알리지 않는다.
-    pub own_connect: bool,
+    /// 나쁜 소식의 알림이 실제로 나갔고 아직 풀리지 않았다. 이때의 연결됨만 알린다(명세 15.7절).
+    pub unresolved: Option<Unresolved>,
     /// 이 앱이 보낸 해제·취소가 진행 중이다. 기다리던 대로 끝나면 알리지 않는다.
     pub own_release: bool,
 }
@@ -180,7 +186,6 @@ impl Memory {
         current: Option<&Observed>,
         now: u64,
     ) {
-        self.told.own_connect = act == "connect";
         self.busy = Some(Busy {
             act: act.into(),
             argument,

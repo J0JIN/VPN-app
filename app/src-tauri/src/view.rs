@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::memory::{Failure, FailureKind, Memory};
+use crate::memory::{Failure, FailureKind, Memory, Unresolved};
 use crate::service::{Active, ActiveState, Kind, Path};
 
 /// 서비스가 답하지 않을 때의 네 모습.
@@ -1317,19 +1317,23 @@ pub fn toast(
         return None;
     }
     let told = &mut memory.told;
-    let limited = match found.kind {
-        "recovering" => &mut told.recovering_at,
-        "reconnected" => &mut told.reconnected_at,
-        _ => {
-            // 막았다고 알린 뒤의 "다시 연결됨"은 제한에 걸려 빠지면 안 된다.
-            told.reconnected_at = None;
-            return Some(found);
+    // 되풀이 제한은 복구 중 종류에만 있다(연결됨과 복구 중을 오가는 회선).
+    if found.kind == "recovering" {
+        let recent = |at| now.saturating_sub(at) < TOAST_REPEAT_SECONDS;
+        if told.recovering_at.is_some_and(recent) {
+            return None;
         }
-    };
-    if limited.is_some_and(|at| now.saturating_sub(at) < TOAST_REPEAT_SECONDS) {
-        return None;
+        told.recovering_at = Some(now);
     }
-    *limited = Some(now);
+    match found.kind {
+        "unknown" => {
+            told.unresolved.get_or_insert(Unresolved::UnknownOnly);
+        }
+        "recovering" | "blocked" | "unprotected" | "late" => {
+            told.unresolved = Some(Unresolved::Other);
+        }
+        _ => {}
+    }
     Some(found)
 }
 
@@ -1377,11 +1381,16 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
     let told = &mut memory.told;
     told.unknown = false;
     let before = told.stage.replace(stage);
-    if before == Some(stage) {
+    // 풀린 것으로 치는 상태를 보면 알림을 내든 안 내든 표시를 지운다.
+    let unresolved = match screen {
+        Screen::On(_) | Screen::Off | Screen::NoConfig(_) => told.unresolved.take(),
+        _ => None,
+    };
+    // 연결됨 → 확인 불가(알림) → 연결됨은 상태가 같아도 알린다.
+    if before == Some(stage) && unresolved.is_none() {
         return None;
     }
-    let (own_connect, own_release) = (told.own_connect, told.own_release);
-    told.own_connect &= stage == "connecting";
+    let own_release = told.own_release;
     told.own_release &= stage == "leaving";
     // 해제하는 중을 거쳐 꺼졌으면 그 앞의 상태로 가른다. 조회 시점에 따라 해제하는 중을 못 볼 수도 있다.
     let leaving = |stage| matches!(stage, Some("leaving" | "leaving-late"));
@@ -1433,9 +1442,8 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             format!("회선이 끊겨 {full}{} 다시 잇고 있습니다.", exit.as_ref()?.toward),
             false,
         ),
-        Screen::On(active)
-            if matches!(before, Some("recovering" | "rechecking" | "blocked")) && !own_connect =>
-        {
+        // 누가 연결을 시작했는지는 가리지 않는다.
+        Screen::On(active) if unresolved.is_some() => {
             let path = match (exit.as_ref()?.home, active.path) {
                 (true, Some(Path::Relay)) => " · 중계 연결",
                 (true, _) => " · 직접 연결",
@@ -1443,7 +1451,11 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             };
             made(
                 "reconnected",
-                "다시 연결됨",
+                if unresolved == Some(Unresolved::UnknownOnly) {
+                    "연결이 확인됐습니다"
+                } else {
+                    "다시 연결됨"
+                },
                 format!("{full}{path}. 인터넷을 쓸 수 있습니다."),
                 false,
             )
@@ -1475,7 +1487,12 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 made(
                     "off",
                     "VPN이 꺼졌습니다",
-                    "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
+                    if matches!(screen, Screen::NoConfig(_)) {
+                        "지금 회선 그대로 인터넷에 나갑니다. 설정 파일에 문제가 있어 다시 연결할 수 없습니다. HomeVPN을 열어 확인하세요."
+                    } else {
+                        "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
+                    }
+                    .into(),
                     false,
                 )
             };
@@ -2563,7 +2580,7 @@ mod tests {
             ]
         );
 
-        // 막았다고 알린 뒤의 "다시 연결됨"은 60초 제한에 걸리지 않는다.
+        // "다시 연결됨"에는 시간 제한이 없다.
         let mut memory = self::memory();
         let steps = [
             (&on, NOW),
@@ -2592,17 +2609,59 @@ mod tests {
         let connecting = Observed::Active(active("home", ActiveState::Connecting));
         let off = Observed::Off;
 
-        // 차단됨에서 누른 다시 연결의 성공.
+        // 차단됨 알림 뒤에 이 앱에서 누른 다시 연결의 성공은 알린다(마지막 알림이 "막았습니다"로 남지 않게).
         let mut memory = memory();
         toast(&blocked, &mut memory, false, NOW);
         memory.pressed("connect", Some("home".into()), Some(&blocked), NOW);
-        assert!(toasts(&mut memory, &[(&connecting, NOW + 1), (&on, NOW + 2)]).is_empty());
-        // 그 뒤 다른 곳에서 시작한 복구의 성공은 알린다.
-        let recovering = Observed::Active(active("home", ActiveState::Recovering));
         assert_eq!(
-            toasts(&mut memory, &[(&recovering, NOW + 3), (&on, NOW + 4)]),
-            ["다시 연결하는 중", "다시 연결됨"]
+            toasts(&mut memory, &[(&connecting, NOW + 1), (&on, NOW + 2)]),
+            ["다시 연결됨"]
         );
+
+        // 차단됨 알림 → 이 앱의 해제(알림 없이 꺼짐) → 새 연결: 보통의 연결이라 알리지 않는다.
+        let mut memory = self::memory();
+        toast(&blocked, &mut memory, false, NOW);
+        memory.pressed_disconnect(&blocked, NOW);
+        let steps = [
+            (&Observed::Pending, NOW + 1),
+            (&off, NOW + 2),
+            (&connecting, NOW + 3),
+            (&on, NOW + 4),
+        ];
+        assert!(toasts(&mut memory, &steps).is_empty());
+
+        // 나쁜 소식 → 창이 앞인 채 연결됨: 알리지 않고 표시를 지운다. 다음 연결됨도 알리지 않는다.
+        let mut memory = self::memory();
+        toast(&blocked, &mut memory, false, NOW);
+        assert!(toast(&on, &mut memory, true, NOW + 1).is_none());
+        assert!(toasts(&mut memory, &[(&connecting, NOW + 2), (&on, NOW + 3)]).is_empty());
+
+        // 확인 불가의 알림만 나갔으면 "연결이 확인됐습니다"(상태는 연결됨 그대로다), 그 사이 차단됨 알림이 나갔으면 "다시 연결됨".
+        let unknown = Observed::Unreachable(Reach::Stopped);
+        for (between, titles) in [
+            (&unknown, &["연결이 확인됐습니다"][..]),
+            (
+                &blocked,
+                &["보호를 위해 인터넷을 막았습니다", "다시 연결됨"][..],
+            ),
+        ] {
+            let mut memory = self::memory();
+            toast(&on, &mut memory, false, NOW);
+            memory.unreachable_since = Some((NOW, crate::service::Health::Stopped));
+            let late = NOW + UNKNOWN_TOAST_SECONDS;
+            assert!(toast(&unknown, &mut memory, false, late).is_some());
+            assert_eq!(
+                toasts(&mut memory, &[(between, late + 1), (&on, late + 2)]),
+                titles
+            );
+        }
+
+        // 연결됨이 꺼지는 순간 설정 파일이 없으면 연결하라고 하지 않는다.
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        let no_config = Observed::NoConfig { unreadable: None };
+        let text = toast(&no_config, &mut memory, false, NOW + 1).unwrap().text;
+        assert!(text.contains("다시 연결할 수 없습니다"));
 
         // 이 앱이 보낸 해제의 끝은 알리지 않고, 다른 곳의 해제로 꺼지면 알린다.
         memory.pressed_disconnect(&on, NOW + 5);

@@ -345,7 +345,6 @@ impl Worker {
         if result.is_err() {
             // 거부된 명령은 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
             self.memory.told.own_release = false;
-            self.memory.told.own_connect = false;
             self.memory.leaving = None;
             self.then_connect = None;
         }
