@@ -146,34 +146,39 @@ pub struct Adapter {
 unsafe impl Send for Adapter {}
 
 /// 연결된 채 PC가 꺼지거나 연결 프로세스가 갑자기 끝나면 같은 GUID의 장치 등록이 남는다.
-/// 그대로 만들면 만드는 도중 드라이버가 한 번 올라왔다 내려가고, 그때 다른 프로그램이 네트워크 목록을 조회하고 있으면
-/// Windows가 멈춘다(WireGuardNT 1.1). 등록만 지우는 것은 드라이버를 올리지 않는다(가상 머신에서 확인).
+/// 그대로 만들면 드라이버(WireGuardNT 1.1)가 잠깐 올라왔다 내려갈 수 있고, 그때 Windows가 멈출 수 있다. 등록을 먼저 지운다.
 fn remove_leftover(guid: &GUID) -> Result<(), String> {
     let id = wide(&device_id(guid));
     let mut device = 0;
-    // 방금 끝난 연결 프로세스의 어댑터는 Windows가 곧 내린다. 살아 있는 장치를 지우지 않도록 기다린다.
+    let mut find = |flags| unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), flags) };
+    // 방금 끝난 연결 프로세스의 어댑터는 Windows가 곧 내린다. 살아 있는 장치는 지우지 않는다.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
-        == CR_SUCCESS
-    {
-        if Instant::now() >= deadline {
-            return Err(
-                "앞 연결의 WireGuard 어댑터가 아직 남아 있음. 잠시 뒤 다시 연결할 것".into(),
-            );
+    loop {
+        match find(CM_LOCATE_DEVNODE_NORMAL) {
+            CR_NO_SUCH_DEVNODE => break,
+            CR_SUCCESS if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            CR_SUCCESS => {
+                return Err("앞 연결의 WireGuard 어댑터가 아직 남아 있음. 잠시 뒤 다시 연결하고, 되풀이되면 PC를 다시 시작할 것".into());
+            }
+            code => return Err(leftover_error("찾기", code)),
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    let found = unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) };
-    if found == CR_NO_SUCH_DEVNODE {
-        return Ok(());
+    match find(CM_LOCATE_DEVNODE_PHANTOM) {
+        CR_SUCCESS => {}
+        CR_NO_SUCH_DEVNODE => return Ok(()),
+        code => return Err(leftover_error("찾기", code)),
     }
-    if found != CR_SUCCESS {
-        return Err(format!("남은 어댑터 찾기 실패(CONFIGRET {found})"));
-    }
+    // 그 사이 wireguard.dll의 정리가 먼저 지웠으면 할 일이 없다.
     match unsafe { CM_Uninstall_DevNode(device, 0) } {
-        CR_SUCCESS => Ok(()),
-        code => Err(format!("남은 어댑터 지우기 실패(CONFIGRET {code})")),
+        CR_SUCCESS | CR_NO_SUCH_DEVNODE => Ok(()),
+        code => Err(leftover_error("지우기", code)),
     }
+}
+
+fn leftover_error(action: &str, code: u32) -> String {
+    format!("앞 연결이 남긴 WireGuard 장치 {action} 실패(CONFIGRET {code}). 되풀이되면 PC를 다시 시작할 것")
 }
 
 /// wireguard.dll이 이 GUID로 만드는 장치의 이름.
