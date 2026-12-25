@@ -156,7 +156,7 @@ pub fn check_contents(directory: &Path) -> Result<(), String> {
 fn check(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
     let refused = |reason: String| {
         Err(format!(
-            "{}를 관리자만 바꿀 수 있어야 서비스가 씀: {reason}",
+            "{}를 관리자만 바꿀 수 있어야 서비스가 씀: {reason}. 관리자만 쓰는 폴더(예: C:\\ProgramData\\HomeVPN)로 복사하고 설정의 경로를 고치거나, 소유자를 Administrators로 바꾸고 다른 계정의 쓰기 권한을 지울 것(docs/usage.md의 Windows 준비)",
             path.display()
         ))
     };
