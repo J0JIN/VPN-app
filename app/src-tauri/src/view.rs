@@ -1501,7 +1501,12 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 Some("offblocked") => made(
                     "off",
                     "인터넷 차단이 풀렸습니다",
-                    "VPN 없이 지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
+                    if matches!(screen, Screen::NoConfig(_)) {
+                        "VPN 없이 지금 회선 그대로 인터넷에 나갑니다. 설정 파일에 문제가 있어 연결할 수 없습니다. HomeVPN을 열어 확인하세요."
+                    } else {
+                        "VPN 없이 지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
+                    }
+                    .into(),
                     false,
                 ),
                 // 보호되지 않음에서 꺼진 것은 알리지 않는다(보호가 없다고 이미 알렸다).
@@ -2662,6 +2667,17 @@ mod tests {
         let no_config = Observed::NoConfig { unreadable: None };
         let text = toast(&no_config, &mut memory, false, NOW + 1).unwrap().text;
         assert!(text.contains("다시 연결할 수 없습니다"));
+        // 막힌 꺼짐이 풀리는 순간에 없으면 "다시"가 아니다(VPN은 그 전에도 꺼져 있었다).
+        let mut memory = self::memory();
+        toast(
+            &Observed::OffBlocked(Config::Listed, Vpn::Off),
+            &mut memory,
+            false,
+            NOW,
+        );
+        let freed = toast(&no_config, &mut memory, false, NOW + 1).unwrap();
+        assert_eq!(freed.title, "인터넷 차단이 풀렸습니다");
+        assert!(freed.text.contains("문제가 있어 연결할 수 없습니다"));
 
         // 이 앱이 보낸 해제의 끝은 알리지 않고, 다른 곳의 해제로 꺼지면 알린다.
         memory.pressed_disconnect(&on, NOW + 5);
