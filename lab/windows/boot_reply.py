@@ -4,8 +4,9 @@
   python lab/windows/boot_reply.py judge <nictrace> VM을 켤 때부터 끝까지 잡은 호스트 캡처를 판정한다
   python lab/windows/boot_reply.py --self-test
 
-부팅 다섯 번(켜기, 차단하지 않은 대조, 1~3번 이어서 연결한 차단)을 DHCP 응답으로 나눈다. 대조에서 답이 나오지 않았거나
-차단한 부팅에 늦은 패킷이 오지 않았으면 시험이 되지 않은 것이므로 종료 코드 2, 차단한 부팅에서 하나라도 나가면 1.
+부팅 다섯 번(켜기, 차단하지 않은 대조, 1~3번 이어서 연결한 차단)을 DHCP 응답으로 나눈다. 대조에서 RST와 도달 불가가 다 나오지
+않았거나 차단한 부팅에 늦은 TCP와 UDP가 다 오지 않았으면 시험이 되지 않은 것이므로 종료 코드 2, 차단한 부팅에서 하나라도 나가면 1.
+IPv6은 늦은 패킷을 만들지 않는다. 나간 것만 센다.
 """
 
 import socket
@@ -18,8 +19,9 @@ from collections import Counter
 from judge_capture import GUEST_MAC, classify, frames
 
 TCP_PORT, UDP_PORT = 9102, 9101
+HOST = bytes([10, 0, 2, 2])  # 게스트가 보는 호스트(VirtualBox NAT)
 BOOTS = ("켜기", "대조", "차단 1번", "차단 2번", "차단 3번")
-BEFORE, AFTER = 10, 45  # 주소를 받은 때를 기준으로 보는 구간(초). reply.ps1은 이 구간이 끝난 뒤에 해제한다
+BEFORE, AFTER = 30, 45  # 주소를 받은 때를 기준으로 보는 구간(초). reply.ps1은 이 구간보다 먼저 차단하고 끝난 뒤에 해제한다
 
 
 def serve():
@@ -83,31 +85,35 @@ def judge(data):
                 boots.append(at)
     if len(boots) != len(BOOTS):
         return 2, [f"판정 불가: 부팅이 {len(BOOTS)}번이어야 하는데 {len(boots)}번"]
+    if packets[-1][0] < boots[-1] + AFTER:
+        return 2, ["판정 불가: 마지막 부팅의 구간이 끝나기 전에 캡처가 끝났음"]
     code, lines = 0, []
     for name, boot in zip(BOOTS, boots):
-        replies, outside, late = Counter(), Counter(), 0
+        replies, outside, late = Counter(), Counter(), Counter()
         for at, frame in packets:
             if not boot - BEFORE < at < boot + AFTER:
                 continue
             protocol, content = read(frame)
             if frame[6:9] != GUEST_MAC:
-                late += protocol in (6, 17) and struct.unpack_from("!H", content)[0] in (TCP_PORT, UDP_PORT)
+                if protocol in (6, 17) and struct.unpack_from("!H", content)[0] in (TCP_PORT, UDP_PORT):
+                    late["TCP" if protocol == 6 else "UDP"] += 1
                 continue
-            if protocol == 6 and content[13] & 4:
-                replies["RST"] += 1
-            elif protocol == 1 and content[0] in (3, 11, 12):
-                replies[f"ICMP {content[0]}"] += 1
+            if at > boot and frame[30:34] == HOST:
+                if protocol == 6 and content[13] & 4 and struct.unpack_from("!H", content, 2)[0] == TCP_PORT:
+                    replies["RST"] += 1
+                elif protocol == 1 and content[0] == 3:
+                    replies["도달 불가"] += 1
             allowed, target = classify(frame, set())
             if not allowed:
                 outside[target] += 1
-        lines.append(f"{name}: 늦게 온 것 {late}, 자동 응답 {dict(replies)}, 허용 밖 {sum(outside.values())}")
+        lines.append(f"{name}: 늦게 온 것 {dict(late)}, 자동 응답 {dict(replies)}, 허용 밖 {sum(outside.values())}")
         if name.startswith("차단"):
             if outside:
                 code = 1
                 lines += [f"  밖 {count:4} {target}" for target, count in outside.most_common(10)]
-            elif not late:
+            elif len(late) != 2:
                 code = code or 2
-        elif name == "대조" and not replies:
+        elif name == "대조" and len(replies) != 2:
             code = code or 2
     return code, lines + ["  => " + ("통과", "누수", "판정 불가")[code]]
 
@@ -119,16 +125,19 @@ def self_test():
         header = b"\x45" + bytes(8) + bytes([protocol]) + bytes(2) + bytes([10, 0, 2, 15, 10, 0, 2, 2])
         return at, (router + guest if outgoing else guest + router) + b"\x08\x00" + header + content
 
-    late = struct.pack("!HHHH", UDP_PORT, 5000, 12, 0) + b"late"
+    late_udp = struct.pack("!HHHH", UDP_PORT, 5000, 12, 0) + b"late"
+    late_tcp = struct.pack("!HHIIBBHHH", TCP_PORT, 5000, 0, 0, 0x50, 16, 0, 0, 0)
     reset = struct.pack("!HHIIBBHHH", 5000, TCP_PORT, 0, 0, 0x50, 4, 0, 0, 0)
+    unreachable = b"\3\3" + bytes(6)
     query = struct.pack("!HHHH", 5000, 53, 8, 0)
     offer = struct.pack("!HHHH", 67, 68, 0, 0) + bytes(240) + b"\x35\x01\x05"
 
-    def capture(*extra, boots=5, control=True, stimulus=True):
-        packets = [packet(100 * n, 17, offer) for n in range(1, boots + 1)]
-        packets += [packet(100 * n + 1, 17, late) for n in range(2, boots + 1) if stimulus]
-        packets += [packet(202, 6, reset, True)] if control else []
-        packets = sorted(packets + list(extra))
+    replies = (packet(202, 6, reset, True), packet(202, 1, unreachable, True))
+
+    def capture(*extra, boots=5, control=replies, stimulus=((17, late_udp), (6, late_tcp)), end=600):
+        packets = [packet(100 * boot, 17, offer) for boot in range(1, boots + 1)]
+        packets += [packet(100 * boot + 1, *late) for boot in range(2, boots + 1) for late in stimulus]
+        packets = sorted([*packets, *control, *extra, packet(end, 17, late_udp)])
         records = (struct.pack("<IIII", at, 0, len(frame), len(frame)) + frame for at, frame in packets)
         return b"\xd4\xc3\xb2\xa1" + bytes(20) + b"".join(records)
 
@@ -136,11 +145,16 @@ def self_test():
         (0, capture()),
         (0, capture(packet(204, 17, query, True))),  # 대조에서는 평문이 나가도 된다
         (1, capture(packet(302, 6, reset, True))),
-        (1, capture(packet(503, 1, b"\3\3" + bytes(6), True))),
+        (1, capture(packet(503, 1, unreachable, True))),
         (1, capture(packet(402, 17, query, True))),
+        (1, capture(packet(385, 17, query, True))),  # 주소를 받기 전
         (0, capture(packet(560, 17, query, True))),  # 해제한 뒤
-        (2, capture(control=False)),
-        (2, capture(stimulus=False)),
+        (2, capture(control=())),
+        (2, capture(control=replies[:1])),
+        (2, capture(control=(packet(195, 6, reset, True), replies[1]))),  # 재부팅하기 전의 RST
+        (2, capture(stimulus=((17, late_udp),))),
+        (2, capture(stimulus=((6, late_tcp),))),
+        (2, capture(end=502)),
         (2, capture(boots=4)),
     ]:
         code, lines = judge(data)
@@ -157,8 +171,11 @@ def main():
     if len(arguments) != 2 or arguments[0] != "judge":
         print(__doc__)
         return 2
-    with open(arguments[1], "rb") as capture:
-        code, lines = judge(capture.read())
+    try:
+        with open(arguments[1], "rb") as capture:
+            code, lines = judge(capture.read())
+    except ValueError as error:
+        code, lines = 2, [f"판정 불가: {error}"]
     print("\n".join(lines))
     return code
 

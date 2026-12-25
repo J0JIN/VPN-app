@@ -12,14 +12,14 @@ if ($Step -ge 2) { Check "$Step 부팅 뒤 필터 ${FiltersBlocked}개" ((Get-Ow
 Invoke-HomeVpn $Config disconnect
 Check "$Step 해제 뒤 필터 없음" ((Get-StoredCount BootTime) + (Get-StoredCount Persistent) + (Get-OwnFilterCount) -eq 0)
 if ($Step -le 3) {
-    $sockets = @(foreach ($n in 1..30) { # 23~110초 뒤부터 패킷이 온다. 재부팅해 주소를 받는 때를 덮는다
+    $sockets = @(foreach ($number in 1..30) { # 23~110초 뒤부터 패킷이 온다. 재부팅해 주소를 받는 때를 덮는다
         $client = New-Object Net.Sockets.TcpClient
-        $client.Connect('10.0.2.2', 9102)
-        $delay = [Text.Encoding]::ASCII.GetBytes("$(20 + 3 * $n)")
+        try { $client.Connect('10.0.2.2', 9102) } catch { continue }
+        $delay = [Text.Encoding]::ASCII.GetBytes("$(20 + 3 * $number)")
         $client.GetStream().Write($delay, 0, $delay.Length)
         $client
     })
-    $sockets += foreach ($n in 1..3) { $udp = New-Object Net.Sockets.UdpClient; [void]$udp.Send([byte[]](1), 1, '10.0.2.2', 9101); $udp }
+    $sockets += foreach ($number in 1..3) { $udp = New-Object Net.Sockets.UdpClient; [void]$udp.Send([byte[]](1), 1, '10.0.2.2', 9101); $udp }
     Check "$Step 연결 33개를 엶" ($sockets.Count -eq 33) "$($sockets.Count)"
     if ($Step -ge 1) {
         foreach ($round in 1..$Step) { Invoke-HomeVpn $Config connect, seoul }
