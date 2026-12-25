@@ -57,6 +57,8 @@ pub struct Failure {
 pub struct Told {
     /// 마지막으로 알려진 상태. 확인 불가는 여기에 들지 않는다(꺼짐 → 확인 불가 → 꺼짐은 바뀐 것이 아니다).
     pub stage: Option<&'static str>,
+    /// 해제하는 중이 되기 전의 상태. 꺼짐이 됐을 때 무엇이 꺼졌는지 가른다.
+    pub before_leaving: Option<&'static str>,
     /// 이어지는 확인 불가를 이미 알렸다.
     pub unknown: bool,
     pub recovering_at: Option<u64>,

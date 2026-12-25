@@ -12,7 +12,6 @@ use crate::view::{self, Action, Toast, Tray};
 use crate::{Message, Shared};
 
 const TRAY_ID: &str = "main";
-const QUIT_ITEM: &str = "quit";
 /// 디버그 빌드의 알림과 풍선 글은 진짜 경고로 오해하지 않게 따로 표시한다.
 const BUILD_MARK: &str = if cfg!(debug_assertions) {
     "[개발] "
@@ -53,7 +52,21 @@ pub struct Shell {
     closed_told: AtomicBool,
 }
 
-pub fn setup(app: &AppHandle) -> tauri::Result<()> {
+/// 메뉴 항목의 id. 메뉴가 열린 동안 상태가 바뀌어도 누른 항목이 다른 일을 하지 않게, 하는 일 자체로 짓는다.
+fn item_id(action: &Action) -> String {
+    format!(
+        "{} {}",
+        action.act,
+        action.argument.as_deref().unwrap_or("")
+    )
+}
+
+fn items(tray: &Tray) -> impl Iterator<Item = &Action> {
+    tray.items.iter().chain(std::iter::once(&tray.quit))
+}
+
+/// `first`는 서비스의 첫 답을 받기 전의 모습이다. 답이 늦어도 아이콘과 끝내기는 있어야 한다.
+pub fn setup(app: &AppHandle, first: &Tray) -> tauri::Result<()> {
     app.manage(Shell {
         main_screen: AtomicBool::new(true),
         ..Shell::default()
@@ -62,15 +75,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
             let shown = app.state::<Shell>().shown.lock().unwrap().0.clone();
-            let chosen = match event.id().as_ref() {
-                QUIT_ITEM => Some(shown.quit),
-                index => index
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| shown.items.get(index).cloned()),
-            };
+            // 그릴 때의 항목이 지금은 없으면 버린다(다시 열면 지금의 메뉴가 나온다).
+            let chosen = items(&shown).find(|item| item_id(item) == event.id().as_ref());
             if let Some(action) = chosen {
-                choose(app, &action);
+                choose(app, action);
             }
         })
         .on_tray_icon_event(|tray, event| {
@@ -84,15 +92,21 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    update(app, first, false);
     Ok(())
 }
 
 /// 트레이를 화면 값에 맞춘다. 알림이 꺼져 있거나 실패해도 아이콘은 실제 상태를 보인다.
 pub fn update(app: &AppHandle, tray: &Tray, light_taskbar: bool) {
-    let shell = app.state::<Shell>();
-    let mut shown = shell.shown.lock().unwrap();
-    if shown.0 == *tray && shown.1 == light_taskbar {
-        return;
+    {
+        // 잠금은 비교와 교체에만 쥔다. 아래의 Tauri 호출은 메인 스레드의 답을 기다리고,
+        // 메인 스레드는 메뉴를 누른 때 이 잠금을 기다린다.
+        let shell = app.state::<Shell>();
+        let mut shown = shell.shown.lock().unwrap();
+        if shown.0 == *tray && shown.1 == light_taskbar {
+            return;
+        }
+        *shown = (tray.clone(), light_taskbar);
     }
     let Some(icon) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -108,28 +122,27 @@ pub fn update(app: &AppHandle, tray: &Tray, light_taskbar: bool) {
     if let Ok(menu) = menu(app, tray) {
         let _ = icon.set_menu(Some(menu));
     }
-    *shown = (tray.clone(), light_taskbar);
 }
 
 fn menu(app: &AppHandle, tray: &Tray) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::new(app, &tray.first, false, None::<&str>)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    for (index, item) in tray.items.iter().enumerate() {
-        let id = index.to_string();
+    for item in &tray.items {
         menu.append(&MenuItem::with_id(
             app,
-            id,
+            item_id(item),
             &item.label,
             true,
             None::<&str>,
         )?)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let quit = &tray.quit;
     menu.append(&MenuItem::with_id(
         app,
-        QUIT_ITEM,
-        &tray.quit.label,
+        item_id(quit),
+        &quit.label,
         true,
         None::<&str>,
     )?)?;
@@ -158,8 +171,8 @@ fn choose(app: &AppHandle, action: &Action) {
 #[cfg(feature = "fake")]
 pub fn press(app: &AppHandle, label: &str) {
     let shown = app.state::<Shell>().shown.lock().unwrap().0.clone();
-    let mut items = shown.items.iter().chain(std::iter::once(&shown.quit));
-    if let Some(action) = items.find(|item| item.label == label) {
+    let chosen = items(&shown).find(|item| item.label == label);
+    if let Some(action) = chosen {
         choose(app, action);
     }
 }
@@ -207,32 +220,43 @@ pub fn foreground(app: &AppHandle) -> bool {
 }
 
 pub fn notify(app: &AppHandle, toast: &Toast) {
-    #[cfg(debug_assertions)]
-    {
+    // 자동으로 눌러 보는 동안에는 실제 알림을 띄우지 않는다(tools/press.mjs). 디버그 빌드에서만.
+    let quiet = cfg!(debug_assertions) && std::env::var_os("HOMEVPN_QUIET_TOASTS").is_some();
+    let opener = app.clone();
+    // 알림이 실패해도 멈추지 않는다. 트레이 아이콘이 실제 상태를 보인다.
+    let sent = quiet
+        || tauri_winrt_notification::Toast::new(APP_ID)
+            .title(&format!("{BUILD_MARK}{}", toast.title))
+            .text1(&toast.text)
+            .add_button(view::TOAST_BUTTON, "open")
+            .on_activated(move |_| {
+                show(&opener);
+                let _ = opener.emit("ask", "home");
+                Ok(())
+            })
+            .show()
+            .is_ok();
+    if cfg!(debug_assertions) {
         // 보낸 알림의 횟수와 중복을 셀 수 있게 남긴다. 본문은 남기지 않는다.
         use std::io::Write;
         let log = std::env::temp_dir().join("homevpn-toasts.log");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        let outcome = match (quiet, sent) {
+            (true, _) => "quiet",
+            (false, true) => "sent",
+            (false, false) => "failed",
+        };
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log)
-        {
-            let _ = writeln!(file, "{}\t{}\t{}", crate::now(), toast.kind, toast.title);
-        }
-        // 자동으로 눌러 보는 동안에는 실제 알림을 띄우지 않는다(tools/press.mjs).
-        if std::env::var_os("HOMEVPN_QUIET_TOASTS").is_some() {
-            return;
+            .open(log);
+        if let Ok(mut file) = file {
+            let _ = writeln!(
+                file,
+                "{}\t{}\t{}\t{outcome}",
+                crate::now(),
+                toast.kind,
+                toast.title
+            );
         }
     }
-    let opener = app.clone();
-    let _ = tauri_winrt_notification::Toast::new(APP_ID)
-        .title(&format!("{BUILD_MARK}{}", toast.title))
-        .text1(&toast.text)
-        .add_button(view::TOAST_BUTTON, "open")
-        .on_activated(move |_| {
-            show(&opener);
-            let _ = opener.emit("ask", "home");
-            Ok(())
-        })
-        .show();
 }

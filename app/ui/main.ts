@@ -414,10 +414,17 @@ document.addEventListener('keydown', event => {
 
 await window.__TAURI__.event.listen<View>('view', event => update(event.payload));
 // 트레이나 알림에서 창을 열었다. 메인 화면으로 가서 그 확인 창을 띄운다("home"이면 메인 화면만).
-await window.__TAURI__.event.listen<string>('ask', event => {
+let asked: string | null = null;
+function ask(what: string): void {
   if (screen !== 'main') run('home', '');
-  if (event.payload !== 'home' && view.sheets[event.payload === 'askQuit' ? 'quit' : 'release']) run(event.payload, '');
+  if (what !== 'home' && view.sheets[what === 'askQuit' ? 'quit' : 'release']) run(what, '');
+}
+await window.__TAURI__.event.listen<string>('ask', event => {
+  // 첫 값을 받기 전이면 받은 뒤에 연다.
+  if (started) ask(event.payload);
+  else asked = event.payload;
 });
 const first = await window.__TAURI__.core.invoke<View>('current');
 // 기다리는 사이에 더 새 값이 이벤트로 왔으면 그것을 둔다.
 if (!started) update(first);
+if (asked) ask(asked);

@@ -1199,7 +1199,8 @@ fn tray(
     let cancel = matches!(&memory.leaving, Some(leaving) if leaving.cancel);
     let leave = if cancel { "취소" } else { "해제" };
     let (icon, first) = match screen {
-        Screen::NoConfig(_) => ("off", "설정 파일 없음 · VPN 꺼짐".into()),
+        Screen::NoConfig(None) => ("off", "설정 파일 없음 · VPN 꺼짐".into()),
+        Screen::NoConfig(Some(_)) => ("off", "설정 파일을 읽지 못함 · VPN 꺼짐".into()),
         Screen::Off if memory.starting => ("working", "연결을 시작하는 중".into()),
         Screen::Off => ("off", "VPN 꺼짐".into()),
         Screen::OffBlocked(_, Vpn::Off) => ("blocked", "인터넷 막음 · VPN 꺼짐".into()),
@@ -1274,10 +1275,8 @@ fn tray(
 
     let kept = match screen {
         Screen::On(_) => "(연결은 유지됨)",
-        Screen::Recovering(_)
-        | Screen::Rechecking(_)
-        | Screen::Blocked(_)
-        | Screen::OffBlocked(..) => "(차단은 유지됨)",
+        Screen::Recovering(_) | Screen::Rechecking(_) => "(복구는 계속됨)",
+        Screen::Blocked(_) | Screen::OffBlocked(..) => "(차단은 유지됨)",
         _ => "",
     };
     let quit = if quit_asks(screen, memory) {
@@ -1312,19 +1311,26 @@ pub fn toast(
     foreground: bool,
     now: u64,
 ) -> Option<Toast> {
-    let found = pick_toast(observed, memory, now);
-    let limited = match found.as_ref().map(|toast| toast.kind) {
-        Some("recovering") => Some(&mut memory.told.recovering_at),
-        Some("reconnected") => Some(&mut memory.told.reconnected_at),
-        _ => None,
-    };
-    if let Some(sent_at) = limited {
-        if sent_at.is_some_and(|at| now.saturating_sub(at) < TOAST_REPEAT_SECONDS) {
-            return None;
-        }
-        *sent_at = Some(now);
+    let found = pick_toast(observed, memory, now)?;
+    // 창이 앞에 있어 보이지 않은 알림은 되풀이 제한의 시각을 찍지 않는다.
+    if foreground {
+        return None;
     }
-    found.filter(|_| !foreground)
+    let told = &mut memory.told;
+    let limited = match found.kind {
+        "recovering" => &mut told.recovering_at,
+        "reconnected" => &mut told.reconnected_at,
+        _ => {
+            // 막았다고 알린 뒤의 "다시 연결됨"은 제한에 걸려 빠지면 안 된다.
+            told.reconnected_at = None;
+            return Some(found);
+        }
+    };
+    if limited.is_some_and(|at| now.saturating_sub(at) < TOAST_REPEAT_SECONDS) {
+        return None;
+    }
+    *limited = Some(now);
+    Some(found)
 }
 
 fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toast> {
@@ -1377,6 +1383,16 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
     let (own_connect, own_release) = (told.own_connect, told.own_release);
     told.own_connect &= stage == "connecting";
     told.own_release &= stage == "leaving";
+    // 해제하는 중을 거쳐 꺼졌으면 그 앞의 상태로 가른다. 조회 시점에 따라 해제하는 중을 못 볼 수도 있다.
+    let leaving = |stage| matches!(stage, Some("leaving" | "leaving-late"));
+    if !leaving(before) {
+        told.before_leaving = before;
+    }
+    let origin = if leaving(before) {
+        told.before_leaving
+    } else {
+        before
+    };
 
     let full = exit.as_ref().map_or("출구", |exit| exit.full.as_str());
     let unlock = "다시 연결하거나 해제해야 풀립니다.";
@@ -1448,23 +1464,38 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             .into(),
             true,
         ),
-        Screen::Off => {
-            let held = matches!(
-                before,
-                Some("connecting" | "on" | "recovering" | "rechecking" | "blocked" | "leaving" | "leaving-late")
-            );
+        // 설정 파일이 없어도 꺼진 것은 같다.
+        Screen::Off | Screen::NoConfig(_) => {
             // 이 앱이 보낸 해제가 기다리던 대로 끝난 것은 알리지 않는다. 기다리기를 그만둔 뒤에 끝났거나
             // "해제 후 다시 연결"의 연결이 버려졌으면 사용자가 바란 결과가 아니라서 알린다.
-            let expected = own_release && before != Some("leaving-late") && !dropped;
-            if !held || expected {
+            if own_release && before != Some("leaving-late") && !dropped {
                 return None;
             }
-            made(
-                "off",
-                "VPN이 꺼졌습니다",
-                "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
-                false,
-            )
+            let off = || {
+                made(
+                    "off",
+                    "VPN이 꺼졌습니다",
+                    "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
+                    false,
+                )
+            };
+            match origin {
+                // VPN은 그 전에도 꺼져 있었다. 달라진 것은 차단이다(명세 15.9절).
+                Some("offblocked") => made(
+                    "off",
+                    "인터넷 차단이 풀렸습니다",
+                    "VPN 없이 지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
+                    false,
+                ),
+                // 보호되지 않음에서 꺼진 것은 알리지 않는다(보호가 없다고 이미 알렸다).
+                Some(
+                    "connecting" | "on" | "recovering" | "rechecking" | "blocked"
+                    | "blockedunknown",
+                ) => off(),
+                // 앱을 켰을 때 이미 해제하는 중이었다. 무엇이 꺼지는지 모르지만 꺼진 것은 알린다.
+                None if leaving(before) => off(),
+                _ => None,
+            }
         }
         Screen::Leaving if stage == "leaving-late" => made(
             "late",
@@ -2284,7 +2315,7 @@ mod tests {
                 "working",
                 "복구 중 · 인터넷 막힘 · 출구: 집",
                 "",
-                kept,
+                "앱 끝내기(복구는 계속됨)…",
             ),
             (
                 "차단됨(집)",
@@ -2375,7 +2406,7 @@ mod tests {
                 "working",
                 "응답 없음 · 인터넷 막힘 · 출구: 집",
                 "",
-                kept,
+                "앱 끝내기(복구는 계속됨)…",
             ),
             (
                 "꺼짐인데 막혀 있음(설정 파일이 없거나 읽지 못함)",
@@ -2412,11 +2443,20 @@ mod tests {
                 (*icon, *first, *items, *quit),
                 "{name}"
             );
+            // 풍선 글은 Windows가 127자(UTF-16)에서 자른다. 출구를 부르는 말이 정해져 있어 넘지 않는다.
+            assert!(tray.first.encode_utf16().count() < 100, "{name}");
             // 묻는 끝내기와 끝내기 확인 창의 본문이 함께 간다.
             let asks = tray.quit.act == "askQuit";
             let sheet = text(&view(&observed, &memory, NOW).sheets.quit.text);
             assert_eq!(asks, sheet != "앱을 끝냅니다.", "{name}");
         }
+        let unreadable = Observed::NoConfig {
+            unreadable: Some("서비스 문장".into()),
+        };
+        assert_eq!(
+            view(&unreadable, &memory(), NOW).tray.first,
+            "설정 파일을 읽지 못함 · VPN 꺼짐"
+        );
         let starting = Memory {
             starting: true,
             ..memory()
@@ -2523,10 +2563,26 @@ mod tests {
             ]
         );
 
-        // 창이 앞에 있고 메인 화면이면 알리지 않지만 본 것으로 친다.
+        // 막았다고 알린 뒤의 "다시 연결됨"은 60초 제한에 걸리지 않는다.
+        let mut memory = self::memory();
+        let steps = [
+            (&on, NOW),
+            (&recovering, NOW + 1),
+            (&on, NOW + 2),
+            (&blocked, NOW + 3),
+            (&on, NOW + 4),
+        ];
+        assert_eq!(toasts(&mut memory, &steps).last().unwrap(), "다시 연결됨");
+
+        // 창이 앞에 있고 메인 화면이면 알리지 않지만 본 것으로 친다. 되풀이 제한의 시각은 찍지 않는다.
         let mut memory = self::memory();
         assert!(toast(&blocked, &mut memory, true, NOW).is_none());
         assert!(toast(&blocked, &mut memory, false, NOW + 1).is_none());
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        assert!(toast(&recovering, &mut memory, true, NOW + 1).is_none());
+        toast(&on, &mut memory, true, NOW + 2);
+        assert!(toast(&recovering, &mut memory, false, NOW + 3).is_some());
     }
 
     #[test]
@@ -2562,6 +2618,47 @@ mod tests {
             (&off, NOW + 2),
             (&off, NOW + 3),
         ];
+        assert_eq!(toasts(&mut memory, &steps), ["VPN이 꺼졌습니다"]);
+
+        // 해제하는 중을 못 보고 바로 꺼져도 이 앱이 보낸 해제는 알리지 않는다.
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        memory.pressed_disconnect(&on, NOW);
+        assert!(toast(&off, &mut memory, false, NOW + 1).is_none());
+
+        // 막혀 있다가 다른 곳의 해제로 꺼짐: 막힌 꺼짐이면 차단이 풀렸다고, 출구를 모르는 차단됨이면 꺼졌다고 알린다.
+        // 해제하는 중을 봤든 못 봤든 같다. 이 앱이 보낸 해제면 알리지 않는다.
+        let blocked_off = Observed::OffBlocked(Config::Listed, Vpn::Off);
+        let lost = Observed::OffBlocked(Config::Listed, Vpn::Unknown);
+        for (from, title) in [
+            (&blocked_off, "인터넷 차단이 풀렸습니다"),
+            (&lost, "VPN이 꺼졌습니다"),
+        ] {
+            let mut memory = self::memory();
+            toast(from, &mut memory, false, NOW);
+            assert_eq!(toasts(&mut memory, &[(&off, NOW + 1)]), [title]);
+            let mut memory = self::memory();
+            toast(from, &mut memory, false, NOW);
+            let steps = [(&Observed::Pending, NOW + 1), (&off, NOW + 2)];
+            assert_eq!(toasts(&mut memory, &steps), [title]);
+            let mut memory = self::memory();
+            toast(from, &mut memory, false, NOW);
+            memory.pressed_disconnect(from, NOW);
+            assert!(toasts(&mut memory, &steps).is_empty());
+        }
+
+        // 보호되지 않음에서 꺼진 것은 알리지 않는다. 꺼질 때 설정 파일이 없어도 꺼진 것은 알린다.
+        let unprotected = Observed::Active(Active {
+            killswitch_active: false,
+            ..active("home", ActiveState::Connected)
+        });
+        let mut memory = self::memory();
+        toast(&unprotected, &mut memory, false, NOW);
+        assert!(toast(&off, &mut memory, false, NOW + 1).is_none());
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        let no_config = Observed::NoConfig { unreadable: None };
+        let steps = [(&no_config, NOW + 1), (&off, NOW + 2)];
         assert_eq!(toasts(&mut memory, &steps), ["VPN이 꺼졌습니다"]);
 
         // 사이에 확인 불가가 끼어도 그 전에 알려진 상태로 본다. 꺼짐 → 확인 불가 → 꺼짐은 알리지 않는다.

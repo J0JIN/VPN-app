@@ -286,6 +286,9 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
         if fake.leaving_until.is_some() || fake.starting_until.is_some() {
             return Err(Refused::Busy);
         }
+        if fake.lost {
+            return Err(Refused::Failed("상태 파일을 읽지 못함".into()));
+        }
         if fake
             .active
             .as_ref()

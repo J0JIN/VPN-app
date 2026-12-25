@@ -343,7 +343,9 @@ impl Worker {
             self.memory.busy = None;
         }
         if result.is_err() {
+            // 거부된 명령은 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
             self.memory.told.own_release = false;
+            self.memory.told.own_connect = false;
             self.memory.leaving = None;
             self.then_connect = None;
         }
@@ -432,7 +434,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![current, act, screen])
         .setup(move |app| {
-            shell::setup(app.app_handle())?;
+            shell::setup(app.app_handle(), &latest.lock().unwrap().tray)?;
             // "Windows 시작 시 실행"으로 뜬 때에는 창 없이 트레이에만 있는다.
             if !std::env::args().any(|argument| argument == "--hidden") {
                 shell::show(app.app_handle());
