@@ -44,7 +44,7 @@ switch ($Step) {
         Show-Filters
     }
     6 {
-        Check '6 disconnect 전에는 부팅용 필터가 저장돼 있음' ((Get-StoredCount BootTime) -eq 8)
+        Check '6 disconnect 전에는 부팅용 필터가 저장돼 있음' ((Get-StoredCount BootTime) -eq 12)
         Invoke-HomeVpn $Config disconnect
         Send-Marker
         Show-Filters

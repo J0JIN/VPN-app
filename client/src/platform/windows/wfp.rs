@@ -133,6 +133,10 @@ fn layer_key(layer: Layer) -> GUID {
         Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         Layer::AcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
         Layer::AcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        Layer::IcmpErrorV4 => FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4,
+        Layer::IcmpErrorV6 => FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6,
+        Layer::DiscardV4 => FWPM_LAYER_INBOUND_TRANSPORT_V4_DISCARD,
+        Layer::DiscardV6 => FWPM_LAYER_INBOUND_TRANSPORT_V6_DISCARD,
     }
 }
 
@@ -151,9 +155,13 @@ fn condition(
     values: &mut ConditionValues,
 ) -> FWPM_FILTER_CONDITION0 {
     let (field_key, match_type, value) = match condition {
-        Condition::Loopback => (
+        Condition::Loopback | Condition::NotLoopback => (
             FWPM_CONDITION_FLAGS,
-            FWP_MATCH_FLAGS_ALL_SET,
+            if matches!(condition, Condition::Loopback) {
+                FWP_MATCH_FLAGS_ALL_SET
+            } else {
+                FWP_MATCH_FLAGS_NONE_SET
+            },
             FWP_CONDITION_VALUE0 {
                 r#type: FWP_UINT32,
                 Anonymous: FWP_CONDITION_VALUE0_0 {

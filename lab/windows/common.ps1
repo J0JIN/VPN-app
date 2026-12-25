@@ -7,8 +7,8 @@ $Exe = 'C:\Program Files\HomeVPN\homevpn.exe'
 $Gateway = (Get-Content "$Share\gateway.txt" -TotalCount 1).Trim()
 $Provider = '{a78bd86e-cbaa-464d-93f5-5cf6dbafd2fc}'
 $Tunnel = 'homevpn permit tunnel'
-$FiltersBlocked = 19     # netsh에 보이는 수: 영구 15개와 부팅용 루프백 허용 4개. 부팅용 차단 4개는 저장되지만 여기에는 나오지 않는다
-$FiltersConnected = 20   # 터널 허용(dynamic) 하나가 더 있다
+$FiltersBlocked = 23     # netsh에 보이는 수: 영구 19개와 부팅용 루프백 허용 4개. 부팅용 차단 8개는 저장되지만 여기에는 나오지 않는다
+$FiltersConnected = 24   # 터널 허용(dynamic) 하나가 더 있다
 $script:failed = 0
 
 function Note([string]$Text) { $Text.Replace($Gateway, '<게이트웨이>') }
