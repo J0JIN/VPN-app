@@ -179,7 +179,37 @@ pub struct Sheets {
     pub pick: Option<Sheet>,
     pub release: Option<Sheet>,
     pub cancel: Option<Sheet>,
+    /// 끝내기 확인. 떠 있는 동안 상태가 바뀌어도 닫지 않고 본문만 바꾼다(명세 15.14절).
+    pub quit: Sheet,
 }
+
+/// 트레이 아이콘과 메뉴(명세 8장, 15.6절).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Tray {
+    /// tray-icons의 파일 이름 앞부분.
+    pub icon: &'static str,
+    /// 누를 수 없는 첫 항목이자 아이콘의 풍선 글.
+    pub first: String,
+    pub items: Vec<Action>,
+    pub quit: Action,
+}
+
+/// Windows 알림(명세 15.7절).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub kind: &'static str,
+    pub title: String,
+    pub text: String,
+    /// 닫을 때까지 남긴다(차단됨, 보호되지 않음).
+    pub keep: bool,
+}
+
+/// 알림의 버튼. 누르면 창을 띄우고 메인 화면으로 간다.
+pub const TOAST_BUTTON: &str = "HomeVPN 열기";
+/// 확인 불가가 이만큼 이어지면 알린다. 서비스가 다시 뜨는 약 1초보다 넉넉히 길게.
+const UNKNOWN_TOAST_SECONDS: u64 = 10;
+/// 복구 중과 다시 연결됨은 같은 종류를 이 안에 다시 보내지 않는다.
+const TOAST_REPEAT_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Node {
@@ -267,6 +297,7 @@ pub struct View {
     pub detail: Detail,
     pub settings: Vec<Section>,
     pub labels: Labels,
+    pub tray: Tray,
 }
 
 /// 출구를 부르는 말(명세 15.1절). 문장에는 설정의 이름을 넣지 않고 종류로 정한 이름을 쓴다.
@@ -281,6 +312,8 @@ struct Words {
     toward: &'static str,
     /// "이/가".
     subject: &'static str,
+    /// "와/과".
+    with: &'static str,
     home: bool,
 }
 
@@ -296,6 +329,7 @@ fn known_words(memory: &Memory, configured: &str) -> Words {
             node: "출구".into(),
             toward: "로",
             subject: "가",
+            with: "와",
             home: false,
         };
     };
@@ -321,6 +355,7 @@ fn words(kind: Kind) -> Words {
             node: "집 PC".into(),
             toward: "으로",
             subject: "이",
+            with: "과",
             home: true,
         },
         Kind::Cloud => Words {
@@ -331,6 +366,7 @@ fn words(kind: Kind) -> Words {
             node: "서울 서버".into(),
             toward: "로",
             subject: "가",
+            with: "와",
             home: false,
         },
     }
@@ -523,7 +559,8 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
             view.hint = Some(WAITING.into());
         }
     }
-    view.sheets = sheets(&screen, memory.from_off, can_pick);
+    view.sheets = sheets(&screen, memory, can_pick);
+    view.tray = tray(&screen, exit.as_ref(), exit_name, memory, &view, now);
     view.detail = detail(&screen, exit.as_ref(), now);
     view.settings = settings();
     view.labels = Labels {
@@ -1052,7 +1089,8 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
     }
 }
 
-fn sheets(screen: &Screen, from_off: bool, can_pick: bool) -> Sheets {
+fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
+    let from_off = memory.from_off;
     let close = |label: &str| Action {
         focus: true,
         ..action(label, "closeSheet", "pri")
@@ -1117,10 +1155,328 @@ fn sheets(screen: &Screen, from_off: bool, can_pick: bool) -> Sheets {
             close("계속 연결"),
         ],
     });
+    let quit = Sheet {
+        label: "끝내기 확인".into(),
+        title: "HomeVPN 앱을 끝낼까요?".into(),
+        text: vec![plain(match screen {
+            Screen::On(_) | Screen::Recovering(_) | Screen::Rechecking(_) => "연결과 차단은 그대로 유지됩니다. 앱을 끝내면 연결이 끊기거나 인터넷이 막혀도 알림이 오지 않습니다.",
+            // 차단이 아직 걸리지 않았을 수 있어 "유지"를 말하지 않는다.
+            Screen::Connecting(_) => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
+            Screen::Off if memory.starting => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
+            Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 앱을 끝내도 차단은 풀리지 않습니다. 풀려면 \"계속 켜 두기\"를 누른 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.",
+            Screen::Unprotected(_) => "지금 보호되지 않고 있습니다. 앱을 끝내도 달라지지 않고, 그 뒤의 변화는 알림이 오지 않습니다.",
+            Screen::Leaving => "해제는 서비스가 계속 진행합니다. 앱을 끝내면 해제가 끝났는지, 인터넷이 막힌 채 남았는지 알림이 오지 않습니다.",
+            Screen::Off | Screen::NoConfig(_) | Screen::Unknown(_) => "앱을 끝냅니다.",
+        })],
+        actions: vec![action("끝내기", "quit", ""), close("계속 켜 두기")],
+    };
     Sheets {
         pick,
         release,
         cancel,
+        quit,
+    }
+}
+
+/// 끝내기 전에 한 번 묻는 상태: 서비스가 연결을 쥐고 있다(명세 15.14절).
+fn quit_asks(screen: &Screen, memory: &Memory) -> bool {
+    match screen {
+        Screen::Off => memory.starting,
+        Screen::NoConfig(_) | Screen::Unknown(_) => false,
+        _ => true,
+    }
+}
+
+fn tray(
+    screen: &Screen,
+    exit: Option<&Words>,
+    exit_name: Option<&str>,
+    memory: &Memory,
+    view: &View,
+    now: u64,
+) -> Tray {
+    let out = exit.map_or(String::new(), |exit| format!(" · 출구: {}", exit.name));
+    let cancel = matches!(&memory.leaving, Some(leaving) if leaving.cancel);
+    let leave = if cancel { "취소" } else { "해제" };
+    let (icon, first) = match screen {
+        Screen::NoConfig(_) => ("off", "설정 파일 없음 · VPN 꺼짐".into()),
+        Screen::Off if memory.starting => ("working", "연결을 시작하는 중".into()),
+        Screen::Off => ("off", "VPN 꺼짐".into()),
+        Screen::OffBlocked(_, Vpn::Off) => ("blocked", "인터넷 막음 · VPN 꺼짐".into()),
+        Screen::OffBlocked(_, Vpn::Unknown) => ("blocked", "인터넷 막음 · 출구 알 수 없음".into()),
+        Screen::Connecting(_) => (
+            "working",
+            format!(
+                "연결 중{}{out}",
+                if screen.net_blocked() {
+                    " · 인터넷 막힘"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        Screen::On(active) => {
+            let path = match (exit.is_some_and(|exit| exit.home), active.path) {
+                (true, Some(Path::Direct)) => "(직접)",
+                (true, Some(Path::Relay)) => "(중계)",
+                _ => "",
+            };
+            ("protected", format!("연결됨{out}{path}"))
+        }
+        Screen::Recovering(_) => ("working", format!("복구 중 · 인터넷 막힘{out}")),
+        Screen::Rechecking(_) => ("working", format!("응답 없음 · 인터넷 막힘{out}")),
+        Screen::Blocked(_) => ("blocked", format!("인터넷 막음{out}")),
+        Screen::Unprotected(_) => ("unprotected", format!("보호되지 않음{out}")),
+        Screen::Leaving if late(memory, now) => ("unknown", format!("{leave}가 끝나지 않음{out}")),
+        Screen::Leaving => ("working", format!("{leave}하는 중{out}")),
+        Screen::Unknown(Reach::Checking) => ("unknown", "상태 확인 중".into()),
+        Screen::Unknown(Reach::NotInstalled) => ("unknown", "서비스가 설치되지 않음".into()),
+        Screen::Unknown(_) => (
+            "unknown",
+            match exit {
+                Some(exit) => format!("상태 확인 불가 · 마지막으로 알려진 출구: {}", exit.name),
+                None => "상태 확인 불가".into(),
+            },
+        ),
+    };
+
+    let mut items = vec![action("HomeVPN 열기", "open", "")];
+    // 누른 뒤 답을 기다리거나 서비스가 연결을 막 받은 동안에는 연결 항목을 두지 않는다.
+    let idle = view.busy.is_none() && !memory.starting;
+    match screen {
+        Screen::Off | Screen::OffBlocked(_, Vpn::Off) if idle => {
+            let cards = view.cards.iter().flat_map(|cards| &cards.items);
+            items.extend(cards.map(|card| Action {
+                label: card.action.name.clone().unwrap_or_default(),
+                ..card.action.clone()
+            }));
+        }
+        // 창을 열어 해제 확인 창을 띄운다. 결과 문장은 그 창에 있다.
+        Screen::On(_) => items.push(action("연결 해제…", "askRelease", "")),
+        Screen::Blocked(_) if idle => {
+            if let Some(exit) = exit {
+                items.push(Action {
+                    argument: exit_name.map(str::to_owned),
+                    ..action(
+                        &format!("{}{} 다시 연결", exit.full, exit.toward),
+                        "connect",
+                        "",
+                    )
+                });
+            }
+        }
+        _ => {}
+    }
+    // 앱을 창 없이 켠 첫 조회에서 보게 되는 상태라 메뉴에도 둔다(명세 15.9절, 15.13절).
+    if matches!(screen, Screen::OffBlocked(..)) {
+        items.push(action("보호 없이 인터넷 쓰기…", "askRelease", ""));
+    }
+
+    let kept = match screen {
+        Screen::On(_) => "(연결은 유지됨)",
+        Screen::Recovering(_)
+        | Screen::Rechecking(_)
+        | Screen::Blocked(_)
+        | Screen::OffBlocked(..) => "(차단은 유지됨)",
+        _ => "",
+    };
+    let quit = if quit_asks(screen, memory) {
+        action(&format!("앱 끝내기{kept}…"), "askQuit", "")
+    } else {
+        action("앱 끝내기", "quit", "")
+    };
+    Tray {
+        icon,
+        first,
+        items,
+        quit,
+    }
+}
+
+/// 창을 처음 닫을 때 한 번 보내는 알림(명세 15.14절).
+pub fn closed_toast() -> Toast {
+    Toast {
+        kind: "closed",
+        title: "HomeVPN은 트레이에서 계속 실행됩니다".into(),
+        text: "연결 상태가 바뀌면 알려 드립니다. 끝내려면 트레이 아이콘을 오른쪽 클릭하세요."
+            .into(),
+        keep: false,
+    }
+}
+
+/// 새로 본 것으로 보낼 알림을 고른다. 조회마다 한 번 부른다(기억을 함께 갱신한다).
+/// `foreground`는 창이 보이고 초점이 있고 메인 화면일 때다. 그때는 알리지 않지만 본 것으로 친다.
+pub fn toast(
+    observed: &Observed,
+    memory: &mut Memory,
+    foreground: bool,
+    now: u64,
+) -> Option<Toast> {
+    let found = pick_toast(observed, memory, now);
+    let limited = match found.as_ref().map(|toast| toast.kind) {
+        Some("recovering") => Some(&mut memory.told.recovering_at),
+        Some("reconnected") => Some(&mut memory.told.reconnected_at),
+        _ => None,
+    };
+    if let Some(sent_at) = limited {
+        if sent_at.is_some_and(|at| now.saturating_sub(at) < TOAST_REPEAT_SECONDS) {
+            return None;
+        }
+        *sent_at = Some(now);
+    }
+    found.filter(|_| !foreground)
+}
+
+fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toast> {
+    let screen = Screen::raw(observed);
+    let made = |kind, title: &str, text: String, keep| {
+        Some(Toast {
+            kind,
+            title: title.into(),
+            text,
+            keep,
+        })
+    };
+    if let Screen::Unknown(reach) = screen {
+        let lasted = memory
+            .unreachable_since
+            .is_some_and(|(since, _)| now.saturating_sub(since) >= UNKNOWN_TOAST_SECONDS);
+        if !lasted || memory.told.unknown {
+            return None;
+        }
+        memory.told.unknown = true;
+        let first = if reach == Reach::NotInstalled {
+            "서비스가 설치돼 있지 않습니다."
+        } else {
+            "서비스가 응답하지 않습니다."
+        };
+        return made(
+            "unknown",
+            "HomeVPN의 상태를 확인할 수 없습니다",
+            format!("{first} 지금 보호되고 있는지 알 수 없습니다."),
+            false,
+        );
+    }
+    let stage = if matches!(screen, Screen::Leaving) && late(memory, now) {
+        "leaving-late"
+    } else {
+        screen.name()
+    };
+    let exit = screen
+        .active()
+        .map(|active| known_words(memory, &active.exit));
+    let cancel = matches!(&memory.leaving, Some(leaving) if leaving.cancel);
+    let dropped =
+        matches!(&memory.failure, Some(failure) if failure.kind == FailureKind::Reconnect);
+    let told = &mut memory.told;
+    told.unknown = false;
+    let before = told.stage.replace(stage);
+    if before == Some(stage) {
+        return None;
+    }
+    let (own_connect, own_release) = (told.own_connect, told.own_release);
+    told.own_connect &= stage == "connecting";
+    told.own_release &= stage == "leaving";
+
+    let full = exit.as_ref().map_or("출구", |exit| exit.full.as_str());
+    let unlock = "다시 연결하거나 해제해야 풀립니다.";
+    match screen {
+        Screen::Blocked(_) => {
+            let exit = exit.as_ref()?;
+            made(
+                "blocked",
+                if before == Some("connecting") {
+                    "연결하지 못해 인터넷을 막았습니다"
+                } else {
+                    "보호를 위해 인터넷을 막았습니다"
+                },
+                match before {
+                    Some("recovering") => format!("{full}에 다시 잇지 못했습니다. {unlock}"),
+                    Some("connecting") => format!("{full}에 연결하지 못했습니다. {unlock}"),
+                    Some("on" | "rechecking") => {
+                        format!("{full}{}의 연결이 확인되지 않습니다. {unlock}", exit.with)
+                    }
+                    _ => unlock.into(),
+                },
+                true,
+            )
+        }
+        // 복구를 기다리는 구간과 복구 중은 같은 종류다. 이어서 복구 중이 되어도 다시 알리지 않는다(명세 15.9절).
+        Screen::Rechecking(_) => made(
+            "recovering",
+            "연결을 다시 확인하는 중",
+            format!(
+                "{full}{} 응답하지 않습니다. 스스로 다시 잇는지 지켜보고 있습니다.",
+                exit.as_ref()?.subject
+            ),
+            false,
+        ),
+        Screen::Recovering(_) if before != Some("rechecking") => made(
+            "recovering",
+            "다시 연결하는 중",
+            format!("회선이 끊겨 {full}{} 다시 잇고 있습니다.", exit.as_ref()?.toward),
+            false,
+        ),
+        Screen::On(active)
+            if matches!(before, Some("recovering" | "rechecking" | "blocked")) && !own_connect =>
+        {
+            let path = match (exit.as_ref()?.home, active.path) {
+                (true, Some(Path::Relay)) => " · 중계 연결",
+                (true, _) => " · 직접 연결",
+                _ => "",
+            };
+            made(
+                "reconnected",
+                "다시 연결됨",
+                format!("{full}{path}. 인터넷을 쓸 수 있습니다."),
+                false,
+            )
+        }
+        Screen::Unprotected(_) => made(
+            "unprotected",
+            "보호되지 않고 있습니다",
+            "차단 규칙이 사라졌습니다. 인터넷이 VPN 밖으로 나갈 수 있습니다.".into(),
+            true,
+        ),
+        Screen::OffBlocked(_, vpn) => made(
+            "blocked",
+            "HomeVPN이 인터넷을 막고 있습니다",
+            match vpn {
+                Vpn::Off => "VPN은 꺼져 있는데 차단이 남아 있습니다. HomeVPN을 열어 연결하거나 해제하세요.",
+                Vpn::Unknown => "어느 출구에 연결돼 있었는지 알 수 없습니다. HomeVPN을 열어 차단을 푼 뒤 다시 연결하세요.",
+            }
+            .into(),
+            true,
+        ),
+        Screen::Off => {
+            let held = matches!(
+                before,
+                Some("connecting" | "on" | "recovering" | "rechecking" | "blocked" | "leaving" | "leaving-late")
+            );
+            // 이 앱이 보낸 해제가 기다리던 대로 끝난 것은 알리지 않는다. 기다리기를 그만둔 뒤에 끝났거나
+            // "해제 후 다시 연결"의 연결이 버려졌으면 사용자가 바란 결과가 아니라서 알린다.
+            let expected = own_release && before != Some("leaving-late") && !dropped;
+            if !held || expected {
+                return None;
+            }
+            made(
+                "off",
+                "VPN이 꺼졌습니다",
+                "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요.".into(),
+                false,
+            )
+        }
+        Screen::Leaving if stage == "leaving-late" => made(
+            "late",
+            if cancel {
+                "취소가 끝나지 않았습니다"
+            } else {
+                "해제가 끝나지 않았습니다"
+            },
+            "인터넷이 막힌 채일 수 있습니다. HomeVPN을 열어 확인하세요.".into(),
+            false,
+        ),
+        _ => None,
     }
 }
 
@@ -1869,6 +2225,408 @@ mod tests {
         let connected = Observed::Active(active("home", ActiveState::Connected));
         memory.observe(Some(&Observed::Off), &connected, NOW);
         assert!(memory.failure.is_none());
+    }
+
+    /// 명세 15.6절의 두 표, 8장, 15.9절, 15.13절, 15.14절에서 옮겨 적었다(표 r6에는 트레이 칸이 없다).
+    /// 행마다: 아이콘, 첫 항목, 열기와 끝내기 사이의 항목, 끝내기.
+    #[test]
+    fn 트레이는_상태마다_명세와_같다() {
+        let open = "HomeVPN 열기";
+        let quit = "앱 끝내기";
+        let kept = "앱 끝내기(차단은 유지됨)…";
+        let connects = "집으로 연결, 서울로 연결";
+        let expected: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "설정 파일 없음",
+                "off",
+                "설정 파일 없음 · VPN 꺼짐",
+                "",
+                quit,
+            ),
+            ("꺼짐", "off", "VPN 꺼짐", connects, quit),
+            (
+                "연결 중(꺼짐에서 시작)",
+                "working",
+                "연결 중 · 인터넷 막힘 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "연결 중(그 밖에서 시작)",
+                "working",
+                "연결 중 · 인터넷 막힘 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "연결됨(집, 직접)",
+                "protected",
+                "연결됨 · 출구: 집(직접)",
+                "연결 해제…",
+                "앱 끝내기(연결은 유지됨)…",
+            ),
+            (
+                "연결됨(집, 중계)",
+                "protected",
+                "연결됨 · 출구: 집(중계)",
+                "연결 해제…",
+                "앱 끝내기(연결은 유지됨)…",
+            ),
+            (
+                "연결됨(서울)",
+                "protected",
+                "연결됨 · 출구: 서울",
+                "연결 해제…",
+                "앱 끝내기(연결은 유지됨)…",
+            ),
+            (
+                "복구 중(집)",
+                "working",
+                "복구 중 · 인터넷 막힘 · 출구: 집",
+                "",
+                kept,
+            ),
+            (
+                "차단됨(집)",
+                "blocked",
+                "인터넷 막음 · 출구: 집",
+                "우리 집으로 다시 연결",
+                kept,
+            ),
+            (
+                "차단됨(서울, 터널 응답 없음 포함)",
+                "blocked",
+                "인터넷 막음 · 출구: 서울",
+                "서울 서버로 다시 연결",
+                kept,
+            ),
+            (
+                "취소하는 중(서울)",
+                "working",
+                "취소하는 중 · 출구: 서울",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "해제하는 중",
+                "working",
+                "해제하는 중 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "해제하는 중(차단이 없던 때)",
+                "working",
+                "해제하는 중 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "해제가 끝나지 않음",
+                "unknown",
+                "해제가 끝나지 않음 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "보호되지 않음",
+                "unprotected",
+                "보호되지 않음 · 출구: 집",
+                "",
+                "앱 끝내기…",
+            ),
+            (
+                "확인 불가(서비스 멈춤)",
+                "unknown",
+                "상태 확인 불가 · 마지막으로 알려진 출구: 집",
+                "",
+                quit,
+            ),
+            (
+                "확인 불가(떠 있는데 응답 없음)",
+                "unknown",
+                "상태 확인 불가 · 마지막으로 알려진 출구: 집",
+                "",
+                quit,
+            ),
+            (
+                "확인 불가(판정 대기: 서비스가 뜨는 중, 앱을 켠 뒤 첫 답 전)",
+                "unknown",
+                "상태 확인 중",
+                "",
+                quit,
+            ),
+            (
+                "확인 불가(서비스가 설치되지 않음)",
+                "unknown",
+                "서비스가 설치되지 않음",
+                "",
+                quit,
+            ),
+            (
+                "꺼짐인데 막혀 있음(DISCONNECTED + killswitch_active true)",
+                "blocked",
+                "인터넷 막음 · VPN 꺼짐",
+                "집으로 연결, 서울로 연결, 보호 없이 인터넷 쓰기…",
+                kept,
+            ),
+            (
+                "차단됨이지만 스스로 복구를 기다리는 구간(서비스의 값이 참, 집)",
+                "working",
+                "응답 없음 · 인터넷 막힘 · 출구: 집",
+                "",
+                kept,
+            ),
+            (
+                "꺼짐인데 막혀 있음(설정 파일이 없거나 읽지 못함)",
+                "blocked",
+                "인터넷 막음 · VPN 꺼짐",
+                "보호 없이 인터넷 쓰기…",
+                kept,
+            ),
+            (
+                "차단됨인데 출구를 모름(BLOCKED, 출구 없음: 상태 파일을 읽지 못함)",
+                "blocked",
+                "인터넷 막음 · 출구 알 수 없음",
+                "보호 없이 인터넷 쓰기…",
+                kept,
+            ),
+        ];
+        assert_eq!(
+            expected.len(),
+            matrix_rows().count(),
+            "표의 모든 상태를 본다"
+        );
+        for (name, icon, first, items, quit) in expected {
+            let (observed, memory) = input(name);
+            let tray = view(&observed, &memory, NOW).tray;
+            let labels: Vec<&str> = tray.items.iter().map(|item| item.label.as_str()).collect();
+            assert_eq!(labels[0], open, "{name}");
+            assert_eq!(
+                (
+                    tray.icon,
+                    tray.first.as_str(),
+                    labels[1..].join(", ").as_str(),
+                    tray.quit.label.as_str()
+                ),
+                (*icon, *first, *items, *quit),
+                "{name}"
+            );
+            // 묻는 끝내기와 끝내기 확인 창의 본문이 함께 간다.
+            let asks = tray.quit.act == "askQuit";
+            let sheet = text(&view(&observed, &memory, NOW).sheets.quit.text);
+            assert_eq!(asks, sheet != "앱을 끝냅니다.", "{name}");
+        }
+        let starting = Memory {
+            starting: true,
+            ..memory()
+        };
+        let tray = view(&Observed::Off, &starting, NOW).tray;
+        assert_eq!(
+            (tray.icon, tray.first.as_str()),
+            ("working", "연결을 시작하는 중")
+        );
+        assert_eq!((tray.items.len(), tray.quit.act), (1, "askQuit"));
+    }
+
+    /// 조회가 이어지는 것처럼 차례로 넣고 나온 알림의 제목을 모은다.
+    fn toasts(memory: &mut Memory, steps: &[(&Observed, u64)]) -> Vec<String> {
+        steps
+            .iter()
+            .filter_map(|(observed, at)| toast(observed, memory, false, *at))
+            .map(|toast| toast.title)
+            .collect()
+    }
+
+    #[test]
+    fn 알림은_된_상태로_고르고_같은_상태에서는_다시_알리지_않는다() {
+        let on = Observed::Active(active("home", ActiveState::Connected));
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let connecting = Observed::Active(active("home", ActiveState::Connecting));
+        let recovering = Observed::Active(active("home", ActiveState::Recovering));
+        let waiting = Observed::Active(Active {
+            awaiting_recovery: true,
+            ..active("home", ActiveState::Blocked)
+        });
+        let unprotected = Observed::Active(Active {
+            killswitch_active: false,
+            ..active("home", ActiveState::Connected)
+        });
+
+        // 앱을 켠 첫 조회: 꺼짐과 연결됨은 알리지 않고 차단됨은 일반 문구로 알린다.
+        assert!(toasts(&mut memory(), &[(&Observed::Off, NOW), (&on, NOW)]).is_empty());
+        let first = toast(&blocked, &mut memory(), false, NOW).unwrap();
+        assert_eq!(first.text, "다시 연결하거나 해제해야 풀립니다.");
+        assert!(first.keep);
+        let lost = Observed::OffBlocked(Config::Listed, Vpn::Unknown);
+        assert_eq!(
+            toasts(&mut memory(), &[(&lost, NOW), (&lost, NOW + 5)]),
+            ["HomeVPN이 인터넷을 막고 있습니다"]
+        );
+
+        // 본문은 직전 상태로 고른다. 연결 중에서 왔으면 제목도 다르다.
+        let mut memory = memory();
+        assert!(toast(&on, &mut memory, false, NOW).is_none());
+        let from_on = toast(&blocked, &mut memory, false, NOW + 1).unwrap();
+        assert_eq!(
+            from_on.text,
+            "우리 집과의 연결이 확인되지 않습니다. 다시 연결하거나 해제해야 풀립니다."
+        );
+        assert!(toast(&blocked, &mut memory, false, NOW + 2).is_none());
+        toast(&connecting, &mut memory, false, NOW + 3);
+        let failed = toast(&blocked, &mut memory, false, NOW + 4).unwrap();
+        assert_eq!(failed.title, "연결하지 못해 인터넷을 막았습니다");
+        assert_eq!(
+            failed.text,
+            "우리 집에 연결하지 못했습니다. 다시 연결하거나 해제해야 풀립니다."
+        );
+        assert_eq!(
+            toasts(&mut memory, &[(&unprotected, NOW + 5)]),
+            ["보호되지 않고 있습니다"]
+        );
+
+        // 복구를 기다리는 구간: 들어설 때 한 번, 이어서 복구 중이 되어도 다시 알리지 않는다.
+        // 값이 거짓인 차단됨이 되면 차단됨 알림이 한 번만 나간다(명세 15.9절).
+        let mut memory = self::memory();
+        let steps = [
+            (&on, NOW),
+            (&waiting, NOW + 1),
+            (&waiting, NOW + 2),
+            (&recovering, NOW + 3),
+            (&waiting, NOW + 4),
+            (&blocked, NOW + 16),
+            (&blocked, NOW + 17),
+        ];
+        assert_eq!(
+            toasts(&mut memory, &steps),
+            ["연결을 다시 확인하는 중", "보호를 위해 인터넷을 막았습니다"]
+        );
+
+        // 연결됨과 복구 중을 오가는 회선: 같은 종류는 60초 안에 다시 보내지 않는다.
+        let mut memory = self::memory();
+        let steps = [
+            (&on, NOW),
+            (&recovering, NOW + 1),
+            (&on, NOW + 2),
+            (&recovering, NOW + 3),
+            (&on, NOW + 4),
+            (&recovering, NOW + 61),
+            (&on, NOW + 62),
+        ];
+        assert_eq!(
+            toasts(&mut memory, &steps),
+            [
+                "다시 연결하는 중",
+                "다시 연결됨",
+                "다시 연결하는 중",
+                "다시 연결됨"
+            ]
+        );
+
+        // 창이 앞에 있고 메인 화면이면 알리지 않지만 본 것으로 친다.
+        let mut memory = self::memory();
+        assert!(toast(&blocked, &mut memory, true, NOW).is_none());
+        assert!(toast(&blocked, &mut memory, false, NOW + 1).is_none());
+    }
+
+    #[test]
+    fn 이_앱이_시작한_일의_끝은_알리지_않는다() {
+        let on = Observed::Active(active("home", ActiveState::Connected));
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let connecting = Observed::Active(active("home", ActiveState::Connecting));
+        let off = Observed::Off;
+
+        // 차단됨에서 누른 다시 연결의 성공.
+        let mut memory = memory();
+        toast(&blocked, &mut memory, false, NOW);
+        memory.pressed("connect", Some("home".into()), Some(&blocked), NOW);
+        assert!(toasts(&mut memory, &[(&connecting, NOW + 1), (&on, NOW + 2)]).is_empty());
+        // 그 뒤 다른 곳에서 시작한 복구의 성공은 알린다.
+        let recovering = Observed::Active(active("home", ActiveState::Recovering));
+        assert_eq!(
+            toasts(&mut memory, &[(&recovering, NOW + 3), (&on, NOW + 4)]),
+            ["다시 연결하는 중", "다시 연결됨"]
+        );
+
+        // 이 앱이 보낸 해제의 끝은 알리지 않고, 다른 곳의 해제로 꺼지면 알린다.
+        memory.pressed_disconnect(&on, NOW + 5);
+        assert!(toasts(
+            &mut memory,
+            &[(&Observed::Pending, NOW + 6), (&off, NOW + 7)]
+        )
+        .is_empty());
+        let mut memory = self::memory();
+        let steps = [
+            (&on, NOW),
+            (&Observed::Pending, NOW + 1),
+            (&off, NOW + 2),
+            (&off, NOW + 3),
+        ];
+        assert_eq!(toasts(&mut memory, &steps), ["VPN이 꺼졌습니다"]);
+
+        // 사이에 확인 불가가 끼어도 그 전에 알려진 상태로 본다. 꺼짐 → 확인 불가 → 꺼짐은 알리지 않는다.
+        let unknown = Observed::Unreachable(Reach::Stopped);
+        let mut memory = self::memory();
+        let steps = [
+            (&on, NOW),
+            (&unknown, NOW + 1),
+            (&off, NOW + 2),
+            (&unknown, NOW + 3),
+            (&off, NOW + 4),
+        ];
+        assert_eq!(toasts(&mut memory, &steps), ["VPN이 꺼졌습니다"]);
+
+        // 버려진 다시 연결: 이 앱이 보낸 해제이지만 바란 결과가 아니라서 알린다(명세 15.12절).
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        memory.pressed_disconnect(&on, NOW);
+        toast(&Observed::Pending, &mut memory, false, NOW + 1);
+        memory.failure = Some(Failure {
+            kind: FailureKind::Reconnect,
+            detail: String::new(),
+            unreached: false,
+        });
+        assert_eq!(
+            toasts(&mut memory, &[(&off, NOW + 2)]),
+            ["VPN이 꺼졌습니다"]
+        );
+
+        // 기다리기를 그만둔 해제: 넘어갈 때 한 번, 나중에 끝나면 꺼짐을 알린다.
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        memory.pressed_disconnect(&on, NOW);
+        memory.observe(Some(&on), &Observed::Pending, NOW);
+        let late = NOW + late_seconds(&memory) + 1;
+        let steps = [
+            (&Observed::Pending, NOW + 1),
+            (&Observed::Pending, late),
+            (&Observed::Pending, late + 1),
+            (&off, late + 2),
+        ];
+        assert_eq!(
+            toasts(&mut memory, &steps),
+            ["해제가 끝나지 않았습니다", "VPN이 꺼졌습니다"]
+        );
+    }
+
+    #[test]
+    fn 확인_불가는_이어질_때_한_번만_알린다() {
+        let mut memory = memory();
+        let unknown = Observed::Unreachable(Reach::Stopped);
+        memory.unreachable_since = Some((NOW, crate::service::Health::Stopped));
+        let steps = [
+            (&unknown, NOW + 1),
+            (&unknown, NOW + UNKNOWN_TOAST_SECONDS),
+            (&unknown, NOW + 60),
+        ];
+        assert_eq!(
+            toasts(&mut memory, &steps),
+            ["HomeVPN의 상태를 확인할 수 없습니다"]
+        );
+        let missing = Observed::Unreachable(Reach::NotInstalled);
+        memory.told.unknown = false;
+        let text = toast(&missing, &mut memory, false, NOW + 61).unwrap().text;
+        assert!(text.starts_with("서비스가 설치돼 있지 않습니다."));
     }
 
     #[test]

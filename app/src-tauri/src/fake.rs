@@ -13,6 +13,7 @@
 //!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
 //!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
 //!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
+//!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 
 use std::sync::Mutex;
@@ -46,6 +47,7 @@ struct Fake {
     /// 차단됨인데 출구를 모른다.
     lost: bool,
     stale: bool,
+    tray: Option<String>,
     stale_reply: Option<Reply>,
 }
 
@@ -91,6 +93,13 @@ impl Fake {
             "leave" => self.leave = value.into(),
             "fail" => self.fail = Some(value.into()),
             "stale" => self.stale = value == "on",
+            // 항목의 글에는 빈칸이 있다. 줄의 나머지를 통째로 쓴다.
+            "tray" => {
+                self.tray = line
+                    .trim()
+                    .strip_prefix("tray")
+                    .map(|label| label.trim().into())
+            }
             "pending" => {
                 self.starting_until =
                     (value == "connect").then(|| Instant::now() + Duration::from_secs(10));
@@ -193,6 +202,10 @@ impl Fake {
         }
         false
     }
+}
+
+pub fn take_tray() -> Option<String> {
+    with(|fake| fake.tray.take())
 }
 
 pub fn status() -> Result<Reply, Unreachable> {

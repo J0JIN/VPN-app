@@ -52,6 +52,21 @@ pub struct Failure {
     pub unreached: bool,
 }
 
+/// 알림을 고르는 데 쓰는 기억(명세 15.7절).
+#[derive(Debug, Default)]
+pub struct Told {
+    /// 마지막으로 알려진 상태. 확인 불가는 여기에 들지 않는다(꺼짐 → 확인 불가 → 꺼짐은 바뀐 것이 아니다).
+    pub stage: Option<&'static str>,
+    /// 이어지는 확인 불가를 이미 알렸다.
+    pub unknown: bool,
+    pub recovering_at: Option<u64>,
+    pub reconnected_at: Option<u64>,
+    /// 이 앱에서 시작한 연결이 진행 중이다. 그 성공은 알리지 않는다.
+    pub own_connect: bool,
+    /// 이 앱이 보낸 해제·취소가 진행 중이다. 기다리던 대로 끝나면 알리지 않는다.
+    pub own_release: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Memory {
     pub exits: Vec<Exit>,
@@ -64,6 +79,7 @@ pub struct Memory {
     /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
+    pub told: Told,
     pub firewall_note: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
@@ -162,6 +178,7 @@ impl Memory {
         current: Option<&Observed>,
         now: u64,
     ) {
+        self.told.own_connect = act == "connect";
         self.busy = Some(Busy {
             act: act.into(),
             argument,
@@ -180,6 +197,7 @@ impl Memory {
             ),
             _ => (false, false),
         };
+        self.told.own_release = true;
         self.leaving = Some(Leaving {
             cancel,
             open,

@@ -9,6 +9,7 @@ mod memory;
 // 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
 #[cfg_attr(not(feature = "fake"), allow(dead_code))]
 mod service;
+mod shell;
 mod view;
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use memory::{Failure, FailureKind, Memory};
 use service::{ActiveState, Exits, Refused, Reply};
@@ -87,6 +88,10 @@ impl Worker {
                     self.publish(true);
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    #[cfg(feature = "fake")]
+                    if let Some(label) = fake::take_tray() {
+                        shell::press(&self.app, &label);
+                    }
                     ticks_since_poll += 1;
                     if self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
                         self.poll();
@@ -117,15 +122,25 @@ impl Worker {
     }
 
     /// 명령 뒤에는 화면이 같아도 보낸다.
-    fn publish(&self, always: bool) {
+    fn publish(&mut self, always: bool) {
         let Some(observed) = &self.observed else {
             return;
         };
-        let made = view::view(observed, &self.memory, now());
-        let mut latest = self.latest.lock().unwrap();
-        if always || *latest != made {
-            *latest = made;
-            let _ = self.app.emit("view", &*latest);
+        let now = now();
+        let made = view::view(observed, &self.memory, now);
+        // 창이 숨어 있어도 트레이는 따라간다. 알림보다 먼저 바꾼다.
+        // ponytail: 어두운 작업 표시줄용 아이콘만 쓴다. 밝기를 읽는 것(레지스트리)은 의존성 승인 뒤에 넣는다.
+        shell::update(&self.app, &made.tray, false);
+        {
+            let mut latest = self.latest.lock().unwrap();
+            if always || *latest != made {
+                *latest = made;
+                let _ = self.app.emit("view", &*latest);
+            }
+        }
+        let foreground = shell::foreground(&self.app);
+        if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
+            shell::notify(&self.app, &toast);
         }
     }
 
@@ -328,6 +343,7 @@ impl Worker {
             self.memory.busy = None;
         }
         if result.is_err() {
+            self.memory.told.own_release = false;
             self.memory.leaving = None;
             self.then_connect = None;
         }
@@ -373,8 +389,21 @@ fn current(shared: State<Shared>) -> View {
 }
 
 #[tauri::command]
-fn act(shared: State<Shared>, name: String, argument: Option<String>) {
+fn act(app: AppHandle, shared: State<Shared>, name: String, argument: Option<String>) {
+    // 끝내기는 앱만 끝낸다. VPN과 차단은 서비스가 쥐고 있어 달라지지 않는다.
+    if name == "quit" {
+        app.exit(0);
+        return;
+    }
     let _ = shared.messages.send(Message::Act { name, argument });
+}
+
+/// 화면이 메인인지 알린다. 알림을 낼지 정할 때 쓴다.
+#[tauri::command]
+fn screen(shell: State<shell::Shell>, main: bool) {
+    shell
+        .main_screen
+        .store(main, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn main() {
@@ -387,12 +416,27 @@ fn main() {
     );
     let latest = Arc::new(Mutex::new(waiting));
     tauri::Builder::default()
+        // 다시 실행하면 첫 프로세스가 창을 앞으로 가져온다. 다른 플러그인보다 먼저 등록한다.
+        .plugin(tauri_plugin_single_instance::init(
+            |app, _arguments, _folder| shell::show(app),
+        ))
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                shell::closed(window.app_handle());
+            }
+        })
         .manage(Shared {
             messages: messages.clone(),
             latest: latest.clone(),
         })
-        .invoke_handler(tauri::generate_handler![current, act])
+        .invoke_handler(tauri::generate_handler![current, act, screen])
         .setup(move |app| {
+            shell::setup(app.app_handle())?;
+            // "Windows 시작 시 실행"으로 뜬 때에는 창 없이 트레이에만 있는다.
+            if !std::env::args().any(|argument| argument == "--hidden") {
+                shell::show(app.app_handle());
+            }
             let worker = Worker {
                 app: app.app_handle().clone(),
                 latest,
