@@ -1,0 +1,18 @@
+[package]
+name = "homevpn-app"
+version = "0.1.0"
+edition = "2021"
+description = "HomeVPN Windows 화면. 서비스에 명령을 보내고 서비스가 알린 상태를 보인다."
+publish = false
+
+[features]
+# 가짜 서비스. 화면만 띄워 볼 때 쓴다. 릴리스 빌드에서는 컴파일되지 않는다(src/main.rs).
+fake = []
+
+[build-dependencies]
+tauri-build = "=2.8.1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "=2.13.1"

@@ -1,0 +1,320 @@
+//! 서비스가 알려 주지 않아 앱이 켜져 있는 동안 본 것으로 기억하는 값. 앱을 다시 켜면 모른다.
+
+use crate::service::{ActiveState, Exit, Health, Kind};
+use crate::view::{key, Observed, Reach};
+
+/// 서비스가 비정상 종료하면 Windows가 약 1초 뒤 다시 띄운다. 그보다 길게 기다린 뒤에 멈춤이나 응답 없음으로 판정한다.
+/// 실제 서비스에서 재 보고 정한다(명세 14장).
+const REACH_GRACE_SECONDS: u64 = 3;
+/// 서비스가 떠 있는데 이 시간이 지나도 답이 없으면 응답 없음으로 판정한다.
+const HUNG_AFTER_SECONDS: u64 = 10;
+/// 누른 명령. 서비스가 알리는 상태가 바뀌거나 명령의 답이 올 때까지 남는다(명세 15.4절).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Busy {
+    pub act: String,
+    pub argument: Option<String>,
+    /// 연결 취소와 해제. 누른 뒤에는 화면이 "보호 중"이나 "막힘"을 말하지 않아야 한다.
+    pub release: bool,
+    pub since: u64,
+    pressed_on: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaving {
+    /// 차단이 걸린 연결 중에 눌렀으면 취소, 그 밖이면 해제.
+    pub cancel: bool,
+    /// 누르기 직전에 차단이 없었다.
+    pub open: bool,
+    pub since: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Connect,
+    /// 서비스가 설정을 이유로 연결을 거부했다.
+    ConnectConfig,
+    /// 어느 출구인지 모르는 채 연결이 눌렸다.
+    ConnectNoExit,
+    /// "해제 후 다시 연결"에서 해제 뒤의 연결을 보내지 않고 버렸다.
+    Reconnect,
+    Release,
+    Cancel,
+    Start,
+    /// 서비스가 다른 연결이나 해제를 처리하는 중이라 거부했다.
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub detail: String,
+    /// 명령이 서비스에 닿지 못했다. 전해졌는지 알 수 없다.
+    pub unreached: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Memory {
+    pub exits: Vec<Exit>,
+    pub last_exit: Option<String>,
+    /// 지금의 연결 시도가 꺼짐에서 시작했다.
+    pub from_off: bool,
+    pub leaving: Option<Leaving>,
+    pub failure: Option<Failure>,
+    pub busy: Option<Busy>,
+    /// 서비스가 연결을 막 받았는데 진행 표시를 붙일 누른 버튼이 없다(다른 창이나 명령줄이 시작했거나,
+    /// 이 앱의 연결 명령에 답이 이미 왔다). 연결 버튼을 막고 기다린다.
+    pub starting_elsewhere: bool,
+    pub firewall_note: bool,
+    // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
+    pub home_connected: bool,
+    /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
+    pub connect_timeout_seconds: Option<u64>,
+    /// 서비스가 답하지 않기 시작한 때와 그때의 서비스 상태. 상태가 바뀌면(멈춤에서 시작됨 등) 다시 센다.
+    pub unreachable_since: Option<(u64, Health)>,
+}
+
+impl Memory {
+    pub fn kind(&self, exit: &str) -> Option<Kind> {
+        self.exits
+            .iter()
+            .find(|known| known.name == exit)
+            .map(|known| known.kind)
+    }
+
+    /// 새로 본 것을 반영한다. 화면 값을 만들기 전에 부른다.
+    pub fn observe(&mut self, previous: Option<&Observed>, next: &Observed, now: u64) {
+        // 응답 없음 안에서 판정만 바뀐 것으로는 실패 상자를 지우지 않는다(명세 15.12절).
+        let judging = matches!(
+            (previous, next),
+            (Some(Observed::Unreachable(_)), Observed::Unreachable(_))
+        );
+        let changed = previous.map(key) != Some(key(next));
+        // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
+        let kept = !matches!(next, Observed::Active(_))
+            && matches!(&self.failure, Some(failure) if failure.kind == FailureKind::Reconnect);
+        if changed && !judging && !kept {
+            self.failure = None;
+        }
+        if !matches!(next, Observed::Unreachable(_)) {
+            self.unreachable_since = None;
+        }
+        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next)) {
+            self.busy = None;
+        }
+        match next {
+            Observed::Active(active) => {
+                self.last_exit = Some(active.exit.clone());
+                // 해제를 보냈는데 서비스가 아직 앞의 상태를 알리는 동안에는 누르기 직전의 기억을 지우지 않는다.
+                if !self.busy.as_ref().is_some_and(|busy| busy.release) {
+                    self.leaving = None;
+                }
+                let home = self.kind(&active.exit) == Some(Kind::Home);
+                let previous_state = match previous {
+                    Some(Observed::Active(before)) => Some(before.state),
+                    _ => None,
+                };
+                match active.state {
+                    ActiveState::Connecting => {
+                        self.from_off = match previous {
+                            Some(Observed::Off) => true,
+                            _ => previous_state == Some(ActiveState::Connecting) && self.from_off,
+                        };
+                        self.firewall_note = home && !self.home_connected;
+                    }
+                    ActiveState::Connected => {
+                        // 안내는 첫 집 연결의 연결 중에서 넘어온 연결됨에만 남는다.
+                        self.firewall_note &= matches!(
+                            previous_state,
+                            Some(ActiveState::Connecting | ActiveState::Connected)
+                        );
+                        self.home_connected |= home;
+                    }
+                    ActiveState::Recovering | ActiveState::Blocked => self.firewall_note = false,
+                }
+            }
+            Observed::Pending => {
+                self.firewall_note = false;
+                // 앱을 다시 켜서 누가 무엇을 눌렀는지 모르면 해제로 본다.
+                self.leaving.get_or_insert(Leaving {
+                    cancel: false,
+                    open: false,
+                    since: now,
+                });
+            }
+            Observed::OffBlocked(_) => {
+                self.firewall_note = false;
+                if !self.busy.as_ref().is_some_and(|busy| busy.release) {
+                    self.leaving = None;
+                }
+            }
+            Observed::Off | Observed::NoConfig { .. } | Observed::Unreachable(_) => {
+                self.leaving = None;
+                self.firewall_note = false;
+            }
+        }
+    }
+
+    /// 연결이나 서비스 시작을 보내기 직전에 부른다. 화면은 그대로 두고 누른 버튼만 진행으로 보인다.
+    pub fn pressed(
+        &mut self,
+        act: &str,
+        argument: Option<String>,
+        current: Option<&Observed>,
+        now: u64,
+    ) {
+        self.busy = Some(Busy {
+            act: act.into(),
+            argument,
+            release: false,
+            since: now,
+            pressed_on: current.map(key).unwrap_or_default(),
+        });
+    }
+
+    /// 취소나 해제를 보내기 직전에 부른다. 화면은 이때부터 "하는 중"이다.
+    pub fn pressed_disconnect(&mut self, current: &Observed, now: u64) {
+        let (cancel, open) = match current {
+            Observed::Active(active) => (
+                active.state == ActiveState::Connecting && active.killswitch_active,
+                !active.killswitch_active,
+            ),
+            _ => (false, false),
+        };
+        self.leaving = Some(Leaving {
+            cancel,
+            open,
+            since: now,
+        });
+        self.busy = Some(Busy {
+            act: "disconnect".into(),
+            argument: None,
+            release: true,
+            since: now,
+            pressed_on: key(current),
+        });
+    }
+
+    /// 서비스가 답하지 않을 때 무엇으로 보일지. 판정 전에는 버튼도 다시 시작 안내도 없는 모습이다.
+    pub fn reach(&mut self, health: Health, now: u64) -> Reach {
+        let since = match self.unreachable_since {
+            Some((since, seen)) if seen == health => since,
+            _ => now,
+        };
+        self.unreachable_since = Some((since, health));
+        let waited = now.saturating_sub(since);
+        match health {
+            _ if waited < REACH_GRACE_SECONDS => Reach::Checking,
+            Health::Stopped => Reach::Stopped,
+            Health::NotInstalled => Reach::NotInstalled,
+            Health::Running if waited <= HUNG_AFTER_SECONDS => Reach::Checking,
+            Health::Running => Reach::Hung,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{Active, Path};
+
+    fn active(state: ActiveState) -> Observed {
+        Observed::Active(Active {
+            exit: "home".into(),
+            state,
+            path: Some(Path::Direct),
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: None,
+            error: None,
+            relay_bytes: None,
+        })
+    }
+
+    fn memory() -> Memory {
+        Memory {
+            exits: vec![Exit {
+                name: "home".into(),
+                kind: Kind::Home,
+            }],
+            ..Memory::default()
+        }
+    }
+
+    #[test]
+    fn 연결을_시작한_곳은_직전에_본_상태로_정한다() {
+        let mut memory = memory();
+        let connecting = active(ActiveState::Connecting);
+        memory.observe(Some(&Observed::Off), &connecting, 0);
+        assert!(memory.from_off);
+        memory.observe(Some(&connecting), &connecting, 1);
+        assert!(memory.from_off);
+        memory.observe(Some(&active(ActiveState::Blocked)), &connecting, 2);
+        assert!(!memory.from_off);
+        // 앱을 막 켜서 모르면 꺼짐에서 시작했다고 보지 않는다.
+        let mut fresh = Memory::default();
+        fresh.observe(None, &connecting, 0);
+        assert!(!fresh.from_off);
+    }
+
+    #[test]
+    fn 방화벽_안내는_첫_집_연결에만_남는다() {
+        let mut memory = memory();
+        let connecting = active(ActiveState::Connecting);
+        let connected = active(ActiveState::Connected);
+        memory.observe(Some(&Observed::Off), &connecting, 0);
+        assert!(memory.firewall_note);
+        memory.observe(Some(&connecting), &connected, 1);
+        assert!(memory.firewall_note);
+        memory.observe(Some(&connected), &Observed::Off, 2);
+        memory.observe(Some(&Observed::Off), &connecting, 3);
+        assert!(!memory.firewall_note);
+    }
+
+    #[test]
+    fn 해제를_누르기_직전의_모습을_기억한다() {
+        let mut memory = memory();
+        let connecting = active(ActiveState::Connecting);
+        memory.pressed_disconnect(&connecting, 10);
+        assert_eq!(
+            memory.leaving,
+            Some(Leaving {
+                cancel: true,
+                open: false,
+                since: 10
+            })
+        );
+        memory.observe(Some(&connecting), &Observed::Pending, 11);
+        memory.observe(Some(&Observed::Pending), &Observed::Off, 51);
+        assert_eq!(memory.leaving, None);
+    }
+
+    #[test]
+    fn 누른_명령은_상태가_바뀔_때까지_남는다() {
+        let mut memory = memory();
+        let connected = active(ActiveState::Connected);
+        memory.pressed_disconnect(&connected, 10);
+        // 서비스가 아직 연결됨을 알린다. 누른 것과 누르기 직전의 기억이 남는다.
+        memory.observe(Some(&connected), &connected, 11);
+        assert!(memory.busy.is_some());
+        assert!(memory.leaving.is_some());
+        memory.observe(Some(&connected), &Observed::Pending, 12);
+        assert_eq!(memory.busy, None);
+        assert!(memory.leaving.is_some());
+    }
+
+    #[test]
+    fn 멈춤_판정은_잠깐_기다린_뒤에_한다() {
+        let mut memory = memory();
+        assert_eq!(memory.reach(Health::Stopped, 100), Reach::Checking);
+        assert_eq!(memory.reach(Health::Stopped, 102), Reach::Checking);
+        assert_eq!(memory.reach(Health::Stopped, 103), Reach::Stopped);
+        // 멈춰 있던 서비스가 시작되면 뜨는 동안을 처음부터 다시 기다린다.
+        assert_eq!(memory.reach(Health::Running, 200), Reach::Checking);
+        assert_eq!(memory.reach(Health::Running, 210), Reach::Checking);
+        assert_eq!(memory.reach(Health::Running, 211), Reach::Hung);
+        assert_eq!(memory.reach(Health::NotInstalled, 211), Reach::Checking);
+        assert_eq!(memory.reach(Health::NotInstalled, 214), Reach::NotInstalled);
+        memory.observe(None, &Observed::Off, 215);
+        assert_eq!(memory.reach(Health::Stopped, 216), Reach::Checking);
+    }
+}
