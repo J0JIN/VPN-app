@@ -89,7 +89,10 @@ impl Memory {
             (Some(Observed::Unreachable(_)), Observed::Unreachable(_))
         );
         let changed = previous.map(key) != Some(key(next));
-        if changed && !judging {
+        // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
+        let kept = !matches!(next, Observed::Active(_))
+            && matches!(&self.failure, Some(failure) if failure.kind == FailureKind::Reconnect);
+        if changed && !judging && !kept {
             self.failure = None;
         }
         if !matches!(next, Observed::Unreachable(_)) {

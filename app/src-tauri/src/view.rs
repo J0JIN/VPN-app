@@ -1786,19 +1786,28 @@ mod tests {
     }
 
     #[test]
-    fn 응답_없음_안에서_판정이_바뀌어도_실패_상자는_남는다() {
+    fn 실패_상자가_지워지는_때() {
         let mut memory = memory();
-        let failure = Failure {
-            kind: FailureKind::Reconnect,
+        let failure = |kind| Failure {
+            kind,
             detail: String::new(),
             unreached: false,
         };
-        memory.failure = Some(failure);
         let checking = Observed::Unreachable(Reach::Checking);
         let stopped = Observed::Unreachable(Reach::Stopped);
+        memory.failure = Some(failure(FailureKind::Connect));
         memory.observe(Some(&checking), &stopped, NOW);
         assert!(memory.failure.is_some());
         memory.observe(Some(&stopped), &Observed::Off, NOW);
+        assert!(memory.failure.is_none());
+
+        // 버려진 다시 연결은 꺼짐이 돼도 남고, 본문이 그 화면의 줄로 바뀐다.
+        memory.failure = Some(failure(FailureKind::Reconnect));
+        memory.observe(Some(&stopped), &Observed::Off, NOW);
+        let notice = view(&Observed::Off, &memory, NOW).failure.unwrap();
+        assert!(notice.text.contains("지금은 VPN 없이 나갑니다"));
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        memory.observe(Some(&Observed::Off), &connected, NOW);
         assert!(memory.failure.is_none());
     }
 
