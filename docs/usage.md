@@ -425,12 +425,13 @@ cd C:\ProgramData\HomeVPN
   - 연결 프로세스가 끝나지 않으면 `disconnect`가 강제로 끝내지 않는다. 차단을 남기고 실패한다.
 - 다른 프로그램이나 스크립트로 homevpn의 출력을 받으면 한글이 깨질 수 있다(출력은 UTF-8). PowerShell에서는 먼저 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`을 실행한다.
 - 창을 닫거나 프로세스가 죽거나 재부팅하면 터널은 사라지고 차단은 남는다(`연결 프로세스 없음`). 다시 `connect`하거나 `disconnect`한다.
-- 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다.
+- 차단은 재부팅한 뒤에도, 부팅 초기부터 유지된다. 부팅 직후 Windows가 스스로 보내는 응답(TCP RST, ICMP 오류)도 막는다.
+- **2026-12-25의 이 수정이 들어가기 전 판(PR #55까지)에는 결함이 있었다.** `disconnect` 없이 다시 `connect`하면 부팅용 필터가 사라져, 재부팅 직후 약 2초 동안 평문이 나갈 수 있었다. 새 판으로 바꾼 뒤 한 번 `disconnect`하고 다시 `connect`한다. 이전 판으로 되돌릴 때는 먼저 `disconnect`한다.
 - 네트워크가 막혔고 `homevpn disconnect`가 안 되면 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 -StateDir <state_dir>`을 실행한다. 돌고 있는 homevpn을 끝내고 앱의 필터와 상태 파일만 지운다.
 
 **보호를 확인하지 못한 것**
 
-- **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다.
+- **WSL2와 Hyper-V 게스트(Windows Sandbox 등)의 트래픽은 보호를 확인하지 못했다.** 호스트의 차단 필터를 지나지 않고 나갈 수 있다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 말 것. 인터넷 연결 공유(ICS)로 이 PC를 거치는 다른 기기도 마찬가지다. 이 PC가 그쪽으로 보내는 ICMP 오류("조각 필요" 등)도 막혀 큰 패킷이 사라질 수 있다 **[추정]**.
 - 차단한 채 부팅한 뒤 `disconnect`하면 IPv6 주소가 바로 돌아오지 않을 수 있다. 관리자 PowerShell에서 `Restart-NetAdapter -Name <어댑터 이름>`으로 바깥 어댑터를 껐다 켜면 돌아온다. 자세한 조건은 [m5-results.md](m5-results.md)의 W2 "알려진 사항".
 - CPU가 2개 이상인 환경에서의 부팅 구간은 확인하지 못했다(시험용 가상 머신이 멈춰서 1개로만 시험).
 
