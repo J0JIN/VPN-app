@@ -198,6 +198,19 @@ pub fn status(saved: Option<&Saved>, exit: Option<&Exit>, killswitch_active: boo
     }
 }
 
+/// 상태 파일을 읽지 못할 때의 보고. 꺼진 것으로 보이면 막힌 이유를 알 수 없으므로 막는 쪽으로 알린다.
+pub fn unreadable(error: String, killswitch_active: bool) -> Status {
+    Status {
+        state: State::Blocked,
+        error: Some(if killswitch_active {
+            error
+        } else {
+            format!("{UNPROTECTED}; {error}")
+        }),
+        ..status(None, None, killswitch_active)
+    }
+}
+
 pub fn format_utc(unix_seconds: u64) -> String {
     let days = (unix_seconds / 86400) as i64;
     let seconds_of_day = unix_seconds % 86400;

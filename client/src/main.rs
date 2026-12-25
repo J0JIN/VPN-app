@@ -3,9 +3,10 @@
 //!   homevpn connect <출구 이름> [--path auto|direct|relay]
 //!   homevpn status [--json]
 //!   homevpn disconnect
+//!   homevpn service install <사용자 SID> | uninstall   (Windows)
 //!
 //! 설정 파일은 HOMEVPN_CONFIG(기본 /etc/homevpn/config.json)에서 읽는다.
-//! 상주 서비스는 없다. 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
+//! 상주 서비스가 없어도 된다(Windows의 서비스는 화면의 요청을 이 명령들로 바꿔 부른다). 연결 상태는 커널 WireGuard와 규칙이 유지하고, 상태 파일이 되돌릴 정보를 갖는다.
 
 #[cfg(target_os = "linux")]
 mod agent;
@@ -29,6 +30,9 @@ mod plan;
 mod quota;
 #[cfg(target_os = "linux")]
 mod relay;
+#[cfg(windows)]
+#[path = "platform/windows/service/mod.rs"]
+mod service;
 #[cfg_attr(windows, path = "platform/windows/signals.rs")]
 mod signals;
 mod turn;
@@ -41,8 +45,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(windows))]
 const USAGE: &str =
     "사용법: homevpn connect <출구 이름> [--path auto|direct|relay] | status [--json] | disconnect";
+#[cfg(windows)]
+const USAGE: &str = "사용법: homevpn connect <출구 이름> [--path auto|direct|relay] | status [--json] | disconnect | service install <사용자 SID> | service uninstall";
 
 fn log(message: &str) {
     eprintln!("homevpn: {message}");
@@ -61,8 +68,12 @@ const DEFAULT_CONFIG: &str = "/etc/homevpn/config.json";
 #[cfg(windows)]
 const DEFAULT_CONFIG: &str = r"C:\ProgramData\HomeVPN\config.json";
 
+fn config_path() -> String {
+    std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.into())
+}
+
 fn load_config() -> Result<Config, String> {
-    let path = std::env::var("HOMEVPN_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.into());
+    let path = config_path();
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("설정 파일 {path} 읽기 실패: {error}"))?;
     config::parse(&text)
@@ -410,8 +421,20 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
 
 /// 연결 상태라면 터널이 살아 있는지 다시 확인해 마지막 확인 시각을 갱신한다. 조회는 터널을 바꾸지 않는다.
 /// 상주 서비스가 없으므로 조회할 때 확인하지 않으면 끊긴 터널을 연결로 보고하게 된다.
-fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
-    let mut saved = load_saved(config)?;
+/// record가 false면 상태 파일을 쓰지 않는다. 자주 묻는 서비스가 연결 프로세스나 disconnect의 쓰기와 겹치지 않게 한다.
+fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String> {
+    let mut saved = match load_saved(config) {
+        Ok(saved) => saved,
+        // 조회가 실패로 끝나면 화면에서 해제할 수도 없다. disconnect는 깨진 상태 파일도 정리한다.
+        Err(error) => {
+            let report = plan::unreadable(
+                format!("{error}. disconnect하면 정리됨"),
+                net::killswitch_present(),
+            );
+            print_status(&report, json);
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     let exit = saved
         .as_ref()
         .and_then(|saved| config.exits.get(&saved.exit));
@@ -437,7 +460,9 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             .filter(|current| current.state == State::Connected)
         {
             current.last_checked_unix = Some(now_unix());
-            store(config, current)?;
+            if record {
+                store(config, current)?;
+            }
             tunnel_dead = !alive;
         }
     }
@@ -462,15 +487,28 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             "터널 응답 없음(터널은 유지, 회복되면 다음 조회에서 CONNECTED). 계속되면 disconnect 뒤 다시 connect".into()
         });
     }
-    let killswitch_active = saved.is_some() && net::killswitch_present();
+    // 상태 파일만 지워졌으면 해제된 것처럼 보여도 인터넷은 막혀 있다. 그대로 알린다.
+    let killswitch_active = net::killswitch_present();
+    if saved.is_none() && killswitch_active {
+        // 상태를 읽은 뒤에 시작한 연결이 건 차단표일 수 있다.
+        saved = load_saved(config)?;
+    }
+    let exit = saved
+        .as_ref()
+        .and_then(|saved| config.exits.get(&saved.exit));
     let mut report = plan::status(saved.as_ref(), exit, killswitch_active);
     if exit.is_none() {
         report.relay_bytes = home::relay_bytes(config, report.path);
     }
+    print_status(&report, json);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_status(report: &plan::Status, json: bool) {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).expect("상태 출력은 항상 JSON으로 바뀜")
+            serde_json::to_string_pretty(report).expect("상태 출력은 항상 JSON으로 바뀜")
         );
     } else {
         // JSON과 같은 표기(CONNECTED 등)를 쓴다.
@@ -482,7 +520,6 @@ fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
             report.error.as_deref().unwrap_or("")
         );
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// 터널을 유지해야 할 프로세스가 없는지. Linux의 클라우드 출구는 커널이 유지하므로 해당하지 않는다.
@@ -524,8 +561,16 @@ fn main() -> ExitCode {
             #[cfg(target_os = "linux")]
             ["relay", rest @ ..] => relay::run(rest),
             ["disconnect"] => disconnect(&load_config()?),
-            ["status"] => status(&load_config()?, false),
-            ["status", "--json"] => status(&load_config()?, true),
+            ["status"] => status(&load_config()?, false, true),
+            ["status", "--json"] => status(&load_config()?, true, true),
+            #[cfg(windows)]
+            ["status", "--json", "--read-only"] => status(&load_config()?, true, false),
+            #[cfg(windows)]
+            ["service", "install", sid] => service::install(sid),
+            #[cfg(windows)]
+            ["service", "uninstall"] => service::uninstall(),
+            #[cfg(windows)]
+            ["service", "run", sid] => service::run(sid),
             _ => Err(USAGE.into()),
         }
     };
@@ -554,5 +599,43 @@ mod tests {
         assert!(check(Ipv4Addr::new(10, 99, 0, 1))
             .unwrap_err()
             .contains("터널 밖으로 이어짐"));
+    }
+
+    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
+    #[test]
+    fn damaged_state_file_is_never_read_as_disconnected() {
+        let config = Config {
+            private_key_file: PathBuf::new(),
+            state_dir: std::env::temp_dir().join(format!("homevpn-state-{}", std::process::id())),
+            connect_timeout_seconds: 1,
+            exits: Default::default(),
+            homes: Default::default(),
+        };
+        fs::create_dir_all(&config.state_dir).unwrap();
+        let saved = Saved {
+            exit: "home".into(),
+            gateway: Ipv4Addr::LOCALHOST,
+            state: State::Connected,
+            last_checked_unix: Some(1),
+            error: None,
+            path: None,
+        };
+        let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
+        let read = |bytes: &[u8]| {
+            fs::write(state_path(&config), bytes).unwrap();
+            load_saved(&config)
+        };
+        for length in 0..text.len() {
+            assert!(read(&text[..length]).is_err(), "{length}바이트에서 잘림");
+        }
+        assert!(read(&vec![0; text.len()]).is_err());
+        assert_eq!(read(&text), Ok(Some(saved)));
+        fs::remove_dir_all(&config.state_dir).unwrap();
+
+        let report = plan::unreadable("깨짐".into(), true);
+        assert_eq!(report.state, State::Blocked);
+        assert!(report.killswitch_active);
+        let report = plan::unreadable("깨짐".into(), false);
+        assert!(report.error.unwrap().contains(plan::UNPROTECTED));
     }
 }

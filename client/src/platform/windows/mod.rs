@@ -77,7 +77,7 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn os_error(call: &str, error: std::io::Error) -> String {
+pub fn os_error(call: &str, error: std::io::Error) -> String {
     if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
         return format!("{call} 실패: 관리자 권한 필요");
     }
@@ -132,12 +132,16 @@ fn with_boundary(
     }
 }
 
-/// ADMIN_ONLY로 만든 보안 속성. 프로세스가 곧 끝나므로 풀지 않는다(disconnect가 기다리며 되풀이해도 한 번에 수십 바이트다).
 fn admin_only() -> Result<SECURITY_ATTRIBUTES, String> {
+    security_attributes(ADMIN_ONLY)
+}
+
+/// SDDL로 만든 보안 속성. 풀지 않는다(disconnect가 기다리며 되풀이해도 한 번에 수십 바이트이고, 서비스는 한 번만 부른다).
+pub fn security_attributes(sddl: &str) -> Result<SECURITY_ATTRIBUTES, String> {
     let mut descriptor = std::ptr::null_mut();
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(ADMIN_ONLY).as_ptr(),
+            wide(sddl).as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),

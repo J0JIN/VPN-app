@@ -1,0 +1,262 @@
+//! 화면과 주고받는 요청의 형식과 판단. OS를 부르지 않는다.
+//! 요청과 응답은 줄바꿈으로 끝나는 JSON 한 줄이다. 아래 넷 말고는 받지 않는다.
+
+use crate::plan::State;
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+/// 연결을 시작한 뒤 차단표를 기다리는 시간. 이만큼 지나도 없으면 보호되지 않는 그대로 알린다.
+pub const KILLSWITCH_GRACE: Duration = Duration::from_secs(2);
+
+/// 집 터널이 응답하지 않는 것을 처음 본 뒤 연결 프로세스가 스스로 복구를 시작하기를 기다리는 시간.
+/// 끊김에서 RECOVERING까지 지금까지 4.7~9.8초였다. 이 뒤에는 응답 없는 프로세스로 보고 바꿀 수 있게 한다.
+pub const RECOVERY_GRACE: Duration = Duration::from_secs(15);
+
+/// 복구를 기다리는 중인지. since는 응답 없음을 처음 본 때이고, 응답 없음이 이어지는 동안에는 늦춰지지 않는다.
+pub fn awaiting_recovery(since: &mut Option<Instant>, unresponsive: bool, now: Instant) -> bool {
+    if !unresponsive {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) < RECOVERY_GRACE
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    Status {},
+    Exits {},
+    Connect {
+        exit: String,
+    },
+    /// seen은 사용자가 보고 누른 상태다. 그 사이 바뀌었으면 해제하지 않는다.
+    Disconnect {
+        seen: State,
+    },
+}
+
+/// 화면이 문장을 해석하지 않고 갈라야 하는 실패. 나머지는 kind 없이 문장만 준다.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// 설정 파일이 없다.
+    NoConfig,
+    /// 다른 연결이나 해제를 처리하고 있다.
+    Busy,
+    /// 화면이 본 상태가 아니라 해제하지 않았다.
+    StateChanged,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub kind: Option<Kind>,
+    pub error: String,
+}
+
+impl Failure {
+    pub fn new(kind: Kind, error: impl Into<String>) -> Self {
+        Failure {
+            kind: Some(kind),
+            error: error.into(),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Failure { kind: None, error }
+    }
+}
+
+pub fn parse(line: &[u8]) -> Result<Request, String> {
+    serde_json::from_slice(line).map_err(|error| format!("요청 형식 오류: {error}"))
+}
+
+/// `homevpn status --json`에서 서비스가 판단에 쓰는 값. 나머지는 그대로 화면에 넘긴다.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Observed {
+    pub state: State,
+    pub exit: Option<String>,
+    pub killswitch_active: bool,
+    /// 서비스가 채운다.
+    #[serde(default)]
+    pub awaiting_recovery: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ConnectPlan {
+    Start,
+    /// 응답 없는 연결 프로세스를 끝내고 같은 출구로 다시 연결한다. 차단표는 남는다.
+    Replace,
+}
+
+pub fn plan_connect(
+    observed: &Observed,
+    exit: &str,
+    holder_alive: bool,
+) -> Result<ConnectPlan, Failure> {
+    if let Some(current) = observed.exit.as_deref().filter(|current| *current != exit) {
+        return Err(format!("출구 {current}의 연결 상태가 남아 있음. 먼저 해제해야 함").into());
+    }
+    match (holder_alive, observed.state) {
+        (false, _) => Ok(ConnectPlan::Start),
+        (true, State::Blocked) if observed.awaiting_recovery => Err(Failure::new(
+            Kind::Busy,
+            "끊긴 연결이 스스로 복구하기를 기다리는 중",
+        )),
+        (true, State::Blocked) => Ok(ConnectPlan::Replace),
+        (true, _) => Err("이미 연결돼 있거나 다른 homevpn이 연결 중"
+            .to_string()
+            .into()),
+    }
+}
+
+pub fn check_disconnect(observed: &Observed, seen: State) -> Result<(), Failure> {
+    if observed.state == seen {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Kind::StateChanged,
+        format!(
+            "상태가 {seen:?}에서 {:?}(으)로 바뀌어 해제하지 않음",
+            observed.state
+        ),
+    ))
+}
+
+/// 시작한 연결의 상태를 화면에 알려도 되는지. connect는 상태를 먼저 쓰고 차단표를 걸므로 그 사이를 기다린다.
+pub fn settled(observed: &Observed, unprotected_for: Duration) -> bool {
+    matches!(
+        observed.state,
+        State::Connecting | State::Connected | State::Recovering
+    ) && (observed.killswitch_active || unprotected_for >= KILLSWITCH_GRACE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observed(state: State, exit: Option<&str>, killswitch_active: bool) -> Observed {
+        Observed {
+            state,
+            exit: exit.map(Into::into),
+            killswitch_active,
+            awaiting_recovery: false,
+        }
+    }
+
+    #[test]
+    fn waiting_for_recovery_always_ends() {
+        let start = Instant::now();
+        let mut since = None;
+        assert!(awaiting_recovery(&mut since, true, start));
+        // 계속 물어도 끝나는 때가 늦춰지지 않는다.
+        for seconds in 1..15 {
+            let now = start + Duration::from_secs(seconds);
+            assert!(awaiting_recovery(&mut since, true, now));
+        }
+        assert!(!awaiting_recovery(&mut since, true, start + RECOVERY_GRACE));
+        assert!(!awaiting_recovery(
+            &mut since,
+            true,
+            start + RECOVERY_GRACE * 9
+        ));
+        // 한 번 회복했으면 다음 끊김은 처음부터 센다.
+        let later = start + RECOVERY_GRACE * 10;
+        assert!(!awaiting_recovery(&mut since, false, later));
+        assert!(awaiting_recovery(&mut since, true, later));
+    }
+
+    #[test]
+    fn accepts_only_the_four_commands_without_extra_fields() {
+        assert_eq!(parse(br#"{"command":"status"}"#), Ok(Request::Status {}));
+        assert_eq!(parse(br#"{"command":"exits"}"#), Ok(Request::Exits {}));
+        assert_eq!(
+            parse(br#"{"command":"connect","exit":"home"}"#),
+            Ok(Request::Connect {
+                exit: "home".into()
+            })
+        );
+        assert_eq!(
+            parse(br#"{"command":"disconnect","seen":"BLOCKED"}"#),
+            Ok(Request::Disconnect {
+                seen: State::Blocked
+            })
+        );
+        for refused in [
+            r#"{"command":"uninstall"}"#,
+            r#"{"command":"status","config":"C:\\x.json"}"#,
+            r#"{"command":"connect"}"#,
+            r#"{"command":"connect","exit":"home","path":"direct"}"#,
+            r#"{"command":"disconnect"}"#,
+            r#"{"command":"disconnect","seen":"blocked"}"#,
+            r#"{"command":"status"}{"command":"status"}"#,
+            "",
+            "status",
+        ] {
+            assert!(parse(refused.as_bytes()).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn replaces_the_holder_only_when_the_same_exit_is_blocked() {
+        let blocked = observed(State::Blocked, Some("home"), true);
+        assert_eq!(
+            plan_connect(&blocked, "home", true),
+            Ok(ConnectPlan::Replace)
+        );
+        assert_eq!(
+            plan_connect(&blocked, "home", false),
+            Ok(ConnectPlan::Start)
+        );
+        let waiting = Observed {
+            awaiting_recovery: true,
+            ..blocked.clone()
+        };
+        let refused = plan_connect(&waiting, "home", true).unwrap_err();
+        assert_eq!(refused.kind, Some(Kind::Busy));
+        // 기다리는 사이 연결 프로세스가 죽었으면 바로 다시 건다.
+        assert_eq!(
+            plan_connect(&waiting, "home", false),
+            Ok(ConnectPlan::Start)
+        );
+        assert!(plan_connect(&blocked, "seoul", true).is_err());
+        assert!(plan_connect(&blocked, "seoul", false).is_err());
+        for state in [State::Connecting, State::Connected, State::Recovering] {
+            assert!(plan_connect(&observed(state, Some("home"), true), "home", true).is_err());
+        }
+        let off = observed(State::Disconnected, None, false);
+        assert_eq!(plan_connect(&off, "home", false), Ok(ConnectPlan::Start));
+        assert!(plan_connect(&off, "home", true).is_err());
+    }
+
+    #[test]
+    fn disconnect_needs_the_state_the_user_saw() {
+        let connecting = observed(State::Connecting, Some("home"), true);
+        assert_eq!(check_disconnect(&connecting, State::Connecting), Ok(()));
+        let failure = check_disconnect(&connecting, State::Blocked).unwrap_err();
+        assert_eq!(serde_json::to_value(failure.kind).unwrap(), "state_changed");
+    }
+
+    #[test]
+    fn waits_for_the_killswitch_but_reports_when_it_never_comes() {
+        let unprotected = observed(State::Connecting, Some("home"), false);
+        assert!(!settled(&unprotected, Duration::ZERO));
+        assert!(settled(&unprotected, KILLSWITCH_GRACE));
+        let protected = observed(State::Connecting, Some("home"), true);
+        assert!(settled(&protected, Duration::ZERO));
+        // 앞 연결이 남긴 BLOCKED. 새 연결이 아직 상태를 쓰지 않았다.
+        let stale = observed(State::Blocked, Some("home"), true);
+        assert!(!settled(&stale, KILLSWITCH_GRACE));
+    }
+
+    #[test]
+    fn reads_status_output() {
+        let report = crate::plan::status(None, None, false);
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Observed>(&text).unwrap(),
+            observed(State::Disconnected, None, false)
+        );
+    }
+}
