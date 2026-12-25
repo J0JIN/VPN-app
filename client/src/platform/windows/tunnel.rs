@@ -7,7 +7,12 @@ use std::ffi::{c_void, CStr};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::core::{BOOL, GUID};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Locate_DevNodeW, CM_Uninstall_DevNode, CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM,
+    CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+};
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HMODULE};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -140,9 +145,50 @@ pub struct Adapter {
 // 핸들은 드라이버 객체를 가리킬 뿐이고, 한 번에 한 스레드만 쓰도록 호출하는 쪽이 Mutex로 감싼다.
 unsafe impl Send for Adapter {}
 
+/// 연결된 채 PC가 꺼지거나 연결 프로세스가 갑자기 끝나면 같은 GUID의 장치 등록이 남는다.
+/// 그대로 만들면 만드는 도중 드라이버가 한 번 올라왔다 내려가고, 그때 다른 프로그램이 네트워크 목록을 조회하고 있으면
+/// Windows가 멈춘다(WireGuardNT 1.1). 등록만 지우는 것은 드라이버를 올리지 않는다(가상 머신에서 확인).
+fn remove_leftover(guid: &GUID) -> Result<(), String> {
+    let id = wide(&device_id(guid));
+    let mut device = 0;
+    // 방금 끝난 연결 프로세스의 어댑터는 Windows가 곧 내린다. 살아 있는 장치를 지우지 않도록 기다린다.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+        == CR_SUCCESS
+    {
+        if Instant::now() >= deadline {
+            return Err(
+                "앞 연결의 WireGuard 어댑터가 아직 남아 있음. 잠시 뒤 다시 연결할 것".into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let found = unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) };
+    if found == CR_NO_SUCH_DEVNODE {
+        return Ok(());
+    }
+    if found != CR_SUCCESS {
+        return Err(format!("남은 어댑터 찾기 실패(CONFIGRET {found})"));
+    }
+    match unsafe { CM_Uninstall_DevNode(device, 0) } {
+        CR_SUCCESS => Ok(()),
+        code => Err(format!("남은 어댑터 지우기 실패(CONFIGRET {code})")),
+    }
+}
+
+/// wireguard.dll이 이 GUID로 만드는 장치의 이름.
+fn device_id(guid: &GUID) -> String {
+    let [a, b, c, d, e, f, g, h] = guid.data4;
+    format!(
+        "SWD\\WIREGUARD\\{{{:08X}-{:04X}-{:04X}-{a:02X}{b:02X}-{c:02X}{d:02X}{e:02X}{f:02X}{g:02X}{h:02X}}}",
+        guid.data1, guid.data2, guid.data3
+    )
+}
+
 impl Adapter {
     pub fn create(name: &str, guid: &GUID) -> Result<Self, String> {
         let library = library()?;
+        remove_leftover(guid)?;
         let handle =
             unsafe { (library.create_adapter)(wide(name).as_ptr(), wide(name).as_ptr(), guid) };
         if handle.is_null() {
@@ -318,6 +364,18 @@ fn peer_handshake_done(bytes: &[u8], public_key: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_id_matches_what_windows_registers() {
+        // 가상 머신의 설치 기록(setupapi.dev.log)에 남은 이름
+        let guid = GUID::from_u128(0x189dd6bb_52a1_4bd9_b013_efa1e822bab4);
+        assert_eq!(
+            device_id(&guid),
+            r"SWD\WIREGUARD\{189DD6BB-52A1-4BD9-B013-EFA1E822BAB4}"
+        );
+        // 남은 것이 없으면 아무것도 하지 않는다.
+        assert_eq!(remove_leftover(&GUID::from_u128(1)), Ok(()));
+    }
 
     /// wireguard.h의 ALIGNED(8) 구조체와 같은 배치인지. 어긋나면 드라이버가 설정을 잘못 읽는다.
     #[test]
