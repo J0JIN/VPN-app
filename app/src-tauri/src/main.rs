@@ -310,22 +310,14 @@ impl Worker {
                 }
                 (same, Some(Lost::Unanswered))
             }
-            // 다시 조회한 것이 해제하는 중이거나 응답 없음이면 그 화면만 보인다.
-            // 해제의 실패는 꺼짐에서도 알리지 않는다(이미 해제돼 있어서 거부된 것이면 바라던 결과다).
+            // 실패는 알리는 것이 기본이다. 화면이 조용히 돌아가지 않는다(명세 15.4절). 알리지 않는 경우만 적는다.
             _ => (
-                matches!(
+                !matches!(
                     (&self.observed, sent),
-                    (_, Sent::Start)
-                        | (
-                            Some(
-                                Observed::Active(_)
-                                    | Observed::OffBlocked(..)
-                                    | Observed::Exposed
-                                    | Observed::Unconfigured { .. }
-                            ),
-                            _
-                        )
-                        | (Some(Observed::Off), Sent::Connect)
+                    // 다시 조회한 것이 해제하는 중이거나 응답 없음이면 그 화면만 보인다.
+                    (None | Some(Observed::Pending | Observed::Unreachable(_)), Sent::Connect | Sent::Disconnect)
+                        // 이미 해제돼 있어서 거부된 해제는 바라던 결과다.
+                        | (Some(Observed::Off | Observed::NoConfig { .. }), Sent::Disconnect)
                 ),
                 (refused == Refused::Unreachable).then_some(Lost::Unsent),
             ),
