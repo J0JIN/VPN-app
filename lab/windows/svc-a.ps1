@@ -48,7 +48,7 @@ Check '2 출구 목록은 이름과 종류만' ($answer -match '"home"' -and $an
 Move-Item $ServiceConfig "$ServiceConfig.away"
 $answer = Invoke-Agent user (Request '{"command":"status"}')
 Move-Item "$ServiceConfig.away" $ServiceConfig
-Check '2 설정 파일 없음을 따로 알림' ($answer -match '"kind":"no_config"')
+Check '2 설정 파일 없음을 따로 알리고, 막혀 있지 않음도 알림' ($answer -match '"kind":"no_config"' -and $answer -match '"killswitch_active":false' -and $answer -match '"connection_process":false')
 $answer = Invoke-Agent user (Request '{"command":"status","config":"C:\\x.json"}')
 Check '2 모르는 필드는 거부' ($answer -match '"ok":false')
 $answer = Invoke-Agent user (Connect-Text 'nowhere')
@@ -156,11 +156,55 @@ Start-Sleep 1
 $answer = Invoke-Agent user (Disconnect-Text BLOCKED)
 Check '6 끝난 뒤 해제' ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0)
 
-'== 7. 연결을 시작하자마자 취소'
+'== 7. 막힌 채 설정이나 권한이 잘못돼도 풀 수 있음'
+function Connect-Home([string]$Name) {
+    $answer = Invoke-Agent user (Connect-Text home)
+    Wait-PipeState CONNECTED
+    Check "7 ${Name}: 연결됨(시험이 유효함)" ($answer -match '"ok":true' -and $seen[$seen.Count - 1] -eq 'CONNECTED/True') $answer
+}
+function Stop-Home([string]$Name) { # 연결 프로세스만 죽여 차단만 남긴다
+    Stop-Process -Id (Get-ConnectProcess)[0].ProcessId -Force
+    Start-Sleep 1
+    Check "7 ${Name}: 차단만 남음(시험이 유효함)" ((Get-OwnFilterCount) -gt 0 -and -not (Get-ConnectProcess))
+}
+Connect-Home '권한'
+Stop-Home '권한'
+Set-Loose
+$answer = Invoke-Agent user (Disconnect-Text CONNECTED)
+Check '7 권한: 본 상태와 다르면 해제하지 않음' ($answer -match '"kind":"state_changed"' -and (Get-OwnFilterCount) -gt 0)
+$answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+Check '7 권한: 차단은 풀리고 상태 파일은 남음' ($answer -match '상태 파일은 남김' -and (Get-OwnFilterCount) -eq 0 -and (Test-Path "$Data\state\state.json")) $answer
+Remove-Item $loose
+# 서비스가 소유권을 쥔 채 남으면 여기부터 모두 실패한다
+Connect-Home '권한 뒤'
+Stop-Home '권한 뒤'
+$answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+Check '7 권한 뒤: 다시 막혀도 해제됨' ($answer -match '"ok":true' -and $answer -match '"seen_checked":true' -and (Get-OwnFilterCount) -eq 0) $answer
+foreach ($case in @{ name = '설정 없음'; kind = 'no_config' }, @{ name = '설정 깨짐'; kind = 'bad_config' }) {
+    foreach ($alive in $true, $false) {
+        $name = "$($case.name), 연결 프로세스 $(if ($alive) { '있음' } else { '없음' })"
+        Connect-Home $name
+        if (-not $alive) { Stop-Home $name }
+        Move-Item $ServiceConfig "$ServiceConfig.away"
+        if ($case.kind -eq 'bad_config') { [IO.File]::WriteAllText($ServiceConfig, '{') }
+        $answer = Invoke-Agent user (Request '{"command":"status"}')
+        Check "7 ${name}: 막혀 있는지 알림" ($answer -match "`"kind`":`"$($case.kind)`"" -and $answer -match '"killswitch_active":true' -and $answer -match "`"connection_process`":$("$alive".ToLower())") $answer
+        $answer = Invoke-Agent user (Connect-Text home)
+        Check "7 ${name}: 연결은 거부하고 차단은 그대로" ($answer -match "`"kind`":`"$($case.kind)`"" -and (Get-OwnFilterCount) -gt 0)
+        $answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+        Check "7 ${name}: 해제됨" ($answer -match '"ok":true' -and $answer -match '"seen_checked":false' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess)) $answer
+        Move-Item "$ServiceConfig.away" $ServiceConfig -Force
+        $state = (Get-PipeStatus).status
+        $answer = Invoke-Agent user (Disconnect-Text $state.state)
+        Check "7 ${name}: 설정을 되돌린 뒤 한 번 더 해제하면 정리됨" ($answer -match '"ok":true' -and (Get-PipeStatus).status.state -eq 'DISCONNECTED') "$($state.state)/$($state.killswitch_active)"
+    }
+}
+
+'== 8. 연결을 시작하자마자 취소'
 function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까지 차단이 이어지는지
     $answer = Invoke-Agent user (Connect-Text $Exit)
     $state = (Get-PipeStatus).status
-    Check "7 ${Name}: CONNECTING이고 차단됨(시험이 유효함)" ($answer -match '"ok":true' -and $state.state -eq 'CONNECTING' -and $state.killswitch_active) $state.state
+    Check "8 ${Name}: CONNECTING이고 차단됨(시험이 유효함)" ($answer -match '"ok":true' -and $state.state -eq 'CONNECTING' -and $state.killswitch_active) $state.state
     $script:cancelled = (Get-ConnectProcess)[0]
     $filters = Get-OwnFilterCount
     Send-Agent user "`$w = [Diagnostics.Stopwatch]::StartNew(); $(Disconnect-Text CONNECTING); `$w.Elapsed.TotalSeconds"
@@ -174,9 +218,9 @@ function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까�
         if ((Get-PipeStatus).pending.command -eq 'disconnect') { $pending++ }
     }
     $answer = Receive-Agent user
-    Check "7 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
+    Check "8 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
     "    연결 프로세스가 사는 동안의 필터 수: $($counts -join ' ') (시작 $filters), 해제 중으로 답한 횟수 $pending"
-    Check "7 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" ($counts.Count -gt 0 -and @($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
+    Check "8 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" ($counts.Count -gt 0 -and @($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
 }
 $mixed = [IO.File]::ReadAllText($ServiceConfig) | ConvertFrom-Json
 $mixed.exits.seoul.public_key = [Convert]::ToBase64String([byte[]](1..32))
@@ -188,10 +232,10 @@ Test-Cancel '집' home
 Send-Request udp-on
 Send-Request relay-on
 
-'== 8. 연결한 채 재부팅'
+'== 9. 연결한 채 재부팅'
 $answer = Invoke-Agent user (Connect-Text home)
 Wait-PipeState CONNECTED
-Check '8 재부팅 전 CONNECTED' ($seen[$seen.Count - 1] -eq 'CONNECTED/True')
+Check '9 재부팅 전 CONNECTED' ($seen[$seen.Count - 1] -eq 'CONNECTED/True')
 Stop-Agent user
 Stop-Agent other
 "합계: 실패 $failed. 재부팅"
