@@ -38,6 +38,10 @@ Stop-Process -Id $holder.Id -Force
 $killed = [Diagnostics.Stopwatch]::StartNew()
 while ((Get-OwnFilterCount) -ne $FiltersHomeBlocked -and $killed.Elapsed.TotalSeconds -lt 10) {}
 "  허용이 사라지기까지 $([int]$killed.Elapsed.TotalMilliseconds)ms 안"
+$adapterLimit = 5   # 다시 연결할 때 앞 어댑터를 기다리는 제한(tunnel.rs의 remove_leftover)과 같은 값. 넘으면 다시 연결이 BLOCKED로 끝날 수 있다
+while (($left = Get-Adapters) -and $killed.Elapsed.TotalSeconds -lt $adapterLimit) { Start-Sleep -Milliseconds 50 }
+$booted = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds
+Check "1 강제 종료 뒤 ${adapterLimit}초 안에 어댑터가 사라짐" ($left -eq 0) "$([math]::Round($killed.Elapsed.TotalSeconds, 2))초, 부팅 뒤 ${booted}초"
 Start-Sleep 2
 Stop-Flood '1'
 Check-Dead '1'
