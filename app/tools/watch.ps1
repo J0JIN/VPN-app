@@ -1,0 +1,56 @@
+﻿# 실제 서비스에 붙은 창의 값을 시각과 함께 찍고 버튼을 누른다. node가 없는 PC(가상 머신)용이고 손 검증에만 쓴다.
+# press.mjs처럼 WebView2의 디버그 포트로 붙는다. 통과와 실패를 판정하지 않는다. 찍힌 흐름을 사람이 읽는다.
+# "자세히" 안의 글(주소가 들어갈 수 있다)은 찍지 않는다.
+#
+# 앱은 로그인한 사용자의 세션에서 이 환경 변수와 함께 띄운다:
+#   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333
+# 그 뒤:
+#   watch.ps1 -Seconds 30                 화면이 바뀔 때마다 한 줄
+#   watch.ps1 -Press '집으로 연결' -Seconds 90    버튼을 누르고 본다(aria-label이 있으면 그것, 없으면 글이 같은 버튼)
+param([int]$Seconds = 30, [string]$Press, [int]$Port = 9333, [int]$StepMilliseconds = 250)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+
+# 괄호: PowerShell 5.1의 Invoke-RestMethod는 배열을 풀지 않고 넘겨 Where-Object가 통째로 걸러 낸다.
+$page = (Invoke-RestMethod "http://127.0.0.1:$Port/json") | Where-Object type -eq 'page' | Select-Object -First 1
+$socket = New-Object Net.WebSockets.ClientWebSocket
+$none = [Threading.CancellationToken]::None
+$socket.ConnectAsync([Uri]$page.webSocketDebuggerUrl, $none).Wait()
+$asked = 0
+
+function Invoke-Page([string]$Expression) {
+    $script:asked++
+    $request = @{ id = $script:asked; method = 'Runtime.evaluate'; params = @{ expression = $Expression; returnByValue = $true } } | ConvertTo-Json -Depth 4 -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($request)
+    $socket.SendAsync((New-Object ArraySegment[byte] (, $bytes)), 'Text', $true, $none).Wait()
+    $buffer = New-Object byte[] 65536
+    do {
+        $message = New-Object IO.MemoryStream
+        do {
+            $received = $socket.ReceiveAsync((New-Object ArraySegment[byte] (, $buffer)), $none).Result
+            $message.Write($buffer, 0, $received.Count)
+        } until ($received.EndOfMessage)
+        $answer = [Text.Encoding]::UTF8.GetString($message.ToArray()) | ConvertFrom-Json
+    } until ($answer.id -eq $script:asked)
+    $answer.result.result.value
+}
+
+$state = @'
+(() => { const text = s => document.querySelector(s)?.textContent ?? ''; return text('h1') + ' | ' + text('.net') + ' | ' + [...document.querySelectorAll('button.btn')].map(b => b.textContent + (b.getAttribute('aria-disabled') ? '(막힘)' : '') + (b.getAttribute('aria-busy') ? '(진행)' : '')).join(', ') + (document.querySelector('[role=dialog]') ? ' | 확인 창: ' + text('[role=dialog] h2, [role=dialog] b').slice(0, 30) + ' / ' + text('[role=dialog] p').slice(0, 40) : '') + (document.querySelector('[role=alert]') ? ' | 실패 상자: ' + (() => { const box = document.querySelector('[role=alert]').cloneNode(true); box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent; })() : ''); })()
+'@
+
+function Write-Line([string]$Text) { "$(Get-Date -Format 'HH:mm:ss.fff')  $Text" }
+
+if ($Press) {
+    $label = $Press | ConvertTo-Json
+    $found = Invoke-Page "(() => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === $label); if (!b) return 'not found'; if (b.getAttribute('aria-disabled')) return 'disabled'; b.click(); return 'clicked'; })()"
+    Write-Line ">> 누름 `"$Press`": $found"
+}
+$last = $null
+$end = (Get-Date).AddSeconds($Seconds)
+while ((Get-Date) -lt $end) {
+    $now = Invoke-Page $state
+    if ($now -ne $last) { Write-Line $now }
+    $last = $now
+    Start-Sleep -Milliseconds $StepMilliseconds
+}
