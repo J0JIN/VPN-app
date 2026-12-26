@@ -1,0 +1,13 @@
+{
+  "name": "homevpn-app",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "tsc",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "7.1.2"
+  }
+}

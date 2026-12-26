@@ -1,0 +1,1913 @@
+//! 서비스가 알린 것과 앱이 기억하는 것을 화면 값으로 바꾼다.
+//! 화면에 나오는 문구와 "막힘" 판정은 이 파일에만 둔다. 화면 쪽(ui/main.ts)은 받은 값을 그리기만 한다.
+
+use serde::Serialize;
+
+use crate::memory::{Failure, FailureKind, Memory};
+use crate::service::{Active, ActiveState, Kind, Path};
+
+/// 서비스가 답하지 않을 때의 네 모습.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// 멈춤인지 응답 없음인지 아직 판정하지 않았다.
+    Checking,
+    Stopped,
+    NotInstalled,
+    Hung,
+}
+
+/// 꺼짐에서 읽은 설정 파일의 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Config {
+    Listed,
+    Missing,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observed {
+    NoConfig {
+        unreadable: Option<String>,
+    },
+    Off,
+    /// 서비스는 꺼짐이라고 하는데 차단이 남아 있다(상태 파일만 지워진 경우). 서비스는 출구를 모른다.
+    OffBlocked(Config),
+    Active(Active),
+    Pending,
+    Unreachable(Reach),
+}
+
+// 연결 중의 문구. 연결 중에 터널로 트래픽이 나가는 것이 실측돼 바뀔 예정이다(사용자 결정 대기).
+// 바뀌면 이 둘과 CONNECTING_BLOCKS만 고친다.
+const CONNECTING_BAND: &str = "인터넷 막힘 · 확인이 끝나면 열립니다";
+/// 연결 중을 "인터넷이 막힌 상태"로 셀지.
+const CONNECTING_BLOCKS: bool = true;
+
+// 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
+const LATE_MARGIN_SECONDS: u64 = 15;
+/// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값.
+const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 45;
+/// Windows 방화벽 알림 안내 둘. 서비스로 연결할 때 그 알림이 뜨는지 확인되지 않았다. 뜨지 않으면 끈다.
+const SHOW_FIREWALL_NOTES: bool = true;
+/// 취소·해제를 누르면 서비스가 알리기 전에도 곧바로 "하는 중"을 보일지(누른 뒤 "보호 중", "막힘"을 말하지 않게).
+/// 끄면 연결 계열처럼 누른 버튼의 진행 표시만 한다. 정해지는 중이다(명세 15.4절).
+const RELEASE_SHOWS_LEAVING_AT_ONCE: bool = true;
+
+const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니다";
+const BLOCKED_BAND: &str = "인터넷 막힘 · 아래에서 풀 방법을 고르세요";
+const WAITING: &str = "서비스의 답을 기다리는 중…";
+const MISSING: &str = "서비스가 알려 주지 않음";
+const NO_PROTECTION_BAND: &str = "인터넷 사용 가능 · 보호 없음";
+const LEAKING_BAND: &str = "일부 인터넷이 보호 없이 나갈 수 있음";
+const RELEASE_HINT: &str = "해제하면 VPN 없이 지금 회선 그대로 나갑니다.";
+const SERVICE_SAID: &str = "서비스가 알린 내용: ";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+}
+
+fn plain(text: impl Into<String>) -> Span {
+    Span {
+        text: text.into(),
+        bold: false,
+    }
+}
+
+fn bold(text: impl Into<String>) -> Span {
+    Span {
+        text: text.into(),
+        bold: true,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Action {
+    pub label: String,
+    /// 화면 쪽이 아는 이름: connect, disconnect, reconnect, recheck, start, dismissNote(서비스나 기억을 바꿈),
+    /// askRelease, askCancel, openPicker, openDetail, closeSheet(화면 안에서만).
+    pub act: &'static str,
+    pub argument: Option<String>,
+    /// 화면 글자가 같은 버튼을 가르는 접근성 이름.
+    pub name: Option<String>,
+    /// "pri"(주 버튼), "txt"(글자 버튼), ""(보통).
+    pub kind: &'static str,
+    pub disabled: bool,
+    /// 겹친 창이 열릴 때 처음 초점을 받는다.
+    pub focus: bool,
+}
+
+fn action(label: &str, act: &'static str, kind: &'static str) -> Action {
+    Action {
+        label: label.into(),
+        act,
+        kind,
+        ..Action::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Notice {
+    pub title: Option<String>,
+    pub text: String,
+    /// "자세히" 안에 접는 글.
+    pub detail: Option<String>,
+    pub action: Option<Action>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Row {
+    pub label: String,
+    pub value: String,
+    pub muted: bool,
+}
+
+fn row(label: &str, value: impl Into<String>) -> Row {
+    Row {
+        label: label.into(),
+        value: value.into(),
+        muted: false,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Card {
+    pub icon: &'static str,
+    pub name: String,
+    pub description: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Cards {
+    pub title: String,
+    pub items: Vec<Card>,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExitRow {
+    pub icon: &'static str,
+    pub title: String,
+    pub description: String,
+    pub pick: Option<Action>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Sheet {
+    pub label: String,
+    pub title: String,
+    pub text: Vec<Span>,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Sheets {
+    pub pick: Option<Sheet>,
+    pub release: Option<Sheet>,
+    pub cancel: Option<Sheet>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Node {
+    pub icon: &'static str,
+    pub label: String,
+    pub note: &'static str,
+    pub exit: bool,
+    pub via: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Link {
+    /// "ok", "try", "cut", "idle".
+    pub kind: &'static str,
+    pub mark: &'static str,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Route {
+    pub label: String,
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Section {
+    pub title: String,
+    pub rows: Vec<Row>,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Detail {
+    pub route: Option<Route>,
+    /// 출구를 몰라 경로 그림을 그리지 못할 때 그 자리에 두는 한 줄.
+    pub route_note: Option<&'static str>,
+    pub caption: Option<String>,
+    pub sections: Vec<Section>,
+}
+
+/// 누른 뒤 상태가 바뀌기 전. 화면 쪽은 그 버튼에 진행 표시를 하고 다른 버튼을 막는다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BusyView {
+    pub act: String,
+    pub argument: Option<String>,
+    /// 1초가 지나도 바뀌지 않아 "기다리는 중" 한 줄을 보인다.
+    pub waiting: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Labels {
+    pub settings: &'static str,
+    pub detail: &'static str,
+    pub back: &'static str,
+    pub more: &'static str,
+    /// 누른 뒤 1초가 지나도 서비스의 답이 없을 때 버튼 아래에 두는 글.
+    pub waiting: &'static str,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct View {
+    /// 이 값이 바뀌면 화면 쪽이 열려 있던 확인 창과 안내 창을 닫는다.
+    pub key: String,
+    pub tone: &'static str,
+    pub icon: &'static str,
+    pub title: String,
+    pub sub: Vec<Span>,
+    pub sub_detail: Option<String>,
+    pub band: String,
+    pub band_icon: &'static str,
+    /// 메인이 아닌 화면의 상태 띠에 쓰는 짧은 말.
+    pub band_short: String,
+    pub firewall: Option<Notice>,
+    pub failure: Option<Notice>,
+    pub todo: Option<Notice>,
+    pub rows: Vec<Row>,
+    pub note: Option<String>,
+    pub detail_link: Option<Action>,
+    pub cards: Option<Cards>,
+    pub exit_row: Option<ExitRow>,
+    pub actions: Vec<Action>,
+    pub hint: Option<String>,
+    pub busy: Option<BusyView>,
+    pub sheets: Sheets,
+    pub detail: Detail,
+    pub settings: Vec<Section>,
+    pub labels: Labels,
+}
+
+/// 출구를 부르는 말(명세 15.1절). 문장에는 설정의 이름을 넣지 않고 종류로 정한 이름을 쓴다.
+/// "서울"은 이 배포의 클라우드 출구가 서울 리전이라 쓰는 이름이다.
+struct Words {
+    name: String,
+    full: String,
+    description: String,
+    icon: &'static str,
+    node: String,
+    /// "(으)로".
+    toward: &'static str,
+    /// "이/가".
+    subject: &'static str,
+    home: bool,
+}
+
+/// 설정에 있는 출구의 말. 같은 종류가 둘 이상이면 보조 글 자리에 설정의 이름을 보여 가른다.
+fn known_words(memory: &Memory, configured: &str) -> Words {
+    // 연결된 동안 설정에서 그 출구가 빠진 경우다. 종류를 지어내지 않고 설정의 이름을 보조 글에 둔다.
+    let Some(kind) = memory.kind(configured) else {
+        return Words {
+            name: "출구".into(),
+            full: "출구".into(),
+            description: configured.into(),
+            icon: "server",
+            node: "출구".into(),
+            toward: "로",
+            subject: "가",
+            home: false,
+        };
+    };
+    let same_kind = memory
+        .exits
+        .iter()
+        .filter(|known| known.kind == kind)
+        .count();
+    let mut words = words(kind);
+    if same_kind > 1 {
+        words.description = configured.into();
+    }
+    words
+}
+
+fn words(kind: Kind) -> Words {
+    match kind {
+        Kind::Home => Words {
+            name: "집".into(),
+            full: "우리 집".into(),
+            description: "우리 집 인터넷 회선".into(),
+            icon: "home",
+            node: "집 PC".into(),
+            toward: "으로",
+            subject: "이",
+            home: true,
+        },
+        Kind::Cloud => Words {
+            name: "서울".into(),
+            full: "서울 서버".into(),
+            description: "AWS 서울 서버".into(),
+            icon: "server",
+            node: "서울 서버".into(),
+            toward: "로",
+            subject: "가",
+            home: false,
+        },
+    }
+}
+
+enum Screen<'a> {
+    NoConfig(Option<&'a str>),
+    Off,
+    OffBlocked(Config),
+    Connecting(&'a Active),
+    On(&'a Active),
+    Recovering(&'a Active),
+    /// 차단됨인데 서비스가 스스로 복구를 기다리는 구간(명세 15.9절).
+    Rechecking(&'a Active),
+    Blocked(&'a Active),
+    Unprotected(&'a Active),
+    Leaving,
+    Unknown(Reach),
+}
+
+impl<'a> Screen<'a> {
+    /// 기억까지 본 화면. 해제를 보낸 뒤에는 서비스가 아직 앞의 상태를 알려도 "하는 중"이다.
+    fn of(observed: &'a Observed, memory: &Memory) -> Self {
+        let released = memory.busy.as_ref().is_some_and(|busy| busy.release);
+        match observed {
+            Observed::Active(_) | Observed::OffBlocked(_)
+                if released && RELEASE_SHOWS_LEAVING_AT_ONCE =>
+            {
+                Screen::Leaving
+            }
+            _ => Screen::raw(observed),
+        }
+    }
+
+    /// 판정 순서: 응답 없음, 꺼짐, 차단표 없음(보호되지 않음), 그다음이 서비스가 말한 상태다.
+    fn raw(observed: &'a Observed) -> Self {
+        match observed {
+            Observed::NoConfig { unreadable } => Screen::NoConfig(unreadable.as_deref()),
+            Observed::Off => Screen::Off,
+            Observed::OffBlocked(config) => Screen::OffBlocked(*config),
+            Observed::Pending => Screen::Leaving,
+            Observed::Unreachable(reach) => Screen::Unknown(*reach),
+            Observed::Active(active) if !active.killswitch_active => Screen::Unprotected(active),
+            Observed::Active(active) => match active.state {
+                ActiveState::Connecting => Screen::Connecting(active),
+                ActiveState::Connected => Screen::On(active),
+                ActiveState::Recovering => Screen::Recovering(active),
+                ActiveState::Blocked if active.awaiting_recovery => Screen::Rechecking(active),
+                ActiveState::Blocked => Screen::Blocked(active),
+            },
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Screen::NoConfig(_) => "noconfig",
+            Screen::Off => "off",
+            Screen::OffBlocked(_) => "offblocked",
+            Screen::Rechecking(_) => "rechecking",
+            Screen::Connecting(_) => "connecting",
+            Screen::On(_) => "on",
+            Screen::Recovering(_) => "recovering",
+            Screen::Blocked(_) => "blocked",
+            Screen::Unprotected(_) => "unprotected",
+            Screen::Leaving => "leaving",
+            Screen::Unknown(Reach::Checking) => "unknown-checking",
+            Screen::Unknown(Reach::Stopped) => "unknown-stopped",
+            Screen::Unknown(Reach::NotInstalled) => "unknown-notinstalled",
+            Screen::Unknown(Reach::Hung) => "unknown-hung",
+        }
+    }
+
+    fn active(&self) -> Option<&'a Active> {
+        match self {
+            Screen::Connecting(active)
+            | Screen::On(active)
+            | Screen::Recovering(active)
+            | Screen::Rechecking(active)
+            | Screen::Blocked(active)
+            | Screen::Unprotected(active) => Some(active),
+            _ => None,
+        }
+    }
+
+    /// 인터넷이 실제로 막혀 있는 상태. "막힘"을 말하는 모든 문구가 이것만 본다.
+    fn net_blocked(&self) -> bool {
+        match self {
+            Screen::Connecting(_) => CONNECTING_BLOCKS,
+            Screen::Recovering(_)
+            | Screen::Rechecking(_)
+            | Screen::Blocked(_)
+            | Screen::OffBlocked(_) => true,
+            _ => false,
+        }
+    }
+
+    fn trying(&self) -> bool {
+        matches!(
+            self,
+            Screen::Connecting(_) | Screen::Recovering(_) | Screen::Rechecking(_)
+        )
+    }
+
+    /// 출구 바꾸기는 연결됐거나 막혀 있을 때만 둔다.
+    fn can_pick(&self) -> bool {
+        matches!(
+            self,
+            Screen::Connecting(_)
+                | Screen::On(_)
+                | Screen::Recovering(_)
+                | Screen::Rechecking(_)
+                | Screen::Blocked(_)
+        )
+    }
+}
+
+/// 서비스가 알린 것이 달라지는 단위(명세 15.8절): 상태, 차단표 유무, 출구, 해제의 시작, 응답 없음.
+/// 경로만 바뀐 것, 마지막 확인 시각, 쓴 양은 넣지 않는다.
+pub fn key(observed: &Observed) -> String {
+    screen_key(&Screen::raw(observed))
+}
+
+fn screen_key(screen: &Screen) -> String {
+    match screen.active() {
+        Some(active) => format!("{}/{}", screen.name(), active.exit),
+        None => screen.name().into(),
+    }
+}
+
+pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
+    let screen = Screen::of(observed, memory);
+    let exit_name = screen
+        .active()
+        .map(|active| active.exit.as_str())
+        .or(memory.last_exit.as_deref())
+        // 꺼짐인데 막혀 있을 때는 서비스가 출구를 모른다. 전에 본 출구를 지금의 출구처럼 보이지 않는다.
+        .filter(|_| !matches!(screen, Screen::OffBlocked(_)));
+    let exit = exit_name.map(|name| known_words(memory, name));
+    let failure = memory
+        .failure
+        .as_ref()
+        .map(|failure| failure_notice(failure, &screen));
+
+    let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
+    view.key = screen_key(&screen);
+    if !SHOW_FIREWALL_NOTES {
+        view.firewall = None;
+    }
+    view.busy = memory
+        .busy
+        .as_ref()
+        .filter(|_| !matches!(screen, Screen::Leaving))
+        .map(|busy| BusyView {
+            act: busy.act.clone(),
+            argument: busy.argument.clone(),
+            waiting: now.saturating_sub(busy.since) >= 1,
+        });
+    view.band_short = match screen {
+        Screen::Unprotected(_) => "보호 없이 나갈 수 있음".into(),
+        _ => view.band.split(" · ").next().unwrap_or_default().into(),
+    };
+    // 출구가 하나뿐이면 바꿀 곳이 없어 바꾸기를 두지 않는다.
+    let can_pick = screen.can_pick() && memory.exits.len() > 1;
+    view.exit_row = exit_row(&screen, exit.as_ref(), can_pick);
+    if failure.is_some() && !matches!(screen, Screen::Leaving) {
+        // 실패 상자가 뜬 동안 그 화면의 다른 안내는 접는다. 끝나지 않는 해제의 손 복구 안내는 남긴다.
+        view.todo = None;
+        if let Some(cards) = &mut view.cards {
+            cards.caption = None;
+        }
+    }
+    view.failure = failure;
+    if let Some(busy) = &view.busy {
+        // 누른 버튼만 진행으로 두고 다른 버튼을 막는다. 해제 계열은 막지 않는다(막힌 사람이 풀 수 있어야 한다).
+        let (act, argument) = (busy.act.clone(), busy.argument.clone());
+        for action in buttons(&mut view) {
+            let pressed = action.act == act && action.argument == argument;
+            let releases = matches!(action.act, "disconnect" | "askRelease" | "askCancel");
+            action.disabled = !pressed && !releases;
+        }
+    } else if memory.starting_elsewhere {
+        let mut waiting = false;
+        for action in buttons(&mut view).filter(|action| action.act == "connect") {
+            action.disabled = true;
+            waiting = true;
+        }
+        // 막을 연결 버튼이 없는 화면의 안내는 덮지 않는다.
+        if waiting {
+            view.hint = Some(WAITING.into());
+        }
+    }
+    view.sheets = sheets(&screen, memory.from_off, can_pick);
+    view.detail = detail(&screen, exit.as_ref(), now);
+    view.settings = settings();
+    view.labels = Labels {
+        settings: "설정",
+        detail: "연결 상세",
+        back: "뒤로",
+        more: "자세히",
+        waiting: WAITING,
+    };
+    view
+}
+
+/// 메인 화면의 버튼 전부(겹친 창의 버튼은 빼고).
+fn buttons(view: &mut View) -> impl Iterator<Item = &mut Action> {
+    let cards = view.cards.iter_mut().flat_map(|cards| &mut cards.items);
+    let pick = view.exit_row.iter_mut().filter_map(|row| row.pick.as_mut());
+    let firewall = view
+        .firewall
+        .iter_mut()
+        .filter_map(|note| note.action.as_mut());
+    view.actions
+        .iter_mut()
+        .chain(cards.map(|card| &mut card.action))
+        .chain(pick)
+        .chain(firewall)
+        .chain(view.detail_link.iter_mut())
+}
+
+fn main(
+    screen: &Screen,
+    exit: Option<&Words>,
+    exit_name: Option<&str>,
+    memory: &Memory,
+    now: u64,
+) -> View {
+    let full = exit.map(|exit| exit.full.as_str()).unwrap_or_default();
+    let toward = exit.map(|exit| exit.toward).unwrap_or_default();
+    let other_exits = if memory.exits.len() == 1 {
+        ""
+    } else {
+        " 다른 출구로 넘어가지 않습니다."
+    };
+    let exit_argument = exit_name.map(String::from);
+    let release = action("보호 없이 인터넷 쓰기…", "askRelease", "txt");
+    match screen {
+        Screen::NoConfig(unreadable) => View {
+            tone: "off",
+            icon: "ask",
+            title: match unreadable {
+                Some(_) => "설정 파일을 읽지 못했습니다".into(),
+                None => "설정 파일이 없습니다".into(),
+            },
+            sub: vec![plain(match unreadable {
+                Some(_) => "설정 파일에 잘못된 곳이 있습니다. 사용 설명서의 설치 절차에 맞게 고친 뒤 \"다시 확인\"을 누르세요. VPN은 꺼져 있습니다.",
+                None => "HomeVPN을 쓰려면 출구와 키가 적힌 설정 파일이 필요합니다. 사용 설명서의 설치 절차를 따라 만든 뒤 \"다시 확인\"을 누르세요. VPN은 꺼져 있습니다.",
+            })],
+            // 출구가 하나도 없는 설정은 서비스의 문장 없이 이 화면이 된다.
+            sub_detail: unreadable
+                .filter(|sentence| !sentence.is_empty())
+                .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
+            band: NO_PROTECTION_BAND.into(),
+            band_icon: "wifi",
+            actions: vec![action("다시 확인", "recheck", "pri")],
+            ..View::default()
+        },
+        Screen::Off | Screen::OffBlocked(_) => {
+            let blocked = matches!(screen, Screen::OffBlocked(_));
+            // 막혀 있는데 설정이 없거나 깨져 출구 칸을 그릴 수 없다(명세 15.10절).
+            let no_config = match screen {
+                Screen::OffBlocked(Config::Missing) => Some("설정 파일이 없습니다"),
+                Screen::OffBlocked(Config::Unreadable) => Some("설정 파일을 읽지 못했습니다"),
+                _ => None,
+            };
+            let single = memory.exits.len() == 1;
+            // 같은 종류의 출구가 둘 이상인 설정은 다루지 않는다. 종류의 첫 출구로 조용히 연결하지 않는다.
+            let unsupported = [Kind::Home, Kind::Cloud].into_iter().any(|kind| {
+                memory.exits.iter().filter(|known| known.kind == kind).count() > 1
+            });
+            View {
+            tone: if blocked { "warn" } else { "off" },
+            icon: if blocked { "stop" } else { "off" },
+            title: if blocked { "인터넷이 막혀 있습니다" } else { "VPN이 꺼져 있습니다" }.into(),
+            sub: vec![if blocked {
+                bold("VPN은 꺼져 있는데 차단이 남아 있습니다.")
+            } else {
+                plain("지금 쓰는 회선 그대로 인터넷에 나갑니다.")
+            }],
+            band: if blocked { BLOCKED_BAND } else { NO_PROTECTION_BAND }.into(),
+            band_icon: if blocked { "stop" } else { "wifi" },
+            actions: match (blocked, no_config) {
+                (true, Some(_)) => vec![action("다시 확인", "recheck", ""), release],
+                (true, None) => vec![release],
+                (false, _) => Vec::new(),
+            },
+            todo: if let Some(title) = no_config {
+                Some(Notice {
+                    title: Some(title.into()),
+                    text: format!(
+                        "연결하려면 설정 파일이 필요합니다. 사용 설명서의 설치 절차를 따라 {} 뒤 \"다시 확인\"을 누르세요. 그 전에 인터넷을 쓰려면 차단을 풀어야 합니다.",
+                        if matches!(screen, Screen::OffBlocked(Config::Missing)) { "만든" } else { "고친" }
+                    ),
+                    ..Notice::default()
+                })
+            } else { unsupported.then(|| Notice {
+                title: Some("이 설정은 앱에서 연결할 수 없습니다".into()),
+                text: "같은 종류의 출구가 둘 이상인 설정은 아직 앱이 다루지 못합니다. 명령줄에서 연결하세요.".into(),
+                ..Notice::default()
+            }) },
+            cards: (!unsupported && no_config.is_none()).then(|| Cards {
+                title: if single { "출구" } else { "출구를 골라 연결" }.into(),
+                items: memory
+                    .exits
+                    .iter()
+                    .map(|known| {
+                        let words = known_words(memory, &known.name);
+                        Card {
+                            icon: words.icon,
+                            action: Action {
+                                argument: Some(known.name.clone()),
+                                name: Some(format!("{}{} 연결", words.name, words.toward)),
+                                ..action("연결", "connect", "pri")
+                            },
+                            name: words.name,
+                            description: words.description,
+                        }
+                    })
+                    .collect(),
+                caption: Some(if blocked {
+                    "연결하면 보호가 이어집니다. 연결하지 않고 인터넷을 쓰려면 차단을 풀어야 합니다."
+                } else if single {
+                    "연결이 끊기면 보호 없이 나가지 않도록 인터넷을 막습니다."
+                } else {
+                    "출구는 직접 바꿀 때만 바뀝니다. 연결이 끊겨도 다른 출구로 넘어가지 않고, 인터넷을 막습니다."
+                }.into()),
+            }),
+            ..View::default()
+            }
+        }
+        Screen::Connecting(_) => {
+            // 차단을 남긴 채 연결만 멈추는 명령이 없다. 꺼짐에서 시작하지 않은 연결의 취소는 보호가 풀린다고 묻는다.
+            let (cancel, hint) = if memory.from_off {
+                (
+                    action("연결 취소", "disconnect", "txt"),
+                    "취소하면 연결 전처럼 VPN 없이 지금 회선 그대로 나갑니다.",
+                )
+            } else {
+                (
+                    action("연결 취소…", "askCancel", "txt"),
+                    "취소하면 차단도 풀립니다. 누르면 한 번 더 묻습니다.",
+                )
+            };
+            View {
+                tone: "info",
+                icon: "spin",
+                title: format!("{full}에 연결하는 중"),
+                sub: vec![plain("연결하고 확인하는 중…")],
+                band: CONNECTING_BAND.into(),
+                band_icon: "stop",
+                firewall: memory.firewall_note.then(|| Notice {
+                    title: Some("Windows 방화벽 알림이 뜰 수 있습니다".into()),
+                    text: "집에 처음 연결할 때 한 번 뜹니다. 이 알림은 허용하지 않아도 연결됩니다.".into(),
+                    ..Notice::default()
+                }),
+                actions: vec![cancel],
+                hint: Some(hint.into()),
+                ..View::default()
+            }
+        }
+        Screen::On(active) => {
+            let home = exit.is_some_and(|exit| exit.home);
+            let relay = active.path == Some(Path::Relay);
+            View {
+                tone: "ok",
+                icon: "check",
+                title: format!("{full}{toward} 연결됨"),
+                sub: match (home, active.path) {
+                    (true, Some(Path::Relay)) => {
+                        vec![bold("중계 연결"), plain(" · 출구는 그대로 집입니다.")]
+                    }
+                    (true, Some(Path::Direct)) => {
+                        vec![bold("직접 연결"), plain(" · 이 PC와 집 PC가 바로 이어져 있습니다.")]
+                    }
+                    (true, None) => vec![plain("연결됨")],
+                    (false, _) => vec![plain(format!("{full}에 바로 이어져 있습니다."))],
+                },
+                band: "인터넷 사용 가능 · 보호 중".into(),
+                band_icon: "check",
+                firewall: memory.firewall_note.then(|| Notice {
+                    title: Some("Windows 방화벽 알림이 떴나요?".into()),
+                    text: "이 알림은 허용하지 않아도 됩니다. 연결은 이미 확인됐습니다.".into(),
+                    action: Some(action("확인", "dismissNote", "")),
+                    ..Notice::default()
+                }),
+                rows: if home && relay {
+                    vec![row("이번 달 중계", MISSING)]
+                } else {
+                    Vec::new()
+                },
+                detail_link: Some(action("연결 상세 보기", "openDetail", "txt")),
+                actions: vec![action("연결 해제", "disconnect", "")],
+                hint: Some(RELEASE_HINT.into()),
+                ..View::default()
+            }
+        }
+        Screen::Recovering(_) => View {
+            tone: "info",
+            icon: "spin",
+            title: "다시 연결하는 중".into(),
+            sub: vec![plain(format!(
+                "회선이 끊기거나 바뀌어 {full}{toward} 다시 잇고 있습니다.{other_exits}"
+            ))],
+            band: RECOVERING_BAND.into(),
+            band_icon: "stop",
+            note: Some("최대 5분 동안 다시 잇습니다. 못 이으면 막은 채로 멈춥니다. 그때 다시 연결하거나 해제할 수 있습니다.".into()),
+            actions: vec![release],
+            ..View::default()
+        },
+        // 아직 복구를 시작하지 않았고 끊긴 것인지도 확정이 아니다. 복구 중의 틀에 다른 글을 쓰고 "다시 연결"을 두지 않는다
+        // (이 구간의 연결은 서비스가 거부한다).
+        Screen::Rechecking(_) => View {
+            tone: "info",
+            icon: "spin",
+            title: "연결을 다시 확인하는 중".into(),
+            sub: vec![plain(format!(
+                "{full}{} 응답하지 않습니다. 회선이 끊긴 것이면 곧 스스로 다시 잇습니다.{other_exits}",
+                exit.map(|exit| exit.subject).unwrap_or_default()
+            ))],
+            band: RECOVERING_BAND.into(),
+            band_icon: "stop",
+            actions: vec![release],
+            ..View::default()
+        },
+        // 터널 응답 없음도 이 화면이다. 서비스가 준 문장을 읽어 원인을 가르지 않는다.
+        Screen::Blocked(active) => View {
+            tone: "warn",
+            icon: "stop",
+            title: "보호를 위해 인터넷을 막았습니다".into(),
+            sub: vec![bold("연결이 확인되지 않습니다.")],
+            band: BLOCKED_BAND.into(),
+            band_icon: "stop",
+            todo: Some(Notice {
+                text: "다시 연결해 보세요.".into(),
+                detail: active
+                    .error
+                    .as_ref()
+                    .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
+                ..Notice::default()
+            }),
+            actions: vec![
+                Action {
+                    argument: exit_argument,
+                    ..action("다시 연결", "connect", "pri")
+                },
+                release,
+            ],
+            ..View::default()
+        },
+        Screen::Unprotected(_) => View {
+            tone: "bad",
+            icon: "warn",
+            title: "보호되지 않고 있습니다".into(),
+            sub: vec![plain("차단 규칙이 사라졌습니다. 인터넷이 VPN 밖으로 나갈 수 있습니다. 다른 프로그램이 방화벽 규칙을 지웠을 수 있습니다.")],
+            band: LEAKING_BAND.into(),
+            band_icon: "warn",
+            todo: Some(Notice {
+                text: "해제한 뒤 다시 연결하면 차단 규칙을 새로 겁니다.".into(),
+                ..Notice::default()
+            }),
+            actions: vec![
+                Action {
+                    argument: exit_argument,
+                    ..action("해제 후 다시 연결", "reconnect", "pri")
+                },
+                action("연결 해제", "disconnect", ""),
+            ],
+            hint: Some("다시 연결도 먼저 해제하므로, 차단을 새로 걸 때까지 잠깐 VPN 없이 나갑니다.".into()),
+            ..View::default()
+        },
+        Screen::Leaving => leaving(exit, memory, now),
+        // 멈춤인지 응답 없음인지 판정하기 전과 앱을 켠 뒤 첫 답을 받기 전. "PC를 다시 시작하세요"가 잠깐 떴다 사라지지 않게 한다.
+        Screen::Unknown(Reach::Checking) => View {
+            tone: "off",
+            icon: "spin",
+            title: "상태를 확인하는 중".into(),
+            sub: vec![plain("HomeVPN 서비스의 응답을 기다리고 있습니다.")],
+            band: "보호 여부 확인 중".into(),
+            band_icon: "ask",
+            ..View::default()
+        },
+        Screen::Unknown(Reach::NotInstalled) => View {
+            tone: "bad",
+            icon: "ask",
+            title: "HomeVPN 서비스가 설치되지 않았습니다".into(),
+            sub: vec![plain("이 앱은 서비스가 있어야 동작합니다. 지금 보호되고 있는지 알 수 없습니다.")],
+            band: "보호 여부 알 수 없음".into(),
+            band_icon: "ask",
+            todo: Some(Notice {
+                text: "사용 설명서의 설치 절차를 따라 서비스를 설치한 뒤 \"다시 확인\"을 누르세요. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.".into(),
+                ..Notice::default()
+            }),
+            actions: vec![action("다시 확인", "recheck", "pri")],
+            ..View::default()
+        },
+        Screen::Unknown(reach) => {
+            let manual = "인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+            let (state, todo, actions) = match reach {
+                Reach::Stopped => (
+                    "멈춰 있습니다",
+                    format!("\"서비스 시작\"으로 켜세요. 켜지지 않으면 PC를 다시 시작하세요. {manual}"),
+                    vec![action("서비스 시작", "start", "pri")],
+                ),
+                _ => (
+                    "응답하지 않습니다",
+                    format!("PC를 다시 시작하세요. {manual}"),
+                    Vec::new(),
+                ),
+            };
+            View {
+                tone: "bad",
+                icon: "ask",
+                title: "상태를 확인할 수 없습니다".into(),
+                sub: vec![plain(format!("HomeVPN 서비스가 {state}. 지금 보호되고 있는지 알 수 없습니다."))],
+                band: "보호 여부 알 수 없음".into(),
+                band_icon: "ask",
+                todo: Some(Notice {
+                    text: todo,
+                    ..Notice::default()
+                }),
+                actions,
+                ..View::default()
+            }
+        }
+    }
+}
+
+/// 취소나 해제를 누른 때부터 이 시간이 지나면 "끝나지 않음"이다.
+pub fn late_seconds(memory: &Memory) -> u64 {
+    memory
+        .connect_timeout_seconds
+        .unwrap_or(UNKNOWN_CONNECT_TIMEOUT_SECONDS)
+        + LATE_MARGIN_SECONDS
+}
+
+/// 취소하거나 해제하는 중. 차단이 이미 풀렸을 수 있으므로 "막힘"이라고 말하지 않는다.
+fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
+    let (cancel, open, since) = memory
+        .leaving
+        .as_ref()
+        .map_or((false, false, now), |leaving| {
+            (leaving.cancel, leaving.open, leaving.since)
+        });
+    // 서울 연결의 취소는 진행 중인 검증이 끝나야 끝난다.
+    let slow = cancel && exit.is_some_and(|exit| !exit.home);
+    let late = now.saturating_sub(since) > late_seconds(memory);
+    let (band, band_icon) = if open {
+        (LEAKING_BAND, "warn")
+    } else if late {
+        ("차단이 풀렸는지 알 수 없음", "ask")
+    } else {
+        ("곧 차단이 풀립니다 · VPN 없이 나가게 됩니다", "spin")
+    };
+    if late {
+        return View {
+            tone: "bad",
+            icon: "ask",
+            title: if cancel {
+                "취소가 끝나지 않았습니다".into()
+            } else {
+                "해제가 끝나지 않았습니다".into()
+            },
+            sub: vec![plain("서비스는 응답하지만 해제를 끝내지 못하고 있습니다.")],
+            band: band.into(),
+            band_icon,
+            todo: Some(Notice {
+                text: "조금 더 기다려도 끝나지 않으면 PC를 다시 시작하세요. 인터넷이 막힌 채면 사용 설명서의 손 복구 절차를 따르세요.".into(),
+                ..Notice::default()
+            }),
+            // 해제하는 중에 다시 보낸 해제는 서비스가 바로 거부한다. 그래서 "다시 해제" 버튼을 두지 않는다.
+            ..View::default()
+        };
+    }
+    View {
+        tone: if open { "bad" } else { "info" },
+        icon: "spin",
+        title: if cancel {
+            "연결을 취소하는 중".into()
+        } else {
+            "해제하는 중".into()
+        },
+        sub: vec![plain(match (slow, memory.connect_timeout_seconds) {
+            (true, Some(seconds)) => {
+                format!("진행 중인 확인이 끝나야 취소됩니다. 최대 {seconds}초 걸립니다.")
+            }
+            (true, None) => "진행 중인 확인이 끝나야 취소됩니다.".into(),
+            (false, _) => "곧 끝납니다.".into(),
+        })],
+        band: band.into(),
+        band_icon,
+        ..View::default()
+    }
+}
+
+fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<ExitRow> {
+    let exit = exit?;
+    match screen {
+        Screen::NoConfig(_) | Screen::Off | Screen::OffBlocked(_) => None,
+        // 마지막으로 본 값이다. 앱을 막 켜서 모르면 exit가 없어 이 줄이 나오지 않는다.
+        Screen::Unknown(_) => Some(ExitRow {
+            icon: exit.icon,
+            title: format!("마지막으로 알려진 출구: {}", exit.name),
+            description: "지금도 그런지는 알 수 없습니다".into(),
+            pick: None,
+        }),
+        _ => Some(ExitRow {
+            icon: exit.icon,
+            title: format!("출구: {}", exit.name),
+            description: exit.description.clone(),
+            pick: can_pick.then(|| action("바꾸기", "openPicker", "")),
+        }),
+    }
+}
+
+fn failure_notice(failure: &Failure, screen: &Screen) -> Notice {
+    let unreached = "서비스가 응답하지 않았습니다.";
+    let (title, text) = match failure.kind {
+        FailureKind::Connect => (
+            "연결을 시작하지 못했습니다",
+            if failure.unreached {
+                format!("{unreached} 연결 명령이 전해졌는지 알 수 없습니다.")
+            } else {
+                "상태는 그대로입니다. 다시 해 보세요.".into()
+            },
+        ),
+        FailureKind::ConnectConfig => (
+            "연결을 시작하지 못했습니다",
+            "상태는 그대로입니다. 설정 파일을 확인한 뒤 다시 해 보세요.".to_string(),
+        ),
+        FailureKind::ConnectNoExit => (
+            "연결을 시작하지 못했습니다",
+            "어느 출구로 연결할지 알 수 없습니다. 상태는 그대로입니다.".to_string(),
+        ),
+        // 본문은 다시 조회한 화면으로 고른다(명세 15.12절).
+        FailureKind::Reconnect => (
+            "다시 연결하지 못했습니다",
+            match screen {
+                Screen::Off => "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요.",
+                Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
+                Screen::OffBlocked(_) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
+                Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
+                _ => "해제가 끝나지 않아 연결을 보내지 않았습니다.",
+            }
+            .to_string(),
+        ),
+        // 둘째 문장은 실패 뒤 다시 조회한 상태로 고른다(명세 15.8절).
+        FailureKind::Release | FailureKind::Cancel => (
+            if failure.kind == FailureKind::Cancel {
+                "취소하지 못했습니다"
+            } else {
+                "해제하지 못했습니다"
+            },
+            match screen {
+                _ if failure.unreached => return Notice {
+                    title: Some(if failure.kind == FailureKind::Cancel { "취소하지 못했습니다" } else { "해제하지 못했습니다" }.into()),
+                    text: format!("{unreached} 해제 명령이 전해졌는지 알 수 없습니다. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."),
+                    ..Notice::default()
+                },
+                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(_) => "인터넷은 계속 막혀 있습니다. 다시 해 보고, 되풀이되면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
+                Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
+                _ => "보호되지 않는 상태 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
+            }
+            .to_string(),
+        ),
+        FailureKind::Busy => (
+            "지금은 할 수 없습니다",
+            "서비스가 다른 일을 하는 중입니다. 잠시 뒤 다시 해 보세요.".to_string(),
+        ),
+        FailureKind::Start => (
+            "서비스를 시작하지 못했습니다",
+            "PC를 다시 시작하세요.".to_string(),
+        ),
+    };
+    Notice {
+        title: Some(title.into()),
+        text,
+        detail: (!failure.detail.is_empty()).then(|| format!("{SERVICE_SAID}{}", failure.detail)),
+        action: None,
+    }
+}
+
+fn sheets(screen: &Screen, from_off: bool, can_pick: bool) -> Sheets {
+    let close = |label: &str| Action {
+        focus: true,
+        ..action(label, "closeSheet", "pri")
+    };
+    let outside = "해제한 때부터 새 연결이 확인될 때까지는 VPN 없이 지금 회선으로 나갑니다.";
+    // 차단을 유지한 채 출구를 바꾸는 명령이 없어, 바꾸기는 상태마다 다른 안내로 잠근다.
+    let pick = can_pick.then(|| {
+        let (title, text) = match screen {
+            Screen::On(_) => (
+                "연결된 동안에는 출구를 바꿀 수 없습니다",
+                vec![
+                    plain("출구를 바꾸려면 먼저 연결을 해제한 뒤 새 출구로 연결해야 합니다. "),
+                    bold(outside),
+                ],
+            ),
+            Screen::Connecting(_) => (
+                "연결하는 중에는 출구를 바꿀 수 없습니다",
+                vec![plain("연결이 끝나거나 취소한 뒤에 바꿀 수 있습니다.")],
+            ),
+            _ => (
+                "출구를 바꾸려면 먼저 해제해야 합니다",
+                vec![
+                    plain("지금은 인터넷을 막고 있습니다. 출구를 바꾸려면 차단을 풀고(해제) 새 출구로 다시 연결해야 합니다. "),
+                    bold(outside),
+                    plain(" 닫은 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 해제하고, 꺼짐 화면에서 새 출구의 \"연결\"을 누르세요."),
+                ],
+            ),
+        };
+        Sheet {
+            label: "출구 바꾸기".into(),
+            title: title.into(),
+            text,
+            actions: vec![close("닫기")],
+        }
+    });
+    let release = match screen {
+        Screen::On(_)
+        | Screen::Recovering(_)
+        | Screen::Rechecking(_)
+        | Screen::Blocked(_)
+        | Screen::OffBlocked(_) => Some(Sheet {
+            label: "해제 확인".into(),
+            title: "보호를 풀고 인터넷을 쓸까요?".into(),
+            text: vec![plain("해제하면 VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나갑니다. 바깥에는 지금 회선의 주소가 보입니다. 다시 보호하려면 직접 연결을 눌러야 합니다.")],
+            actions: vec![
+                action("해제하고 쓰기", "disconnect", ""),
+                close(if matches!(screen, Screen::On(_)) {
+                    "계속 연결"
+                } else {
+                    "계속 막아 두기"
+                }),
+            ],
+        }),
+        _ => None,
+    };
+    let cancel = (matches!(screen, Screen::Connecting(_)) && !from_off).then(|| Sheet {
+        label: "연결 취소 확인".into(),
+        title: "연결을 취소할까요?".into(),
+        text: vec![plain("지금은 취소하면 차단도 함께 풀립니다. VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나가게 됩니다.")],
+        actions: vec![
+            action("취소하고 보호 풀기", "disconnect", ""),
+            close("계속 연결"),
+        ],
+    });
+    Sheets {
+        pick,
+        release,
+        cancel,
+    }
+}
+
+fn detail(screen: &Screen, exit: Option<&Words>, now: u64) -> Detail {
+    let active = screen.active();
+    let on = matches!(screen, Screen::On(_));
+    let home = exit.is_some_and(|exit| exit.home);
+    let relay = home && active.is_some_and(|active| active.path == Some(Path::Relay));
+    // 연결됨도 막힘도 아닌 상태가 쓰는 말: (경로 그림의 표시, 주소 칸).
+    let (loose_mark, loose_address) = match screen {
+        Screen::NoConfig(_) | Screen::Off => ("VPN 꺼짐", "지금 회선의 주소(VPN 꺼짐)"),
+        Screen::Unprotected(_) => ("보호 안 됨", "VPN 밖으로 나갈 수 있음"),
+        Screen::Unknown(_) => ("알 수 없음", "알 수 없음"),
+        Screen::Leaving => ("해제하는 중", "해제하는 중"),
+        Screen::OffBlocked(_) => ("인터넷 막음 · VPN 꺼짐", ""),
+        _ => ("", ""),
+    };
+
+    let route = exit.map(|exit| {
+        let trying = screen.trying();
+        let first = if on {
+            "ok"
+        } else if trying {
+            "try"
+        } else if screen.net_blocked() {
+            "cut"
+        } else {
+            "idle"
+        };
+        let mark = |connected: &'static str| {
+            if on {
+                connected
+            } else if trying {
+                ""
+            } else if screen.net_blocked() {
+                "막음"
+            } else {
+                loose_mark
+            }
+        };
+        let rest = Link {
+            kind: if on { "ok" } else { "idle" },
+            mark: "",
+        };
+        let pc = Node {
+            icon: "pc",
+            label: "이 PC".into(),
+            ..Node::default()
+        };
+        let exit_node = Node {
+            icon: exit.icon,
+            label: exit.node.clone(),
+            note: "출구",
+            exit: true,
+            via: false,
+        };
+        let internet = Node {
+            icon: "globe",
+            label: "인터넷".into(),
+            ..Node::default()
+        };
+        let (nodes, links) = if relay {
+            let via = Node {
+                icon: "relay",
+                label: "중계 서버".into(),
+                note: "전달만",
+                exit: false,
+                via: true,
+            };
+            let second = Link {
+                kind: if trying { "try" } else { rest.kind },
+                mark: if on { "암호화" } else { "" },
+            };
+            (
+                vec![pc, via, exit_node, internet],
+                vec![
+                    Link {
+                        kind: first,
+                        mark: mark("암호화"),
+                    },
+                    second,
+                    rest,
+                ],
+            )
+        } else {
+            (
+                vec![pc, exit_node, internet],
+                vec![
+                    Link {
+                        kind: first,
+                        mark: mark(if home { "직접" } else { "" }),
+                    },
+                    rest,
+                ],
+            )
+        };
+        Route {
+            label: format!(
+                "경로: {}",
+                nodes
+                    .iter()
+                    .map(|node| node.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            ),
+            nodes,
+            links,
+        }
+    });
+
+    let mut connection = vec![row(
+        "출구",
+        match exit {
+            None => "-".to_string(),
+            Some(exit) if matches!(screen, Screen::Unknown(_)) => {
+                format!("{} (마지막으로 알려진 출구)", exit.name)
+            }
+            Some(exit) => format!("{} · {}", exit.name, exit.description),
+        },
+    )];
+    let path = match active.and_then(|active| active.path) {
+        Some(Path::Relay) if on => "중계",
+        Some(Path::Direct) if on => "직접",
+        _ => "-",
+    };
+    connection.push(row("경로", path));
+    connection.push(row(
+        "바깥에서 보이는 주소",
+        if on {
+            MISSING
+        } else if screen.net_blocked() {
+            "없음(막힘)"
+        } else {
+            loose_address
+        },
+    ));
+    connection.push(row("연결 시간", if on { MISSING } else { "-" }));
+    connection.push(row(
+        "마지막 확인",
+        match (screen, active.and_then(|active| active.last_checked_unix)) {
+            (Screen::Unknown(Reach::Checking), _) => "확인 중".to_string(),
+            (Screen::Unknown(_), _) => "서비스 응답 없음".to_string(),
+            (Screen::On(_), Some(checked)) => ago(now.saturating_sub(checked)),
+            (Screen::On(_), None) => MISSING.to_string(),
+            _ => "-".to_string(),
+        },
+    ));
+    let mut sections = vec![Section {
+        title: "연결".into(),
+        rows: connection,
+        caption: None,
+    }];
+    let quality = Section {
+        title: "품질".into(),
+        rows: vec![Row {
+            muted: true,
+            ..row("지연 · 지터 · 손실률", "측정 기능 준비 중")
+        }],
+        caption: None,
+    };
+    if home {
+        let used = match (on, relay, active.and_then(|active| active.relay_bytes)) {
+            (false, _, _) => "-".to_string(),
+            (true, false, _) => "쓰지 않음".to_string(),
+            (true, true, Some(bytes)) => amount(bytes),
+            (true, true, None) => MISSING.to_string(),
+        };
+        let relay_section = Section {
+            title: "중계".into(),
+            rows: vec![row("이 연결에서 쓴 양", used), row("이번 달 합계", MISSING)],
+            caption: Some(
+                "한도를 다 쓰면 중계만 멈춥니다. 직접 연결과 서울 출구는 계속 됩니다.".into(),
+            ),
+        };
+        // 중계로 연결됐으면 중계 구역이 품질보다 위다.
+        if relay {
+            sections.extend([relay_section, quality]);
+        } else {
+            sections.extend([quality, relay_section]);
+        }
+    } else {
+        sections.push(quality);
+    }
+
+    Detail {
+        caption: route.is_some().then(|| {
+            format!(
+                "굵은 테두리가 출구입니다. {}",
+                if relay {
+                    "중계 서버는 암호화된 내용을 전달만 하고 볼 수 없습니다. 출구는 집 그대로입니다."
+                } else if home {
+                    "경로가 직접에서 중계로 바뀌어도 출구는 집 그대로입니다."
+                } else {
+                    "서울 출구는 중계를 쓰지 않습니다."
+                }
+            )
+        }),
+        route_note: (route.is_none() && !loose_mark.is_empty()).then_some(loose_mark),
+        route,
+        sections,
+    }
+}
+
+fn settings() -> Vec<Section> {
+    vec![
+        Section {
+            title: "일반".into(),
+            rows: vec![row("색", "Windows의 밝게/어둡게 설정을 따릅니다.")],
+            caption: None,
+        },
+        Section {
+            title: "차단".into(),
+            rows: Vec::new(),
+            caption: Some("연결이 끊기거나 확인되지 않으면 인터넷을 막습니다. PC를 다시 켜도 유지됩니다. 이 동작은 끌 수 없습니다.".into()),
+        },
+        Section {
+            title: "보호 한계".into(),
+            rows: Vec::new(),
+            caption: Some("WSL2, Hyper-V 가상 머신(Windows Sandbox 포함), 이 PC의 인터넷 공유를 쓰는 다른 기기의 트래픽은 보호를 확인하지 못했습니다. 쓰고 있다면 HomeVPN이 막아 준다고 보지 마세요.".into()),
+        },
+        Section {
+            title: "정보".into(),
+            rows: vec![row(concat!("HomeVPN ", env!("CARGO_PKG_VERSION")), "시험판")],
+            caption: None,
+        },
+    ]
+}
+
+/// 지난 시간(명세 15.3절). 내림한다. 시계가 어긋나 미래 시각이 와도 "방금"이다(부르는 쪽이 0으로 준다).
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=4 => "방금".into(),
+        5..=59 => format!("{seconds}초 전"),
+        60..=3599 => format!("{}분 전", seconds / 60),
+        3600..=86399 => format!("{}시간 전", seconds / 3600),
+        _ => format!("{}일 전", seconds / 86400),
+    }
+}
+
+/// 중계로 쓴 양(명세 15.3절). 1000 단위. 반올림한 뒤에 자릿수와 단위를 고른다:
+/// 100 미만은 소수 한 자리(끝의 .0은 뺀다), 100 이상은 정수, 1000이 되면 윗 단위.
+fn amount(bytes: u64) -> String {
+    if bytes < 1000 {
+        return "1KB 미만".into();
+    }
+    let show = |size: u64, unit: &str, largest: bool| {
+        let tenths = (bytes.saturating_mul(10) + size / 2) / size;
+        let whole = (bytes.saturating_add(size / 2)) / size;
+        if tenths < 1000 && !tenths.is_multiple_of(10) {
+            Some(format!("{}.{}{unit}", tenths / 10, tenths % 10))
+        } else if tenths < 1000 {
+            Some(format!("{}{unit}", tenths / 10))
+        } else {
+            (whole < 1000 || largest).then(|| format!("{whole}{unit}"))
+        }
+    };
+    show(1_000, "KB", false)
+        .or_else(|| show(1_000_000, "MB", false))
+        .or_else(|| show(1_000_000_000, "GB", true))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Leaving;
+    use crate::service::Exit;
+
+    const NOW: u64 = 1_800_000_000;
+    /// 명세 0.2절의 표. 표가 새로 나오면 이 파일만 바꾼다.
+    const MATRIX: &str = include_str!("../tests/matrix8-first-r4.md");
+
+    fn memory() -> Memory {
+        Memory {
+            exits: vec![
+                Exit {
+                    name: "home".into(),
+                    kind: Kind::Home,
+                },
+                Exit {
+                    name: "seoul".into(),
+                    kind: Kind::Cloud,
+                },
+            ],
+            // 표는 출구를 아는 앱을 가정한다(프로토타입의 처음 출구가 집이다).
+            last_exit: Some("home".into()),
+            ..Memory::default()
+        }
+    }
+
+    fn active(exit: &str, state: ActiveState) -> Active {
+        Active {
+            exit: exit.into(),
+            state,
+            path: Some(Path::Direct),
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: (state == ActiveState::Connected).then_some(NOW - 12),
+            error: (state == ActiveState::Blocked).then(|| "서비스 문장".into()),
+            relay_bytes: None,
+        }
+    }
+
+    fn pending(exit: &str, cancel: bool, open: bool, since: u64) -> (Observed, Memory) {
+        let memory = Memory {
+            last_exit: Some(exit.into()),
+            leaving: Some(Leaving {
+                cancel,
+                open,
+                since,
+            }),
+            ..memory()
+        };
+        (Observed::Pending, memory)
+    }
+
+    /// 표의 한 행을 만드는 입력: 서비스가 알린 것과 앱의 기억.
+    fn input(name: &str) -> (Observed, Memory) {
+        let from = |active: Active| (Observed::Active(active), memory());
+        match name {
+            "설정 파일 없음" => (Observed::NoConfig { unreadable: None }, memory()),
+            "꺼짐" => (Observed::Off, memory()),
+            "연결 중(꺼짐에서 시작)" => (
+                Observed::Active(active("home", ActiveState::Connecting)),
+                Memory {
+                    from_off: true,
+                    ..memory()
+                },
+            ),
+            "연결 중(그 밖에서 시작)" => from(active("home", ActiveState::Connecting)),
+            "연결됨(집, 직접)" => from(active("home", ActiveState::Connected)),
+            "연결됨(집, 중계)" => from(Active {
+                path: Some(Path::Relay),
+                ..active("home", ActiveState::Connected)
+            }),
+            "연결됨(서울)" => from(active("seoul", ActiveState::Connected)),
+            "복구 중(집)" => from(active("home", ActiveState::Recovering)),
+            "차단됨(집)" => from(active("home", ActiveState::Blocked)),
+            "차단됨(서울, 터널 응답 없음 포함)" => {
+                from(active("seoul", ActiveState::Blocked))
+            }
+            "취소하는 중(서울)" => pending("seoul", true, false, NOW),
+            "해제하는 중" => pending("home", false, false, NOW),
+            "해제하는 중(차단이 없던 때)" => pending("home", false, true, NOW),
+            "해제가 끝나지 않음" => pending("home", false, false, NOW - 3600),
+            "보호되지 않음" => from(Active {
+                killswitch_active: false,
+                ..active("home", ActiveState::Connected)
+            }),
+            "확인 불가(서비스 멈춤)" => (Observed::Unreachable(Reach::Stopped), memory()),
+            "확인 불가(떠 있는데 응답 없음)" => {
+                (Observed::Unreachable(Reach::Hung), memory())
+            }
+            "확인 불가(판정 대기: 서비스가 뜨는 중, 앱을 켠 뒤 첫 답 전)" => {
+                (Observed::Unreachable(Reach::Checking), memory())
+            }
+            "확인 불가(서비스가 설치되지 않음)" => {
+                (Observed::Unreachable(Reach::NotInstalled), memory())
+            }
+            "꺼짐인데 막혀 있음(DISCONNECTED + killswitch_active true)" => {
+                (Observed::OffBlocked(Config::Listed), memory())
+            }
+            "차단됨이지만 스스로 복구를 기다리는 구간(서비스의 값이 참, 집)" => {
+                from(Active {
+                    awaiting_recovery: true,
+                    ..active("home", ActiveState::Blocked)
+                })
+            }
+            "꺼짐인데 막혀 있음(설정 파일이 없거나 읽지 못함)" => (
+                Observed::OffBlocked(Config::Missing),
+                Memory {
+                    exits: Vec::new(),
+                    ..memory()
+                },
+            ),
+            other => panic!("표에 입력을 정하지 않은 행이 있다: {other}"),
+        }
+    }
+
+    fn text(spans: &[Span]) -> String {
+        spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    // 아래 넷은 프로토타입이 화면에서 표의 칸을 뽑는 방식(cellText)과 같은 자리의 글을 같은 순서로 잇는다.
+    fn main_cell(view: &View) -> String {
+        let exit_row = view.exit_row.as_ref();
+        let pick = exit_row.is_some_and(|exit_row| exit_row.pick.is_some());
+        let last_known = exit_row
+            .filter(|exit_row| exit_row.title.starts_with("마지막으로 알려진 출구"))
+            .map(|exit_row| format!(" / {}", exit_row.title))
+            .unwrap_or_default();
+        let buttons: Vec<&str> = view
+            .firewall
+            .iter()
+            .filter_map(|notice| notice.action.as_ref())
+            .chain(&view.detail_link)
+            .chain(
+                view.cards
+                    .iter()
+                    .flat_map(|cards| &cards.items)
+                    .map(|card| &card.action),
+            )
+            .chain(&view.actions)
+            .map(|action| action.label.as_str())
+            .collect();
+        format!(
+            "{} / {} / {}{last_known} / 버튼: {}",
+            view.title,
+            view.band,
+            if pick {
+                "바꾸기 있음"
+            } else {
+                "바꾸기 없음"
+            },
+            if buttons.is_empty() {
+                "없음".to_string()
+            } else {
+                buttons.join(", ")
+            }
+        )
+    }
+
+    fn detail_cell(view: &View) -> String {
+        let value = |label: &str| {
+            view.detail
+                .sections
+                .iter()
+                .flat_map(|section| &section.rows)
+                .find(|row| row.label == label)
+                .map(|row| row.value.clone())
+                .unwrap_or_default()
+        };
+        let mark = match &view.detail.route {
+            None => "그리지 않음(출구를 모름)",
+            Some(route) => match route.links[0].mark {
+                "" => "(글자 없음)",
+                mark => mark,
+            },
+        };
+        format!(
+            "주소: {} / 그림의 첫 구간: {mark} / 마지막 확인: {}",
+            value("바깥에서 보이는 주소"),
+            value("마지막 확인")
+        )
+    }
+
+    fn settings_cell(view: &View) -> String {
+        let titles: Vec<&str> = view
+            .settings
+            .iter()
+            .map(|section| section.title.as_str())
+            .collect();
+        format!("구역: {}", titles.join(", "))
+    }
+
+    fn pick_cell(view: &View) -> String {
+        match &view.sheets.pick {
+            Some(sheet) => format!("{} — {}", sheet.title, text(&sheet.text)),
+            None => "(시트 없음. 바꾸기 버튼도 없음)".into(),
+        }
+    }
+
+    /// 머리 줄과 구분 줄을 뺀 표의 줄.
+    fn matrix_rows() -> impl Iterator<Item = &'static str> {
+        MATRIX.lines().filter(|line| {
+            line.starts_with('|') && !line.starts_with("| 상태") && !line.starts_with("|---")
+        })
+    }
+
+    #[test]
+    fn 꺼짐인데_막혀_있을_때_해제를_누르면_해제하는_중이다() {
+        let mut memory = memory();
+        let blocked_off = Observed::OffBlocked(Config::Listed);
+        memory.pressed_disconnect(&blocked_off, NOW);
+        let view = view(&blocked_off, &memory, NOW);
+        assert_eq!(view.title, "해제하는 중");
+        assert_eq!(view.band, "곧 차단이 풀립니다 · VPN 없이 나가게 됩니다");
+    }
+
+    #[test]
+    fn 다른_곳에서_시작한_연결을_서비스가_막_받았으면_연결_버튼만_막는다() {
+        let waiting = Memory {
+            starting_elsewhere: true,
+            ..memory()
+        };
+        let off = view(&Observed::Off, &waiting, NOW);
+        assert!(off
+            .cards
+            .unwrap()
+            .items
+            .iter()
+            .all(|card| card.action.disabled));
+        assert_eq!(off.hint.as_deref(), Some(WAITING));
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let disabled: Vec<bool> = view(&blocked, &waiting, NOW)
+            .actions
+            .iter()
+            .map(|action| action.disabled)
+            .collect();
+        assert_eq!(disabled, [true, false]);
+    }
+
+    #[test]
+    fn 명세_0_2절의_표와_칸마다_같다() {
+        let rows: Vec<Vec<&str>> = matrix_rows()
+            .map(|line| line.trim_matches('|').split(" | ").map(str::trim).collect())
+            .collect();
+        assert_eq!(rows.len(), 22, "표의 행 수");
+        let mut checked = 0;
+        for cells in rows {
+            assert_eq!(cells.len(), 5, "칸 수: {}", cells[0]);
+            let (observed, memory) = input(cells[0]);
+            let view = view(&observed, &memory, NOW);
+            // 바꾸기 버튼이 있는 화면에만 안내 창이 있어야 한다.
+            assert_eq!(
+                view.sheets.pick.is_some(),
+                view.exit_row.as_ref().is_some_and(|row| row.pick.is_some()),
+                "{}",
+                cells[0]
+            );
+            let made = [
+                main_cell(&view),
+                detail_cell(&view),
+                settings_cell(&view),
+                pick_cell(&view),
+            ];
+            for (made, expected) in made.iter().zip(&cells[1..]) {
+                assert_eq!(made, expected, "{}", cells[0]);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 88);
+    }
+
+    #[test]
+    fn 막힘이라는_말은_막힌_상태에만_나온다() {
+        for line in matrix_rows() {
+            let name = line.trim_matches('|').split(" | ").next().unwrap().trim();
+            let (observed, memory) = input(name);
+            let view = view(&observed, &memory, NOW);
+            let blocked = Screen::raw(&observed).net_blocked();
+            assert_eq!(view.band.contains("막힘"), blocked, "{name}");
+            assert_eq!(detail_cell(&view).contains("없음(막힘)"), blocked, "{name}");
+        }
+    }
+
+    #[test]
+    fn 값이_없으면_지어내지_않는다() {
+        let connected = Observed::Active(Active {
+            path: Some(Path::Relay),
+            last_checked_unix: None,
+            ..active("home", ActiveState::Connected)
+        });
+        let view = view(&connected, &memory(), NOW);
+        let values: Vec<&str> = view
+            .detail
+            .sections
+            .iter()
+            .flat_map(|section| &section.rows)
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "집 · 우리 집 인터넷 회선",
+                "중계",
+                MISSING,
+                MISSING,
+                MISSING,
+                MISSING,
+                MISSING,
+                "측정 기능 준비 중"
+            ]
+        );
+        assert_eq!(view.rows, [row("이번 달 중계", MISSING)]);
+    }
+
+    #[test]
+    fn 판정_전에는_버튼도_다시_시작_안내도_없다() {
+        let view = view(&Observed::Unreachable(Reach::Checking), &memory(), NOW);
+        assert_eq!(view.title, "상태를 확인하는 중");
+        assert_eq!(view.band, "보호 여부 확인 중");
+        assert!(view.actions.is_empty());
+        assert_eq!(view.todo, None);
+    }
+
+    #[test]
+    fn 명령_실패_상자는_상태를_바꾸지_않고_다른_안내를_접는다() {
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let plain_view = view(&blocked, &memory(), NOW);
+        let failed = Memory {
+            failure: Some(Failure {
+                kind: FailureKind::Release,
+                unreached: false,
+                detail: "차단표 삭제 실패".into(),
+            }),
+            ..memory()
+        };
+        let view = view(&blocked, &failed, NOW);
+        assert_eq!(view.title, plain_view.title);
+        assert_eq!(view.band, plain_view.band);
+        assert_eq!(view.actions, plain_view.actions);
+        assert_eq!(view.todo, None);
+        let failure = view.failure.unwrap();
+        assert!(failure.text.starts_with("인터넷은 계속 막혀 있습니다."));
+        assert_eq!(
+            failure.detail.unwrap(),
+            "서비스가 알린 내용: 차단표 삭제 실패"
+        );
+        // 둘째 문장은 다시 조회한 상태로 고르고, 취소였으면 제목이 다르다.
+        let connecting = Observed::Active(active("home", ActiveState::Connecting));
+        let failed = Memory {
+            failure: Some(Failure {
+                kind: FailureKind::Cancel,
+                unreached: false,
+                detail: String::new(),
+            }),
+            ..memory()
+        };
+        let failure = super::view(&connecting, &failed, NOW).failure.unwrap();
+        assert_eq!(failure.title.as_deref(), Some("취소하지 못했습니다"));
+        assert_eq!(
+            failure.text,
+            "연결을 계속 시도하고 있습니다. 다시 해 보세요."
+        );
+    }
+
+    #[test]
+    fn 끝나지_않음은_누른_때부터_연결_제한_시간에_여유를_더해_판정한다() {
+        for exit in ["seoul", "home"] {
+            let limit = 15 + LATE_MARGIN_SECONDS;
+            let (observed, mut memory) = pending(exit, true, false, NOW - limit);
+            memory.connect_timeout_seconds = Some(15);
+            assert_eq!(view(&observed, &memory, NOW).title, "연결을 취소하는 중");
+            let late = view(&observed, &memory, NOW + 1);
+            assert_eq!(late.title, "취소가 끝나지 않았습니다");
+            assert!(late.actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn 해제를_누르면_서비스가_알리기_전에도_보호_중이라고_말하지_않는다() {
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let mut memory = memory();
+        memory.pressed_disconnect(&connected, NOW);
+        let view = view(&connected, &memory, NOW);
+        assert_eq!(view.title, "해제하는 중");
+        assert_eq!(view.band, "곧 차단이 풀립니다 · VPN 없이 나가게 됩니다");
+        assert!(view.actions.is_empty());
+        assert_eq!(view.busy, None);
+        assert_ne!(view.key, key(&connected));
+    }
+
+    #[test]
+    fn 연결을_누르면_화면을_앞질러_바꾸지_않고_버튼만_진행으로_둔다() {
+        let mut memory = memory();
+        memory.pressed("connect", Some("home".into()), Some(&Observed::Off), NOW);
+        let pressed = view(&Observed::Off, &memory, NOW);
+        assert_eq!(pressed.title, "VPN이 꺼져 있습니다");
+        assert_eq!(
+            pressed.busy,
+            Some(BusyView {
+                act: "connect".into(),
+                argument: Some("home".into()),
+                waiting: false
+            })
+        );
+        assert!(view(&Observed::Off, &memory, NOW + 1).busy.unwrap().waiting);
+        let disabled: Vec<bool> = pressed
+            .cards
+            .unwrap()
+            .items
+            .iter()
+            .map(|card| card.action.disabled)
+            .collect();
+        assert_eq!(disabled, [false, true]);
+    }
+
+    #[test]
+    fn 실패_상자의_문장은_경우마다_다르다() {
+        let text = |kind, unreached, observed: &Observed| {
+            let mut memory = memory();
+            memory.failure = Some(Failure {
+                kind,
+                detail: String::new(),
+                unreached,
+            });
+            let notice = view(observed, &memory, NOW).failure.unwrap();
+            (notice.title.unwrap(), notice.text)
+        };
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        assert!(text(FailureKind::ConnectConfig, false, &Observed::Off)
+            .1
+            .contains("설정 파일"));
+        assert!(!text(FailureKind::Connect, false, &Observed::Off)
+            .1
+            .contains("설정 파일"));
+        assert!(text(FailureKind::Connect, true, &Observed::Off)
+            .1
+            .contains("전해졌는지"));
+        assert!(text(FailureKind::ConnectNoExit, false, &blocked)
+            .1
+            .contains("어느 출구"));
+        let (title, body) = text(FailureKind::Cancel, true, &blocked);
+        assert_eq!(title, "취소하지 못했습니다");
+        assert!(body.contains("손 복구"));
+        let (title, body) = text(FailureKind::Reconnect, false, &Observed::Off);
+        assert_eq!(title, "다시 연결하지 못했습니다");
+        assert!(body.contains("지금은 VPN 없이 나갑니다"));
+        let unknown = Observed::Unreachable(Reach::Stopped);
+        assert!(text(FailureKind::Reconnect, false, &unknown)
+            .1
+            .contains("알 수 없습니다"));
+    }
+
+    #[test]
+    fn 실패_상자가_지워지는_때() {
+        let mut memory = memory();
+        let failure = |kind| Failure {
+            kind,
+            detail: String::new(),
+            unreached: false,
+        };
+        let checking = Observed::Unreachable(Reach::Checking);
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        memory.failure = Some(failure(FailureKind::Connect));
+        memory.observe(Some(&checking), &stopped, NOW);
+        assert!(memory.failure.is_some());
+        memory.observe(Some(&stopped), &Observed::Off, NOW);
+        assert!(memory.failure.is_none());
+
+        // 버려진 다시 연결은 꺼짐이 돼도 남고, 본문이 그 화면의 줄로 바뀐다.
+        memory.failure = Some(failure(FailureKind::Reconnect));
+        memory.observe(Some(&stopped), &Observed::Off, NOW);
+        let notice = view(&Observed::Off, &memory, NOW).failure.unwrap();
+        assert!(notice.text.contains("지금은 VPN 없이 나갑니다"));
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        memory.observe(Some(&Observed::Off), &connected, NOW);
+        assert!(memory.failure.is_none());
+    }
+
+    #[test]
+    fn 다시_연결을_기다리는_동안에도_해제는_누를_수_있다() {
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        let mut memory = memory();
+        memory.pressed("connect", Some("home".into()), Some(&blocked), NOW);
+        let view = view(&blocked, &memory, NOW);
+        let disabled: Vec<(&str, bool)> = view
+            .actions
+            .iter()
+            .map(|action| (action.act, action.disabled))
+            .collect();
+        assert_eq!(disabled, [("connect", false), ("askRelease", false)]);
+        assert!(view.exit_row.unwrap().pick.unwrap().disabled);
+    }
+
+    #[test]
+    fn 값의_형식() {
+        let times = [
+            (0, "방금"),
+            (4, "방금"),
+            (5, "5초 전"),
+            (59, "59초 전"),
+            (60, "1분 전"),
+            (3599, "59분 전"),
+            (3600, "1시간 전"),
+            (86399, "23시간 전"),
+            (86400, "1일 전"),
+        ];
+        for (seconds, expected) in times {
+            assert_eq!(ago(seconds), expected);
+        }
+        let amounts = [
+            (0, "1KB 미만"),
+            (999, "1KB 미만"),
+            (1000, "1KB"),
+            (48_000_000, "48MB"),
+            (48_940_000, "48.9MB"),
+            (99_940_000, "99.9MB"),
+            (99_960_000, "100MB"),
+            (100_400_000, "100MB"),
+            (999_600_000, "1GB"),
+            (1_200_000_000, "1.2GB"),
+            (5_000_000_000_000, "5000GB"),
+        ];
+        for (bytes, expected) in amounts {
+            assert_eq!(amount(bytes), expected);
+        }
+    }
+
+    #[test]
+    fn 출구가_하나뿐이면_칸이_하나고_바꾸기가_없다() {
+        let single = Memory {
+            exits: vec![Exit {
+                name: "home".into(),
+                kind: Kind::Home,
+            }],
+            ..Memory::default()
+        };
+        let off = view(&Observed::Off, &single, NOW);
+        let cards = off.cards.unwrap();
+        assert_eq!(cards.title, "출구");
+        let cards = cards.items;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].action.name.as_deref(), Some("집으로 연결"));
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let view = view(&connected, &single, NOW);
+        assert_eq!(view.exit_row.unwrap().pick, None);
+        assert_eq!(view.sheets.pick, None);
+    }
+
+    #[test]
+    fn 같은_종류의_출구가_둘이면_앱에서_연결하지_않는다() {
+        let mut memory = memory();
+        memory.exits.push(Exit {
+            name: "home-2".into(),
+            kind: Kind::Home,
+        });
+        let off = view(&Observed::Off, &memory, NOW);
+        assert_eq!(off.cards, None);
+        assert_eq!(
+            off.todo.unwrap().title.as_deref(),
+            Some("이 설정은 앱에서 연결할 수 없습니다")
+        );
+        // 명령줄로 연결된 상태는 그대로 보이고, 어느 출구인지는 설정의 이름으로 가른다.
+        let connected = Observed::Active(active("home-2", ActiveState::Connected));
+        let view = view(&connected, &memory, NOW);
+        assert_eq!(view.title, "우리 집으로 연결됨");
+        assert_eq!(view.exit_row.unwrap().description, "home-2");
+        assert_eq!(view.actions[0].label, "연결 해제");
+    }
+
+    #[test]
+    fn 출구를_모르면_연결_상세에_그림_대신_한_줄만_둔다() {
+        let detail = view(&Observed::Off, &Memory::default(), NOW).detail;
+        assert_eq!(detail.route, None);
+        assert_eq!(detail.route_note, Some("VPN 꺼짐"));
+        assert_eq!(detail.sections[0].rows[0], row("출구", "-"));
+        assert_eq!(detail.sections.len(), 2);
+    }
+}
