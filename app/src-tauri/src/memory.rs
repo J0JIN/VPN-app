@@ -138,7 +138,9 @@ impl Memory {
         if !matches!(next, Observed::Unreachable(_)) {
             self.unreachable_since = None;
         }
-        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next)) {
+        // 잠깐 닿지 않은 것은 상태가 바뀐 것이 아니다. 누른 때의 기억을 지우면 답 없는 명령을 알릴 수 없다(명세 15.12절).
+        let unreachable = matches!(next, Observed::Unreachable(_));
+        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next) && !unreachable) {
             self.busy = None;
         }
         match next {
@@ -360,6 +362,9 @@ mod tests {
         // 답 없이 끊겼고 서비스도 닿지 않다가, 다시 닿으니 연결이 그대로다.
         memory.observe(Some(&connected), &unknown, 12);
         assert!(memory.told.own_release);
+        // 잠깐 닿지 않은 것으로는 누른 때의 기억을 지우지 않는다.
+        assert!(memory.busy.is_some());
+        memory.busy = None;
         memory.observe(Some(&unknown), &connected, 20);
         assert!(!memory.told.own_release);
     }

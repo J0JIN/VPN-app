@@ -57,7 +57,9 @@ fn unix_seconds(stamp: &str) -> Option<u64> {
     let number = |from: usize, to: usize| stamp[from..to].parse::<i64>().ok();
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+    // 달마다의 날 수는 보지 않는다(2월 31일은 3월 3일로 읽힌다). 서비스가 만든 값이다.
+    let clock = hour > 23 || minute > 59 || second > 59;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || clock {
         return None;
     }
     // Howard Hinnant의 days_from_civil(client/src/plan.rs의 format_utc를 거꾸로).
@@ -136,8 +138,9 @@ pub fn read_exits(line: &str) -> Result<Exits, Unreachable> {
     if answer["ok"] != json!(true) {
         return Ok(match answer["kind"].as_str() {
             Some("no_config") => Exits::Missing,
-            // bad_config와, 앞 판의 서비스가 같은 일에 주던 kind 없는 실패.
-            _ => Exits::Unreadable(text(&answer, "error").unwrap_or_default()),
+            Some("bad_config") => Exits::Unreadable(text(&answer, "error").unwrap_or_default()),
+            // 뜻을 모르는 실패를 설정 문제로 그리지 않는다.
+            _ => return Err(Unreachable),
         });
     }
     let listed = answer["exits"].as_array().ok_or(Unreachable)?;
@@ -170,6 +173,10 @@ pub fn read_command(line: &str) -> Result<(), Refused> {
     let answer = object(line).ok_or(Refused::Unknown)?;
     if answer["ok"] == json!(true) {
         return Ok(());
+    }
+    // 실패라고 분명히 말한 것만 실패다. 명령은 이미 나갔다.
+    if answer["ok"] != json!(false) {
+        return Err(Refused::Unknown);
     }
     let sentence = text(&answer, "error").unwrap_or_default();
     Err(match answer["kind"].as_str() {
@@ -302,6 +309,7 @@ mod tests {
             "",
             "2026-12-26 06:35:00Z",
             "2026-13-26T06:35:00Z",
+            "2026-12-26T06:35:60Z",
             "2026-12-26T06:35:00+09:00",
             "어제",
         ] {
@@ -329,8 +337,12 @@ mod tests {
             Ok(Exits::Missing)
         );
         assert_eq!(
-            read_exits(r#"{"ok": false, "error": "해석 실패", "kind": null}"#),
+            read_exits(r#"{"ok": false, "error": "해석 실패", "kind": "bad_config"}"#),
             Ok(Exits::Unreadable("해석 실패".into()))
+        );
+        assert_eq!(
+            read_exits(r#"{"ok": false, "error": "그 밖의 실패", "kind": null}"#),
+            Err(Unreachable)
         );
         assert_eq!(read_exits(r#"{"ok": true, "exits": []}"#), Err(Unreachable));
         let nameless =
@@ -359,6 +371,7 @@ mod tests {
             );
         }
         assert_eq!(read_command(""), Err(Refused::Unknown));
+        assert_eq!(read_command("{}"), Err(Refused::Unknown));
         assert_eq!(read_command(r#"{"ok": tr"#), Err(Refused::Unknown));
     }
 }

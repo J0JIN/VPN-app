@@ -34,7 +34,7 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
-/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(45초)에 맞췄다.
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(45초)보다 조금 길다.
 const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 50;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,6 +119,8 @@ struct Worker {
     commanding: bool,
     /// 해제를 보냈고 그 결과를 아직 반영하지 않았다. 연결의 답을 기다리는 중에도 해제는 보낸다.
     releasing: bool,
+    /// 보낸 해제가 연결의 취소였다. 답이 오기 전에 상태가 바뀌어도 상자의 말("취소하지 못했습니다")이 바뀌지 않게 보낼 때 정한다.
+    release_is_cancel: bool,
     /// 끝난 명령. 그 뒤의 조회를 보고 반영한다(실패 상자는 다시 조회한 상태로 고른다).
     settling: Vec<(Sent, Result<(), Refused>)>,
     /// "해제 후 다시 연결": 해제가 끝나 꺼짐을 보면 이 출구로 연결을 보낸다.
@@ -247,7 +249,7 @@ impl Worker {
             if sent != Sent::Disconnect && self.releasing {
                 continue;
             }
-            let cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
+            let cancel = sent == Sent::Disconnect && self.release_is_cancel;
             match &result {
                 // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
                 // (끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다).
@@ -293,7 +295,12 @@ impl Worker {
                 let same = match sent {
                     // 시작을 청한 서비스가 아직 닿지 않는다(판정이 바뀌는 것은 상태가 바뀐 것이 아니다).
                     Sent::Start => matches!(&self.observed, Some(Observed::Unreachable(_))),
-                    Sent::Connect | Sent::Disconnect => pressed && !self.memory.starting,
+                    // 조회도 답이 없으면 확인 불가 화면이 스스로 말한다.
+                    Sent::Connect | Sent::Disconnect => {
+                        pressed
+                            && !self.memory.starting
+                            && !matches!(&self.observed, Some(Observed::Unreachable(_)))
+                    }
                 };
                 if same {
                     // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
@@ -309,7 +316,15 @@ impl Worker {
                 matches!(
                     (&self.observed, sent),
                     (_, Sent::Start)
-                        | (Some(Observed::Active(_) | Observed::OffBlocked(..)), _)
+                        | (
+                            Some(
+                                Observed::Active(_)
+                                    | Observed::OffBlocked(..)
+                                    | Observed::Exposed
+                                    | Observed::Unconfigured { .. }
+                            ),
+                            _
+                        )
                         | (Some(Observed::Off), Sent::Connect)
                 ),
                 (refused == Refused::Unreachable).then_some(Lost::Unsent),
@@ -489,12 +504,13 @@ impl Worker {
         self.memory.failure = None;
         self.then_connect = None;
         match name {
-            // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
+            // 출구를 모르는 채 보호되지 않는 화면의 "해제 후 다시 연결"은 해제까지만 한다. 빈 출구가 그 표시다.
             "reconnect" if self.observed == Some(Observed::Exposed) => {
                 self.disconnect();
                 self.then_connect = Some(String::new());
                 self.then_connect_since = now();
             }
+            // 그 밖의 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
             "connect" | "reconnect" if argument.is_none() => self.fail(FailureKind::ConnectNoExit),
             "connect" => self.connect(argument.unwrap_or_default()),
             "disconnect" => self.disconnect(),
@@ -551,10 +567,12 @@ impl Worker {
             _ => return,
         };
         self.memory.pressed_disconnect(current, now());
+        self.release_is_cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
         // 연결을 시작하는 중에 누른 취소는 그 시작이 끝난 뒤에야 해제가 시작된다. 화면이 "끝나지 않음"으로
         // 넘어간 뒤에도 얼마간 답을 기다린다.
-        let wait =
-            Duration::from_secs(view::late_seconds(&self.memory) + RELEASE_ANSWER_MARGIN_SECONDS);
+        let wait = Duration::from_secs(
+            view::late_seconds(&self.memory).saturating_add(RELEASE_ANSWER_MARGIN_SECONDS),
+        );
         self.send(Sent::Disconnect, move || service::disconnect(seen, wait));
     }
 }
@@ -640,6 +658,7 @@ fn main() {
                 stale: false,
                 commanding: false,
                 releasing: false,
+                release_is_cancel: false,
                 settling: Vec::new(),
                 then_connect: None,
                 then_connect_since: 0,

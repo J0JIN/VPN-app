@@ -1010,7 +1010,7 @@ pub fn late_seconds(memory: &Memory) -> u64 {
     memory
         .connect_timeout_seconds
         .unwrap_or(UNKNOWN_CONNECT_TIMEOUT_SECONDS)
-        + LATE_MARGIN_SECONDS
+        .saturating_add(LATE_MARGIN_SECONDS)
 }
 
 fn late(memory: &Memory, now: u64) -> bool {
@@ -1640,6 +1640,8 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 ) => off(),
                 // 앱을 켰을 때 이미 해제하는 중이었다. 무엇이 꺼지는지 모르지만 꺼진 것은 알린다.
                 None if leaving(before) => off(),
+                // "해제 후 다시 연결"은 보호되지 않음에서 누른다. 연결이 버려져 꺼진 채 남은 것은 알린다(명세 15.12절).
+                _ if dropped => off(),
                 _ => None,
             }
         }
@@ -3077,6 +3079,25 @@ mod tests {
         let mut memory = self::memory();
         toast(&on, &mut memory, false, NOW);
         memory.pressed_disconnect(&on, NOW);
+        toast(&Observed::Pending, &mut memory, false, NOW + 1);
+        memory.failure = Some(Failure {
+            kind: FailureKind::Reconnect,
+            detail: String::new(),
+            lost: None,
+        });
+        assert_eq!(
+            toasts(&mut memory, &[(&off, NOW + 2)]),
+            ["VPN이 꺼졌습니다"]
+        );
+
+        // 그 버튼이 실제로 있는 화면(보호되지 않음)에서도 같다.
+        let leaking = Observed::Active(Active {
+            killswitch_active: false,
+            ..active("home", ActiveState::Connected)
+        });
+        let mut memory = self::memory();
+        toast(&leaking, &mut memory, false, NOW);
+        memory.pressed_disconnect(&leaking, NOW);
         toast(&Observed::Pending, &mut memory, false, NOW + 1);
         memory.failure = Some(Failure {
             kind: FailureKind::Reconnect,

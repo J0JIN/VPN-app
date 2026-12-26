@@ -134,7 +134,8 @@ try {
     fake(['state off']); await watch(7);
     // 서비스가 연결을 시작하는 중(pending: connect)에도 해제를 보낼 수 있다.
     fake(['state blocked']); await watch(7);
-    fake(['pending connect']); await watch(3);
+    // 차단됨의 조회는 5초마다다. 앱이 pending: connect를 본 뒤에 누른다(그 전에 누르면 seen이 BLOCKED라 거부된다).
+    fake(['pending connect']); await watch(6);
     await click('보호 없이 인터넷 쓰기…'); await watch(1);
     await click('해제하고 쓰기'); await watch(5, 250);
     throw 'done';

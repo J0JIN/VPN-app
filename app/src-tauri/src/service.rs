@@ -34,7 +34,7 @@ pub struct Active {
     pub state: ActiveState,
     pub path: Option<Path>,
     pub killswitch_active: bool,
-    /// 차단됨인데 서비스가 스스로 복구를 기다리는 구간이다(집 경로가 끊긴 직후). 서비스의 필드 이름은 정해지는 중이다.
+    /// 차단됨인데 서비스가 스스로 복구를 기다리는 구간이다(집 경로가 끊긴 직후).
     pub awaiting_recovery: bool,
     pub last_checked_unix: Option<u64>,
     pub error: Option<String>,
@@ -143,6 +143,8 @@ mod piped {
     /// "서비스 시작" 뒤 실행 중이 되기를 기다리는 간격과 횟수(규격: 1초마다 10초까지).
     const START_POLL: Duration = Duration::from_secs(1);
     const START_POLLS: u32 = 10;
+    const CANCEL_RETRY: Duration = Duration::from_millis(50);
+    const CANCEL_TRIES: u32 = 5;
 
     const PIPE: &str = r"\\.\pipe\HomeVPN";
     /// 서비스가 동시에 받는 연결이 다 찼을 때의 오류 번호(ERROR_PIPE_BUSY). 규격대로 쉬었다 다시 연다.
@@ -289,8 +291,14 @@ mod piped {
         });
         receiver.recv_timeout(wait).unwrap_or_else(|_| {
             // 기다리기를 그만둔다. 읽는 스레드가 서비스의 자리 하나를 쥔 채 남지 않게 읽기를 끊는다.
-            // SAFETY: 핸들은 opened가 살아 있는 동안 유효하다.
-            unsafe { CancelIoEx(opened.as_raw_handle(), null_mut()) };
+            // 스레드가 쓰기와 읽기 사이에 있으면 끊을 것이 없으므로 끝난 것을 볼 때까지 몇 번 되풀이한다.
+            for _ in 0..CANCEL_TRIES {
+                // SAFETY: 핸들은 opened가 살아 있는 동안 유효하다.
+                unsafe { CancelIoEx(opened.as_raw_handle(), null_mut()) };
+                if receiver.recv_timeout(CANCEL_RETRY).is_ok() {
+                    break;
+                }
+            }
             Err(Lost::Unanswered)
         })
     }
