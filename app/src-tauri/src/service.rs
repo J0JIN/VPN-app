@@ -9,7 +9,8 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exit {
     pub name: String,
-    pub kind: Kind,
+    /// 서비스가 알린 종류. 이 판이 모르는 종류면 None이고, 화면은 설정의 이름만 보인다.
+    pub kind: Option<Kind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

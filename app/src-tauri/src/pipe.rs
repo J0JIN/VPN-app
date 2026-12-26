@@ -1,8 +1,6 @@
 //! 서비스의 파이프에서 오가는 줄(규격: 서비스 파이프 규격 PR 1). 요청도 응답도 JSON 한 줄이다.
 //! 여기서는 줄을 만들고 읽기만 한다. 모르는 필드는 무시하고, 뜻을 알 수 없는 응답은 "확인 불가"로 돌려준다
 //! (꺼짐이나 보호 중으로 짐작하지 않는다).
-//!
-//! 가정: 서비스의 답을 기다리는 것에는 `가정:`으로 표시했다. 답이 오면 고친다.
 
 use serde_json::{json, Value};
 
@@ -42,7 +40,7 @@ fn text(value: &Value, name: &str) -> Option<String> {
     value[name].as_str().map(str::to_owned)
 }
 
-/// "2026-12-26T06:35:00Z" → 유닉스 초. 가정: 파이프의 `last_checked`는 `homevpn status --json`과 같은 이 모양이다.
+/// "2026-12-26T06:35:00Z" → 유닉스 초. 규격: UTC, 초 단위, 늘 Z로 끝난다.
 fn unix_seconds(stamp: &str) -> Option<u64> {
     let bytes = stamp.as_bytes();
     let shaped = bytes.len() == 20
@@ -75,8 +73,8 @@ fn unix_seconds(stamp: &str) -> Option<u64> {
 /// `status`의 응답.
 pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
     let answer = object(line).ok_or(Unreachable)?;
-    // 가정: status가 ok: false로 오는 경우(no_config 포함)의 뜻을 아직 모른다. 차단이 걸려 있는지 알 수 없으므로
-    // 꺼짐으로 그리지 않고 확인 불가로 둔다.
+    // 설정 파일이 사라지거나 깨지면 status도 실패로 온다. 연결과 차단이 남아 있는지 알 수 없으므로 꺼짐으로 그리지 않는다.
+    // ponytail: 지금은 확인 불가로 둔다. "설정 파일 없음인데 보호 상태를 모름"의 화면이 정해지면 Reply에 싣는다.
     if answer["ok"] != json!(true) {
         return Err(Unreachable);
     }
@@ -117,8 +115,7 @@ pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
             _ => None,
         },
         killswitch_active,
-        // 가정: 필드가 빠지면 거짓이다(진짜 차단으로 그린다).
-        awaiting_recovery: status["awaiting_recovery"].as_bool().unwrap_or(false),
+        awaiting_recovery: status["awaiting_recovery"].as_bool().ok_or(Unreachable)?,
         last_checked_unix: status["last_checked"].as_str().and_then(unix_seconds),
         error: text(status, "error"),
         relay_bytes: status["relay_bytes"].as_u64(),
@@ -135,21 +132,21 @@ pub fn read_exits(line: &str) -> Result<Exits, Unreachable> {
         });
     }
     let listed = answer["exits"].as_array().ok_or(Unreachable)?;
+    // 모르는 종류의 출구도 목록에 둔다(이름만 보인다). 이름이 없는 항목은 형식 오류다.
     let exits = listed
         .iter()
-        .filter_map(|exit| {
-            let kind = match exit["kind"].as_str()? {
-                "home" => Kind::Home,
-                "cloud" => Kind::Cloud,
-                // 가정: 모르는 종류의 출구는 목록에서 뺀다(부를 말이 없다).
-                _ => return None,
-            };
+        .map(|exit| {
             Some(Exit {
                 name: text(exit, "name")?,
-                kind,
+                kind: match exit["kind"].as_str() {
+                    Some("home") => Some(Kind::Home),
+                    Some("cloud") => Some(Kind::Cloud),
+                    _ => None,
+                },
             })
         })
-        .collect();
+        .collect::<Option<Vec<Exit>>>()
+        .ok_or(Unreachable)?;
     Ok(Exits::List {
         exits,
         connect_timeout_seconds: answer["connect_timeout_seconds"]
@@ -253,6 +250,7 @@ mod tests {
             r#"{"ok": false, "error": "설정 파일이 없음", "kind": "no_config"}"#,
             r#"{"ok": true, "pending": null, "status": null}"#,
             &status(r#""state": "CONNECTED", "exit": "home""#),
+            &status(r#""state": "CONNECTED", "exit": "home", "killswitch_active": true"#),
             &status(r#""state": "CONNECTED", "exit": null, "killswitch_active": true"#),
             &status(r#""state": "새 상태", "exit": "home", "killswitch_active": true"#),
             &status(r#""state": "DISCONNECTED", "exit": null, "killswitch_active": "false""#),
@@ -284,10 +282,11 @@ mod tests {
             name: name.into(),
             kind,
         };
+        let (home, cloud) = (Some(Kind::Home), Some(Kind::Cloud));
         assert_eq!(
             read_exits(listed),
             Ok(Exits::List {
-                exits: vec![exit("home", Kind::Home), exit("seoul", Kind::Cloud)],
+                exits: vec![exit("home", home), exit("seoul", cloud), exit("x", None)],
                 connect_timeout_seconds: 15,
             })
         );
@@ -300,6 +299,9 @@ mod tests {
             Ok(Exits::Unreadable("해석 실패".into()))
         );
         assert_eq!(read_exits(r#"{"ok": true, "exits": []}"#), Err(Unreachable));
+        let nameless =
+            r#"{"ok": true, "exits": [{"kind": "home"}], "connect_timeout_seconds": 15}"#;
+        assert_eq!(read_exits(nameless), Err(Unreachable));
         assert_eq!(read_exits("{"), Err(Unreachable));
     }
 

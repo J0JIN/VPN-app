@@ -344,7 +344,7 @@ fn known_words(memory: &Memory, configured: &str) -> Words {
     let same_kind = memory
         .exits
         .iter()
-        .filter(|known| known.kind == kind)
+        .filter(|known| known.kind == Some(kind))
         .count();
     let mut words = words(kind);
     if same_kind > 1 {
@@ -664,7 +664,7 @@ fn main(
             let single = memory.exits.len() == 1;
             // 같은 종류의 출구가 둘 이상인 설정은 다루지 않는다. 종류의 첫 출구로 조용히 연결하지 않는다.
             let unsupported = [Kind::Home, Kind::Cloud].into_iter().any(|kind| {
-                memory.exits.iter().filter(|known| known.kind == kind).count() > 1
+                memory.exits.iter().filter(|known| known.kind == Some(kind)).count() > 1
             });
             View {
             tone: if blocked { "warn" } else { "off" },
@@ -1828,11 +1828,11 @@ mod tests {
             exits: vec![
                 Exit {
                     name: "home".into(),
-                    kind: Kind::Home,
+                    kind: Some(Kind::Home),
                 },
                 Exit {
                     name: "seoul".into(),
-                    kind: Kind::Cloud,
+                    kind: Some(Kind::Cloud),
                 },
             ],
             // 표는 출구를 아는 앱을 가정한다(프로토타입의 처음 출구가 집이다).
@@ -2943,7 +2943,7 @@ mod tests {
         let single = Memory {
             exits: vec![Exit {
                 name: "home".into(),
-                kind: Kind::Home,
+                kind: Some(Kind::Home),
             }],
             ..Memory::default()
         };
@@ -2964,7 +2964,7 @@ mod tests {
         let mut memory = memory();
         memory.exits.push(Exit {
             name: "home-2".into(),
-            kind: Kind::Home,
+            kind: Some(Kind::Home),
         });
         let off = view(&Observed::Off, &memory, NOW);
         assert_eq!(off.cards, None);

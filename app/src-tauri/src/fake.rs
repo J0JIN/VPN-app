@@ -263,11 +263,11 @@ pub fn exits() -> Result<Exits, Unreachable> {
                 .into_iter()
                 .map(|name| Exit {
                     name: name.into(),
-                    kind: if name == "home-2" {
+                    kind: Some(if name == "home-2" {
                         Kind::Home
                     } else {
                         kind(name)
-                    },
+                    }),
                 })
                 .collect(),
                 connect_timeout_seconds: 15,

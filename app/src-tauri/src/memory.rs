@@ -106,7 +106,7 @@ impl Memory {
         self.exits
             .iter()
             .find(|known| known.name == exit)
-            .map(|known| known.kind)
+            .and_then(|known| known.kind)
     }
 
     /// 새로 본 것을 반영한다. 화면 값을 만들기 전에 부른다.
@@ -263,7 +263,7 @@ mod tests {
         Memory {
             exits: vec![Exit {
                 name: "home".into(),
-                kind: Kind::Home,
+                kind: Some(Kind::Home),
             }],
             ..Memory::default()
         }
