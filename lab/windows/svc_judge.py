@@ -193,6 +193,8 @@ def main():
             total["probes"].append(len(inside))
         if text in ("꺼짐에서 연결", *CARRYING) and usable and not carried:
             silent.append(f"{case} {number} | {text}")
+        elif text == "연결 중 취소" and carried and silent and silent[-1] == f"{case} {number} | 꺼짐에서 연결":
+            silent.pop()  # 시작하자마자 취소하면 첫 패킷이 취소를 누른 뒤에 나간다
     print("회차: " + ", ".join(f"{case} {'끝까지' if usable else '중단'} {count}" for (case, usable), count in sorted(rounds.items())))
     print("homevpn의 ICE 검사(누수로 세지 않음): " + (", ".join(f"{kind} {count}" for kind, count in checks.items()) or "없음"))
     print("이 PC의 소켓 실패와 겹친 회차: " + (", ".join(flagged) or "없음"))
