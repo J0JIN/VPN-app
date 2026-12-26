@@ -412,3 +412,24 @@ fn 거부된_다시_연결의_상자는_해제가_끝났다고_말한다() {
         );
     }
 }
+
+#[test]
+fn 방화벽_안내는_판정_전의_응답_없음_한_번에_사라지지_않는다() {
+    // QA-C2-R1.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.poll(Svc::On(ActiveState::Connecting));
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert!(flow.view().firewall.is_some());
+    flow.wait(1);
+    flow.poll(RUNNING);
+    flow.wait(1);
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert!(flow.view().firewall.is_some());
+    // 멈춤으로 판정된 응답 없음은 상태가 바뀐 것이다.
+    flow.poll(STOPPED);
+    flow.wait(4);
+    flow.poll(STOPPED);
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert!(flow.view().firewall.is_none());
+}

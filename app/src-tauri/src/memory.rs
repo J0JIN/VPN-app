@@ -192,10 +192,12 @@ impl Memory {
                     }
                     ActiveState::Connected => {
                         // 안내는 첫 집 연결의 연결 중에서 넘어온 연결됨에만 남는다.
-                        self.firewall_note &= matches!(
-                            previous_state,
-                            Some(ActiveState::Connecting | ActiveState::Connected)
-                        );
+                        // 판정 전의 응답 없음을 사이에 두고 돌아온 것은 상태가 바뀐 것이 아니다(명세 315행).
+                        self.firewall_note &=
+                            matches!(
+                                previous_state,
+                                Some(ActiveState::Connecting | ActiveState::Connected)
+                            ) || matches!(previous, Some(Observed::Unreachable(Reach::Checking)));
                         self.home_connected |= home;
                     }
                     ActiveState::Recovering | ActiveState::Blocked => self.firewall_note = false,
@@ -233,7 +235,8 @@ impl Memory {
                 if !unreachable && (settled || !waiting_start) {
                     self.leaving = None;
                 }
-                self.firewall_note = false;
+                // 답을 받지 못한 조회로는 안내를 지우지 않는다. 돌아온 연결됨에서 판정 전이었는지로 가른다.
+                self.firewall_note &= matches!(next, Observed::Unreachable(_));
             }
         }
     }
