@@ -74,7 +74,9 @@ fn ask(fresh: bool, already_unprotected: bool, exits_unknown: bool) -> Asked {
         status = service::status();
     }
     let exits = match &status {
-        Ok(Reply::Off { .. } | Reply::BlockedUnknown) => true,
+        Ok(Reply::Off { .. } | Reply::BlockedUnknown { .. }) => true,
+        // 설정 파일을 읽지 못하면 출구 목록도 오지 않는다.
+        Ok(Reply::Unconfigured { .. }) => false,
         // exits는 어느 상태에서나 답한다. "최대 N초"의 N을 모르면 연결된 채로도 묻는다.
         Ok(_) => exits_unknown,
         Err(_) => false,
@@ -173,7 +175,13 @@ impl Worker {
                     )
             }
             Some(Observed::Pending | Observed::Unreachable(_)) | None => true,
-            Some(Observed::Off | Observed::OffBlocked(..) | Observed::NoConfig { .. }) => false,
+            Some(
+                Observed::Off
+                | Observed::OffBlocked(..)
+                | Observed::NoConfig { .. }
+                | Observed::Exposed
+                | Observed::Unconfigured { .. },
+            ) => false,
         }
     }
 
@@ -373,7 +381,33 @@ impl Worker {
             },
             // 연결됐거나 막힌 동안에는 설정이 깨져도 그 상태의 화면을 그대로 둔다.
             Ok(Reply::Active(active)) => Observed::Active(active),
-            Ok(Reply::BlockedUnknown) => blocked(&mut self.memory, Vpn::Unknown),
+            Ok(Reply::BlockedUnknown {
+                killswitch_active: false,
+            }) => Observed::Exposed,
+            Ok(Reply::BlockedUnknown { .. }) => blocked(&mut self.memory, Vpn::Unknown),
+            // 네 조합 가운데 연결 프로세스가 없는 둘은 있던 화면이다(명세 15.15절).
+            Ok(Reply::Unconfigured {
+                unreadable,
+                killswitch_active,
+                connection_process,
+            }) => {
+                self.memory.exits.clear();
+                match (killswitch_active, connection_process) {
+                    (_, true) => Observed::Unconfigured {
+                        unreadable,
+                        killswitch_active,
+                    },
+                    (true, false) => Observed::OffBlocked(
+                        if unreadable.is_some() {
+                            Config::Unreadable
+                        } else {
+                            Config::Missing
+                        },
+                        Vpn::Off,
+                    ),
+                    (false, false) => Observed::NoConfig { unreadable },
+                }
+            }
             Ok(Reply::Off {
                 killswitch_active: true,
             }) => blocked(&mut self.memory, Vpn::Off),
@@ -401,13 +435,19 @@ impl Worker {
         let idle = !self.commanding && !self.releasing;
         let (fire, dropped) = match next {
             // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
-            Observed::Off if idle && !late => (self.then_connect.take(), false),
+            // 출구를 모르는 채 누른 "해제 후 다시 연결"은 해제까지만 된다(명세 15.13절).
+            Observed::Off if idle && !late => match self.then_connect.take() {
+                Some(exit) if exit.is_empty() => (None, true),
+                fire => (fire, false),
+            },
             Observed::Off | Observed::Active(_) | Observed::Pending => {
                 (None, late && self.then_connect.take().is_some())
             }
-            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(..) => {
-                (None, self.then_connect.take().is_some())
-            }
+            Observed::Unreachable(_)
+            | Observed::NoConfig { .. }
+            | Observed::OffBlocked(..)
+            | Observed::Unconfigured { .. } => (None, self.then_connect.take().is_some()),
+            Observed::Exposed => (None, late && self.then_connect.take().is_some()),
         };
         self.observed = Some(next);
         if let Some(exit) = fire {
@@ -442,6 +482,11 @@ impl Worker {
         self.then_connect = None;
         match name {
             // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
+            "reconnect" if self.observed == Some(Observed::Exposed) => {
+                self.disconnect();
+                self.then_connect = Some(String::new());
+                self.then_connect_since = now();
+            }
             "connect" | "reconnect" if argument.is_none() => self.fail(FailureKind::ConnectNoExit),
             "connect" => self.connect(argument.unwrap_or_default()),
             "disconnect" => self.disconnect(),
@@ -485,6 +530,12 @@ impl Worker {
             // 서비스가 연결을 막 받은 동안에는 그 연결을 해제한다(명세 15.4절). 화면은 꺼짐을 보고 있을 수 있다.
             Some(current) if self.memory.starting => (current, Some(ActiveState::Connecting)),
             Some(current @ Observed::Active(active)) => (current, Some(active.state)),
+            // 서비스가 상태를 주지 못했다. 본 상태가 없으면 BLOCKED를 싣는다(서비스 규격).
+            Some(
+                current @ (Observed::Exposed
+                | Observed::Unconfigured { .. }
+                | Observed::OffBlocked(Config::Missing | Config::Unreadable, _)),
+            ) => (current, Some(ActiveState::Blocked)),
             Some(current @ Observed::OffBlocked(_, Vpn::Off)) => (current, None),
             Some(current @ Observed::OffBlocked(_, Vpn::Unknown)) => {
                 (current, Some(ActiveState::Blocked))

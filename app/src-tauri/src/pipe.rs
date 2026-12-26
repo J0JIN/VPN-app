@@ -73,10 +73,18 @@ fn unix_seconds(stamp: &str) -> Option<u64> {
 /// `status`의 응답.
 pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
     let answer = object(line).ok_or(Unreachable)?;
-    // 설정 파일이 사라지거나 깨지면 status도 실패로 온다. 연결과 차단이 남아 있는지 알 수 없으므로 꺼짐으로 그리지 않는다.
-    // ponytail: 지금은 확인 불가로 둔다. "설정 파일 없음인데 보호 상태를 모름"의 화면이 정해지면 Reply에 싣는다.
     if answer["ok"] != json!(true) {
-        return Err(Unreachable);
+        // 설정 파일을 읽지 못하면 상태 대신 실패와 두 값이 온다. 그 밖의 실패는 뜻을 모른다.
+        let unreadable = match answer["kind"].as_str() {
+            Some("no_config") => None,
+            Some("bad_config") => Some(text(&answer, "error").unwrap_or_default()),
+            _ => return Err(Unreachable),
+        };
+        return Ok(Reply::Unconfigured {
+            unreadable,
+            killswitch_active: answer["killswitch_active"].as_bool().ok_or(Unreachable)?,
+            connection_process: answer["connection_process"].as_bool().ok_or(Unreachable)?,
+        });
     }
     match answer["pending"]["command"].as_str() {
         Some("connect") => return Ok(Reply::Starting),
@@ -99,9 +107,9 @@ pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
     };
     let Some(exit) = text(status, "exit") else {
         // 출구 없는 차단됨(상태 파일을 읽지 못함). 그 밖의 상태가 출구 없이 오면 형식 오류다.
-        // ponytail: 이때의 error 문장과 killswitch_active는 버린다. Reply::BlockedUnknown에 칸이 생기면 싣는다.
+        // 이때의 이유 문장은 화면에 내지 않는다(명세 15.13절).
         return if state == ActiveState::Blocked {
-            Ok(Reply::BlockedUnknown)
+            Ok(Reply::BlockedUnknown { killswitch_active })
         } else {
             Err(Unreachable)
         };
@@ -128,6 +136,7 @@ pub fn read_exits(line: &str) -> Result<Exits, Unreachable> {
     if answer["ok"] != json!(true) {
         return Ok(match answer["kind"].as_str() {
             Some("no_config") => Exits::Missing,
+            // bad_config와, 앞 판의 서비스가 같은 일에 주던 kind 없는 실패.
             _ => Exits::Unreadable(text(&answer, "error").unwrap_or_default()),
         });
     }
@@ -165,7 +174,7 @@ pub fn read_command(line: &str) -> Result<(), Refused> {
     Err(match answer["kind"].as_str() {
         Some("busy") => Refused::Busy,
         Some("state_changed") => Refused::Stale(sentence),
-        Some("no_config") => Refused::NoConfig(sentence),
+        Some("no_config" | "bad_config") => Refused::NoConfig(sentence),
         _ => Refused::Failed(sentence),
     })
 }
@@ -233,7 +242,30 @@ mod tests {
             read_status(&status(
                 r#""state": "BLOCKED", "exit": null, "killswitch_active": true, "error": "해석 실패""#
             )),
-            Ok(Reply::BlockedUnknown)
+            Ok(Reply::BlockedUnknown {
+                killswitch_active: true
+            })
+        );
+        // 설정 파일을 읽지 못하면 차단표와 연결 프로세스만 온다.
+        assert_eq!(
+            read_status(
+                r#"{"ok": false, "kind": "no_config", "error": "설정 파일 없음", "killswitch_active": true, "connection_process": false}"#
+            ),
+            Ok(Reply::Unconfigured {
+                unreadable: None,
+                killswitch_active: true,
+                connection_process: false
+            })
+        );
+        assert_eq!(
+            read_status(
+                r#"{"ok": false, "kind": "bad_config", "error": "해석 실패", "killswitch_active": false, "connection_process": true}"#
+            ),
+            Ok(Reply::Unconfigured {
+                unreadable: Some("해석 실패".into()),
+                killswitch_active: false,
+                connection_process: true
+            })
         );
         let waiting = read_status(&status(
             r#""state": "BLOCKED", "exit": "home", "killswitch_active": true, "awaiting_recovery": true, "path": null"#,
@@ -248,6 +280,7 @@ mod tests {
             "서비스가 아님",
             "[]",
             r#"{"ok": false, "error": "설정 파일이 없음", "kind": "no_config"}"#,
+            r#"{"ok": false, "error": "그 밖의 실패", "kind": null, "killswitch_active": true, "connection_process": true}"#,
             r#"{"ok": true, "pending": null, "status": null}"#,
             &status(r#""state": "CONNECTED", "exit": "home""#),
             &status(r#""state": "CONNECTED", "exit": "home", "killswitch_active": true"#),

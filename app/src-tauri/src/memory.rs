@@ -83,6 +83,8 @@ pub struct Told {
     pub unresolved: Option<Unresolved>,
     /// 이 앱이 보낸 해제·취소가 진행 중이다. 기다리던 대로 끝나면 알리지 않는다.
     pub own_release: bool,
+    /// 설정 파일을 읽지 못하고 차단만 확인된 상태가 이어지기 시작한 때.
+    pub unconfigured_since: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -192,7 +194,7 @@ impl Memory {
                     leaving.since = now;
                 }
             }
-            Observed::OffBlocked(..) => {
+            Observed::OffBlocked(..) | Observed::Exposed | Observed::Unconfigured { .. } => {
                 self.firewall_note = false;
                 if !self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.leaving = None;
@@ -229,6 +231,10 @@ impl Memory {
                 active.state == ActiveState::Connecting && active.killswitch_active,
                 !active.killswitch_active,
             ),
+            Observed::Exposed => (false, true),
+            Observed::Unconfigured {
+                killswitch_active, ..
+            } => (false, !killswitch_active),
             _ => (false, false),
         };
         self.told.own_release = true;

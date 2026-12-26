@@ -2,7 +2,8 @@
 //! 실제 파이프, 권한, 상대 검증, 줄 형식, 실제로 걸리는 시간은 흉내 내지 않는다.
 //!
 //! 조작: 임시 폴더의 `homevpn-fake.txt`에 한 줄에 하나씩 적으면 다음 요청 때 읽고 파일을 지운다.
-//!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일
+//!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일(missing과 unreadable이면 상태 조회도 실패하고,
+//!                                          차단표와 연결 프로세스가 있는지만 준다. 연결된 상태면 프로세스가 있다)
 //!   service ok|stopped|hung|missing        서비스
 //!   state off|connecting|connected|recovering|blocked|lost   (lost는 차단됨인데 출구를 모름)
 //!   exit home|seoul                        지금 상태의 출구
@@ -113,6 +114,7 @@ impl Fake {
                 self.connecting_until = None;
                 self.starting_until = None;
                 self.lost = value == "lost";
+                self.off_rules |= self.lost;
                 let exit = self
                     .active
                     .take()
@@ -226,8 +228,25 @@ pub fn status() -> Result<Reply, Unreachable> {
         if fake.starting_until.is_some() {
             return Ok(Reply::Starting);
         }
+        let unreadable = match fake.config.as_str() {
+            "missing" => Some(None),
+            "unreadable" => Some(Some("설정 오류: exits.seoul.endpoint".to_string())),
+            _ => None,
+        };
+        if let Some(unreadable) = unreadable {
+            return Ok(Reply::Unconfigured {
+                unreadable,
+                killswitch_active: match &fake.active {
+                    Some(active) => active.killswitch_active,
+                    None => fake.off_rules,
+                },
+                connection_process: fake.active.is_some(),
+            });
+        }
         if fake.lost {
-            return Ok(Reply::BlockedUnknown);
+            return Ok(Reply::BlockedUnknown {
+                killswitch_active: fake.off_rules,
+            });
         }
         let Some(mut active) = fake.active.clone() else {
             return Ok(Reply::Off {
@@ -340,7 +359,9 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
         } else {
             state
         };
-        if seen != expected || (seen.is_none() && !fake.off_rules) {
+        // 설정 파일을 읽지 못하면 서비스는 본 상태를 대조하지 않고 푼다.
+        let unchecked = matches!(fake.config.as_str(), "missing" | "unreadable");
+        if !unchecked && (seen != expected || (seen.is_none() && !fake.off_rules)) {
             return Err(Refused::Stale("상태가 바뀌어 해제하지 않음".into()));
         }
         fake.lost = false;

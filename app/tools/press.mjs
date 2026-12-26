@@ -8,6 +8,7 @@
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> lost     답을 받지 못한 명령의 상자와 알림
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> noconfig 서비스가 설정 파일을 읽지 못할 때의 화면
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
 //                                                            <exe> --forget(켜 둔 시작 시 실행도 지운다), 앱 데이터 폴더의
@@ -81,6 +82,21 @@ try {
     await sleep(1500);
     console.log(`\n두 번째 실행의 종료 코드: ${code}`); windowShown();
     console.log('  같은 이름의 프로세스: ' + shell('tasklist /FI "IMAGENAME eq homevpn-app.exe" /NH').split('\n').length);
+    throw 'done';
+  }
+  if (mode === 'noconfig') {
+    // 서비스가 설정 파일을 읽지 못할 때의 네 조합과, 출구를 모르는 채 보호되지 않음(명세 15.15절, 15.13절).
+    await watch(2);
+    fake(['config missing']); await watch(6);
+    fake(['rules on']); await watch(6);
+    fake(['config ok', 'state connected']); await watch(6);
+    fake(['config unreadable']); await watch(6);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('그대로 두기'); await watch(1);
+    fake(['rules off']); await watch(6);
+    await click('연결 해제'); await watch(5, 250);
+    fake(['config ok', 'state lost', 'rules off']); await watch(6);
+    await click('해제 후 다시 연결'); await watch(6, 250);
     throw 'done';
   }
   if (mode === 'lost') {
