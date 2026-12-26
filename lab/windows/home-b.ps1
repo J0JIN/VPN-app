@@ -114,8 +114,10 @@ Start-Capture hb-transition
 $waiting = [Diagnostics.Stopwatch]::StartNew()
 [void]$holder.WaitForExit(15000)
 "  잠근 지 $([math]::Round($waiting.Elapsed.TotalSeconds, 1))초: 연결 프로세스 끝남 $($holder.HasExited)"
+$asked = [Diagnostics.Stopwatch]::StartNew()
 Invoke-HomeVpn $HomeConfig status, --json
-Check '5 잠긴 동안 status가 CONNECTED로 보고하지 않음' ($output -match '"state"' -and $output -notmatch '"CONNECTED"')   # 필터를 읽지 못해 killswitch_active는 false로 나온다(보호되지 않음 쪽으로 틀림)
+Check '5 잠긴 동안 status는 상태를 답하지 않고 확인하지 못했다고 알림' ($code -eq 2 -and $output -match '차단을 확인하지 못함' -and $output -notmatch '"state"|CONNECTED')
+Check '5 잠긴 동안 status가 10초 안에 끝남' ($asked.Elapsed.TotalSeconds -lt 10) "$([math]::Round($asked.Elapsed.TotalSeconds, 1))초"   # WFP를 기다리는 제한 5초(wfp.rs)에 여유를 둔 값. 서비스가 조회를 끊는 시간과 같다
 [void][N.F]::FwpmEngineClose0($engine)
 $waiting.Restart()
 [void]$holder.WaitForExit(30000)
