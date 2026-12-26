@@ -21,7 +21,7 @@ const toastLog = join(process.env.TEMP, 'homevpn-toasts.log');
 rmSync(toastLog, { force: true });
 // 개발 빌드의 시작 시 실행을 켜 둔 PC에서는 끝에 --forget을 부르지 않는다(그 등록까지 지운다).
 let hadRun = true;
-try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN', { stdio: 'ignore' }); } catch { hadRun = false; }
+try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN.Dev', { stdio: 'ignore' }); } catch { hadRun = false; }
 let exited = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
@@ -59,7 +59,7 @@ try {
   }
   if (mode === 'real') {
     const shell = command => { try { return execSync(command, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return '없음'; } };
-    const runValue = () => console.log('  Run 값: ' + shell('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN').split('\n').pop().trim());
+    const runValue = () => console.log('  Run 값: ' + shell('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN.Dev').split('\n').pop().trim());
     const windowShown = () => console.log('  창 핸들(창이 숨으면 다른 값이 된다): ' + shell(`powershell -NoProfile -Command "(Get-Process -Id ${app.pid}).MainWindowHandle"`));
     const toggle = async () => { await click('Windows 시작 시 실행'); await sleep(1500); console.log('  스위치: ' + await evaluate(`document.querySelector('.switch')?.getAttribute('aria-checked') + ' / ' + (document.querySelector('.setrow .failed')?.textContent ?? '실패 줄 없음')`)); runValue(); };
     await watch(2);

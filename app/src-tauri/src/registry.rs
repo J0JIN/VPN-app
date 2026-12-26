@@ -11,7 +11,8 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "HomeVPN";
+/// 개발 빌드는 설치된 앱의 등록을 덮어쓰지 않게 값의 이름을 가른다(앱 ID와 같은 규칙).
+const RUN_NAME: &str = crate::shell::APP_ID;
 const THEME_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 /// 읽는 문자열 값의 최대 길이(UTF-16 단위). 이보다 긴 값은 없는 것으로 본다.
 const STRING_LIMIT: usize = 1024;

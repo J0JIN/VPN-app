@@ -204,14 +204,12 @@ pub struct Tray {
     pub quit: Action,
 }
 
-/// Windows 알림(명세 15.7절).
+/// Windows 알림(명세 15.7절). 기본 종류로 보낸다: 지우거나 Windows의 만료(3일)까지 알림 센터에 남는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub kind: &'static str,
     pub title: String,
     pub text: String,
-    /// 닫을 때까지 남긴다(차단됨, 보호되지 않음).
-    pub keep: bool,
 }
 
 /// 알림의 버튼. 누르면 창을 띄우고 메인 화면으로 간다.
@@ -1309,7 +1307,6 @@ pub fn closed_toast() -> Toast {
         title: "HomeVPN은 트레이에서 계속 실행됩니다".into(),
         text: "연결 상태가 바뀌면 알려 드립니다. 끝내려면 트레이 아이콘을 오른쪽 클릭하세요."
             .into(),
-        keep: false,
     }
 }
 
@@ -1349,12 +1346,11 @@ pub fn toast(
 
 fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toast> {
     let screen = Screen::raw(observed);
-    let made = |kind, title: &str, text: String, keep| {
+    let made = |kind, title: &str, text: String| {
         Some(Toast {
             kind,
             title: title.into(),
             text,
-            keep,
         })
     };
     if let Screen::Unknown(reach) = screen {
@@ -1374,7 +1370,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             "unknown",
             "HomeVPN의 상태를 확인할 수 없습니다",
             format!("{first} 지금 보호되고 있는지 알 수 없습니다."),
-            false,
         );
     }
     let stage = if matches!(screen, Screen::Leaving) && late(memory, now) {
@@ -1436,7 +1431,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                     }
                     _ => unlock.into(),
                 },
-                true,
             )
         }
         // 복구를 기다리는 구간과 복구 중은 같은 종류다. 이어서 복구 중이 되어도 다시 알리지 않는다(명세 15.9절).
@@ -1447,13 +1441,11 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 "{full}{} 응답하지 않습니다. 스스로 다시 잇는지 지켜보고 있습니다.",
                 exit.as_ref()?.subject
             ),
-            false,
         ),
         Screen::Recovering(_) if before != Some("rechecking") => made(
             "recovering",
             "다시 연결하는 중",
             format!("회선이 끊겨 {full}{} 다시 잇고 있습니다.", exit.as_ref()?.toward),
-            false,
         ),
         // 누가 연결을 시작했는지는 가리지 않는다.
         Screen::On(active) if unresolved.is_some() => {
@@ -1470,14 +1462,12 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                     "다시 연결됨"
                 },
                 format!("{full}{path}. 인터넷을 쓸 수 있습니다."),
-                false,
             )
         }
         Screen::Unprotected(_) => made(
             "unprotected",
             "보호되지 않고 있습니다",
             "차단 규칙이 사라졌습니다. 인터넷이 VPN 밖으로 나갈 수 있습니다.".into(),
-            true,
         ),
         Screen::OffBlocked(_, vpn) => made(
             "blocked",
@@ -1487,7 +1477,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 Vpn::Unknown => "어느 출구에 연결돼 있었는지 알 수 없습니다. HomeVPN을 열어 차단을 푼 뒤 다시 연결하세요.",
             }
             .into(),
-            true,
         ),
         // 설정 파일이 없어도 꺼진 것은 같다.
         Screen::Off | Screen::NoConfig(_) => {
@@ -1506,7 +1495,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                         "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
                     }
                     .into(),
-                    false,
                 )
             };
             match origin {
@@ -1520,7 +1508,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                         "VPN 없이 지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
                     }
                     .into(),
-                    false,
                 ),
                 // 보호되지 않음에서 꺼진 것은 알리지 않는다(보호가 없다고 이미 알렸다).
                 Some(
@@ -1540,7 +1527,6 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 "해제가 끝나지 않았습니다"
             },
             "인터넷이 막힌 채일 수 있습니다. HomeVPN을 열어 확인하세요.".into(),
-            false,
         ),
         _ => None,
     }
@@ -2546,7 +2532,6 @@ mod tests {
         assert!(toasts(&mut memory(), &[(&Observed::Off, NOW), (&on, NOW)]).is_empty());
         let first = toast(&blocked, &mut memory(), false, NOW).unwrap();
         assert_eq!(first.text, "다시 연결하거나 해제해야 풀립니다.");
-        assert!(first.keep);
         let lost = Observed::OffBlocked(Config::Listed, Vpn::Unknown);
         assert_eq!(
             toasts(&mut memory(), &[(&lost, NOW), (&lost, NOW + 5)]),
