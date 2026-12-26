@@ -16,6 +16,7 @@
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
+//!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +37,7 @@ struct Fake {
     next: String,
     leave: String,
     fail: Option<String>,
+    lose: Option<String>,
     active: Option<Active>,
     /// 꺼짐인데 차단이 남았다.
     off_rules: bool,
@@ -93,6 +95,7 @@ impl Fake {
             "next" => self.next = value.into(),
             "leave" => self.leave = value.into(),
             "fail" => self.fail = Some(value.into()),
+            "lose" => self.lose = Some(value.into()),
             "stale" => self.stale = value == "on",
             // 항목의 글에는 빈칸이 있다. 줄의 나머지를 통째로 쓴다.
             "tray" => {
@@ -281,6 +284,9 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
         if !fake.reachable() {
             return Err(Refused::Unreachable);
         }
+        if fake.lose.take_if(|lose| lose == "connect").is_some() {
+            return Err(Refused::Unknown);
+        }
         if fake.failing("connect") {
             return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
         }
@@ -312,6 +318,9 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
     with(|fake| {
         if !fake.reachable() {
             return Err(Refused::Unreachable);
+        }
+        if fake.lose.take_if(|lose| lose == "disconnect").is_some() {
+            return Err(Refused::Unknown);
         }
         if fake.failing("disconnect") {
             return Err(Refused::Failed("차단표 삭제 실패".into()));

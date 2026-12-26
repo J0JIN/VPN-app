@@ -26,6 +26,8 @@ pub struct Leaving {
     /// 누르기 직전에 차단이 없었다.
     pub open: bool,
     pub since: u64,
+    /// 서비스가 연결을 시작하는 중(pending: connect)에 눌렀다. 서비스는 시작을 마친 뒤에야 해제를 시작한다.
+    pub waited_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +50,16 @@ pub enum FailureKind {
 pub struct Failure {
     pub kind: FailureKind,
     pub detail: String,
-    /// 명령이 서비스에 닿지 못했다. 전해졌는지 알 수 없다.
-    pub unreached: bool,
+    pub lost: Option<Lost>,
+}
+
+/// 서비스의 답 없이 끝난 명령(명세 15.12절).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// 보내지 못했다. 명령은 나가지 않았다.
+    Unsent,
+    /// 보냈는데 답을 받지 못했다. 됐는지 알 수 없다.
+    Unanswered,
 }
 
 /// 알림을 고르는 데 쓰는 기억(명세 15.7절).
@@ -135,6 +145,14 @@ impl Memory {
                 // 해제를 보냈는데 서비스가 아직 앞의 상태를 알리는 동안에는 누르기 직전의 기억을 지우지 않는다.
                 if !self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.leaving = None;
+                    // 해제를 기다리는 중이 아닌데 연결이 살아 있다. 이 앱의 해제는 되지 않은 것이다
+                    // (답 없이 끊긴 해제 뒤에 다른 곳에서 꺼지면 알려야 한다).
+                    if matches!(
+                        active.state,
+                        ActiveState::Connected | ActiveState::Recovering
+                    ) {
+                        self.told.own_release = false;
+                    }
                 }
                 let home = self.kind(&active.exit) == Some(Kind::Home);
                 let previous_state = match previous {
@@ -163,11 +181,16 @@ impl Memory {
             Observed::Pending => {
                 self.firewall_note = false;
                 // 앱을 다시 켜서 누가 무엇을 눌렀는지 모르면 해제로 본다.
-                self.leaving.get_or_insert(Leaving {
+                let leaving = self.leaving.get_or_insert(Leaving {
                     cancel: false,
                     open: false,
                     since: now,
+                    waited_start: false,
                 });
+                // 연결을 시작하는 중에 누른 취소는 서비스가 해제를 시작한 때부터 센다(명세 15.4절).
+                if std::mem::take(&mut leaving.waited_start) {
+                    leaving.since = now;
+                }
             }
             Observed::OffBlocked(..) => {
                 self.firewall_note = false;
@@ -210,9 +233,10 @@ impl Memory {
         };
         self.told.own_release = true;
         self.leaving = Some(Leaving {
-            cancel,
+            cancel: cancel || self.starting,
             open,
             since: now,
+            waited_start: self.starting,
         });
         self.busy = Some(Busy {
             act: "disconnect".into(),
@@ -309,12 +333,44 @@ mod tests {
             Some(Leaving {
                 cancel: true,
                 open: false,
-                since: 10
+                since: 10,
+                waited_start: false,
             })
         );
         memory.observe(Some(&connecting), &Observed::Pending, 11);
         memory.observe(Some(&Observed::Pending), &Observed::Off, 51);
         assert_eq!(memory.leaving, None);
+    }
+
+    #[test]
+    fn 답_없이_끊긴_해제는_연결이_살아_있으면_이_앱의_해제가_아니다() {
+        let mut memory = memory();
+        let connected = active(ActiveState::Connected);
+        let unknown = Observed::Unreachable(crate::view::Reach::Checking);
+        memory.pressed_disconnect(&connected, 10);
+        // 기다리는 동안에는 서비스가 아직 앞의 상태를 알려도 표시를 내리지 않는다.
+        memory.observe(Some(&connected), &connected, 11);
+        assert!(memory.told.own_release);
+        // 답 없이 끊겼고 서비스도 닿지 않다가, 다시 닿으니 연결이 그대로다.
+        memory.observe(Some(&connected), &unknown, 12);
+        assert!(memory.told.own_release);
+        memory.observe(Some(&unknown), &connected, 20);
+        assert!(!memory.told.own_release);
+    }
+
+    #[test]
+    fn 시작하는_중에_누른_취소는_해제가_시작된_때부터_센다() {
+        let mut memory = memory();
+        memory.starting = true;
+        // 차단됨에서 다시 연결을 누른 뒤다. 화면은 차단됨을 보고 있다.
+        let blocked = active(ActiveState::Blocked);
+        memory.pressed_disconnect(&blocked, 10);
+        memory.observe(Some(&blocked), &blocked, 40);
+        assert!(memory.leaving.as_ref().unwrap().waited_start);
+        memory.observe(Some(&blocked), &Observed::Pending, 50);
+        let leaving = memory.leaving.clone().unwrap();
+        assert!(leaving.cancel && !leaving.waited_start);
+        assert_eq!(leaving.since, 50);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //   cd src-tauri && cargo build --features fake
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> lost     답을 받지 못한 명령의 상자와 알림
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
 //                                                            <exe> --forget(켜 둔 시작 시 실행도 지운다), 앱 데이터 폴더의
@@ -80,6 +81,22 @@ try {
     await sleep(1500);
     console.log(`\n두 번째 실행의 종료 코드: ${code}`); windowShown();
     console.log('  같은 이름의 프로세스: ' + shell('tasklist /FI "IMAGENAME eq homevpn-app.exe" /NH').split('\n').length);
+    throw 'done';
+  }
+  if (mode === 'lost') {
+    // 답을 받지 못한 명령(명세 15.12절): 상태가 누르기 전과 같으면 상자, 뒤늦게 꺼지면 알림.
+    await watch(2);
+    fake(['lose connect']); await watch(1);
+    await click('집으로 연결'); await watch(4, 250);
+    await click('집으로 연결'); await watch(6);
+    fake(['lose disconnect']); await watch(1);
+    await click('연결 해제'); await watch(4, 250);
+    fake(['state off']); await watch(7);
+    // 서비스가 연결을 시작하는 중(pending: connect)에도 해제를 보낼 수 있다.
+    fake(['state blocked']); await watch(7);
+    fake(['pending connect']); await watch(3);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(5, 250);
     throw 'done';
   }
   await watch(2);

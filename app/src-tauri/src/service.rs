@@ -81,7 +81,10 @@ pub struct Unreachable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
+    /// 명령을 보내지 못했다. 서비스는 받지 않았다.
     Unreachable,
+    /// 명령을 보냈는데 답을 받지 못했다(기다리기를 그만뒀거나 답 없이 끊김). 서비스에서는 계속되고 있을 수 있다.
+    Unknown,
     /// 서비스가 알린 문장.
     Failed(String),
     /// 설정을 이유로 거부했다(no_config).
