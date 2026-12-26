@@ -335,12 +335,10 @@ function render(): void {
   const same = key && find(...key);
   const target = dialog
     ? (same && dialog.contains(same) ? same : dialog.querySelector<HTMLElement>('[data-focus]') ?? dialog.querySelector('button'))
-    : key
-      ? // 누른 버튼이 없어졌으면 그 화면의 첫 주 버튼, 없으면 제목.
-        same ?? app.querySelector<HTMLElement>('.btn.pri:not([aria-disabled])') ?? app.querySelector<HTMLElement>('h1') ?? app.querySelector('button')
-      : onTitle
-        ? app.querySelector<HTMLElement>('h1')
-        : null;
+    : key || onTitle
+      ? // 누른 버튼이 없어졌으면 그 화면의 첫 주 버튼, 없으면 제목. 제목에 가 있던 초점도 주 버튼이 생기면 그리로 간다.
+        (same || null) ?? app.querySelector<HTMLElement>('.btn.pri:not([aria-disabled])') ?? app.querySelector<HTMLElement>('h1') ?? app.querySelector('button')
+      : null;
   target?.focus({ preventScroll: true });
 }
 
