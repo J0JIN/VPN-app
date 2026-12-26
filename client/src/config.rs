@@ -224,6 +224,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
     if raw.connect_timeout_seconds == 0 {
         return Err("connect_timeout_seconds는 1 이상이어야 함".into());
     }
+    if raw.exits.contains_key("") || raw.homes.contains_key("") {
+        return Err("출구 이름은 비울 수 없음".into());
+    }
     let mut exits = BTreeMap::new();
     for (name, raw_exit) in raw.exits {
         let exit = parse_exit(&name, raw_exit)?;
@@ -275,6 +278,12 @@ mod tests {
   }}
 }}"#
         )
+    }
+
+    #[test]
+    fn empty_exit_name_is_an_error() {
+        let error = parse(&sample("").replace("\"seoul\"", "\"\"")).unwrap_err();
+        assert!(error.contains("출구 이름"), "{error}");
     }
 
     #[test]
