@@ -112,11 +112,14 @@ Start-Sleep 2
 Check '2 정한 사용자: 시작' ($answer -eq 'code=0' -and (Get-Service HomeVPN).Status -eq 'Running')
 
 '== 3. 연결'
-Send-Agent user (Connect-Text home)
+Send-Agent user "$(Connect-Text home); `"보냄=`$SentAt`""
 Wait-PipeState CONNECTED
 $answer = Receive-Agent user
 Check '3 정한 사용자의 연결' ($answer -match '"ok":true')
-Check '3 보호되지 않는 상태로 보인 적이 없음' ($seen[$seen.Count - 1] -eq 'CONNECTED/True' -and -not ($seen -match '/False|오류'))
+# 연결을 보내기 전에 시작한 조회는 꺼짐이 맞다. 그 뒤에 시작한 조회만 본다
+$sent = [long][regex]::Match($answer, '보냄=(\d+)').Groups[1].Value
+$after = @($polls | Where-Object { $sent -and $_.begun -gt $sent } | ForEach-Object text)
+Check '3 연결을 보낸 뒤 보호되지 않는 상태로 보인 적이 없음' ($after.Count -gt 1 -and $after[-1] -eq 'CONNECTED/True' -and -not ($after -match '/False|오류')) "보낸 뒤 $($after.Count), 전 $($polls.Count - $after.Count)"
 $connected = @(Get-ConnectProcess)
 Check '3 연결 프로세스 하나, 필터 수' ($connected.Count -eq 1 -and (Get-OwnFilterCount) -eq $FiltersHomeConnected) "$($connected.Count), $(Get-OwnFilterCount)"
 $address = "$(& curl.exe -4 -s -m 5 -w ' curl=%{errormsg} %{time_total}s' http://1.1.1.1/)".Trim()
@@ -125,6 +128,11 @@ $answer = Invoke-Agent user (Connect-Text home)
 Check '3 연결 중의 연결은 거부' ($answer -match '이미 연결돼')
 $answer = Invoke-Agent user (Connect-Text seoul)
 Check '3 다른 출구는 거부' ($answer -match '먼저 해제' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+Send-Agent user "1..3 | ForEach-Object { $(Connect-Text home); Start-Sleep -Milliseconds 400; $(Connect-Text seoul); Start-Sleep -Milliseconds 400 }"
+$during = @(while (-not (Test-Path 'C:\Users\Public\hvsvc-user\answer.txt')) { Get-StatusText (Get-PipeStatus); Start-Sleep -Milliseconds 20 })
+$answer = Receive-Agent user
+$refused = [regex]::Matches($answer, '이미 연결돼|먼저 해제').Count
+Check '3 거부된 연결은 조회에 보이지 않음' ($refused -eq 6 -and $during.Count -gt 20 -and -not ($during -ne 'CONNECTED/True')) "거부 $refused, 조회 $($during.Count): $(($during | Group-Object | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ')"
 $answer = Invoke-Agent user (Disconnect-Text BLOCKED)
 Check '3 본 상태와 다르면 해제하지 않음' ($answer -match '"kind":"state_changed"' -and (Get-OwnFilterCount) -eq $FiltersHomeConnected)
 $saved = (Get-Item "$Data\state\state.json").LastWriteTime

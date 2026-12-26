@@ -16,6 +16,7 @@ function Ask([string]$Request) {
         $client.Connect(5000)
         $bytes = [Text.Encoding]::UTF8.GetBytes("$Request`n")
         $client.Write($bytes, 0, $bytes.Length)
+        $global:SentAt = [Diagnostics.Stopwatch]::GetTimestamp()   # 부팅 뒤의 값이라 다른 프로세스의 것과 견줄 수 있다
         (New-Object IO.StreamReader($client, [Text.Encoding]::UTF8)).ReadLine()
     } catch { "예외 $($_.Exception.GetBaseException().GetType().Name)" } finally { $client.Dispose() }
 }
@@ -112,12 +113,16 @@ function Wait-Recovery { # 응답이 끊긴 집 연결은 15초 동안 스스로
     while ((Get-PipeStatus).status.awaiting_recovery -and $watch.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 200 }
     $script:recovery = [math]::Round($watch.Elapsed.TotalSeconds, 1)
 }
-function Wait-PipeState([string]$State, [int]$Seconds = 40) { # 그동안 본 것을 $script:seen에 모은다
+function Get-StatusText($Status) { if ($Status.pending) { "pending:$($Status.pending.command)" } elseif ($Status.status) { "$($Status.status.state)/$($Status.status.killswitch_active)" } else { "오류:$($Status.error)" } }
+function Wait-PipeState([string]$State, [int]$Seconds = 40) { # 그동안 본 것을 $script:seen에, 조회를 시작한 때와 함께 $script:polls에 모은다
     $script:seen = New-Object Collections.Generic.List[string]
+    $script:polls = New-Object Collections.Generic.List[object]
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
+        $begun = [Diagnostics.Stopwatch]::GetTimestamp()
         $status = Get-PipeStatus
-        $text = if ($status.pending) { "pending:$($status.pending.command)" } elseif ($status.status) { "$($status.status.state)/$($status.status.killswitch_active)" } else { "오류:$($status.error)" }
+        $text = Get-StatusText $status
+        $polls.Add([pscustomobject]@{ begun = $begun; text = $text })
         if (-not $seen.Count -or $seen[$seen.Count - 1] -ne $text) { $seen.Add($text) }
         if ($status.status.state -eq $State) { break }
         Start-Sleep -Milliseconds 100
