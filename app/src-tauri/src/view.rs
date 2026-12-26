@@ -1401,11 +1401,14 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
         return None;
     }
     let own_release = told.own_release;
-    told.own_release &= stage == "leaving";
     // 해제하는 중을 거쳐 꺼졌으면 그 앞의 상태로 가른다. 조회 시점에 따라 해제하는 중을 못 볼 수도 있다.
     let leaving = |stage| matches!(stage, Some("leaving" | "leaving-late"));
-    if !leaving(before) {
-        told.before_leaving = before;
+    // 같은 상태로 다시 온 것(확인 불가를 거친 연결됨)은 진행 중인 이 앱의 해제를 잊지 않는다.
+    if before != Some(stage) {
+        told.own_release &= stage == "leaving";
+        if !leaving(before) {
+            told.before_leaving = before;
+        }
     }
     let origin = if leaving(before) {
         told.before_leaving
@@ -2684,6 +2687,33 @@ mod tests {
                 titles
             );
         }
+
+        // 꺼짐 → 확인 불가(알림) → 꺼짐은 조용하고, 그 뒤의 새 연결도 조용하다.
+        let mut memory = self::memory();
+        toast(&off, &mut memory, false, NOW);
+        memory.unreachable_since = Some((NOW, crate::service::Health::Stopped));
+        let late = NOW + UNKNOWN_TOAST_SECONDS;
+        assert!(toast(&unknown, &mut memory, false, late).is_some());
+        let steps = [(&off, late + 1), (&connecting, late + 2), (&on, late + 3)];
+        assert!(toasts(&mut memory, &steps).is_empty());
+
+        // 창이 앞이라 나가지 않은 나쁜 소식은 표시를 세우지 않는다.
+        let mut memory = self::memory();
+        assert!(toast(&blocked, &mut memory, true, NOW).is_none());
+        assert!(toast(&on, &mut memory, false, NOW + 1).is_none());
+
+        // 해제의 답을 기다리는 동안 확인 불가를 거쳐 연결됨으로 돌아와도 이 앱의 해제는 잊지 않는다.
+        let mut memory = self::memory();
+        toast(&on, &mut memory, false, NOW);
+        memory.pressed_disconnect(&on, NOW);
+        memory.unreachable_since = Some((NOW, crate::service::Health::Stopped));
+        toast(&unknown, &mut memory, false, late);
+        let steps = [
+            (&on, late + 1),
+            (&Observed::Pending, late + 2),
+            (&off, late + 3),
+        ];
+        assert_eq!(toasts(&mut memory, &steps), ["연결이 확인됐습니다"]);
 
         // 연결됨이 꺼지는 순간 설정 파일이 없으면 연결하라고 하지 않는다.
         let mut memory = self::memory();

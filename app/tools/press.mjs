@@ -7,7 +7,7 @@
 //   cd src-tauri && cargo build --features fake
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
-//   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 켰다 끄고, 창을 닫아 숨기고,
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
 //                                                            <exe> --forget, 앱 데이터 폴더의 closed-once 파일, 알림 센터
 // real이 아니면 실제 알림은 띄우지 않고(HOMEVPN_QUIET_TOASTS) 보낸 알림의 기록만 끝에 찍는다. 창을 닫지 않는다.
@@ -19,6 +19,9 @@ const [exe, mode] = process.argv.slice(2);
 const fakeFile = join(process.env.TEMP, 'homevpn-fake.txt');
 const toastLog = join(process.env.TEMP, 'homevpn-toasts.log');
 rmSync(toastLog, { force: true });
+// 개발 빌드의 시작 시 실행을 켜 둔 PC에서는 끝에 --forget을 부르지 않는다(그 등록까지 지운다).
+let hadRun = true;
+try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN', { stdio: 'ignore' }); } catch { hadRun = false; }
 let exited = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
@@ -62,7 +65,7 @@ try {
     await watch(2);
     console.log('  앱 ID: ' + shell('reg query HKCU\\Software\\Classes\\AppUserModelId\\HomeVPN.Dev').replace(/\s+/g, ' '));
     await click('설정'); await sleep(500);
-    runValue(); await toggle(); await toggle(); await toggle();
+    runValue(); await toggle(); await toggle();
     await click('뒤로'); await watch(1);
     windowShown();
     fake(['tray (창 닫기)']); await sleep(4000); windowShown();
@@ -113,7 +116,7 @@ try {
 } finally {
   app.kill(); socket.close();
   // 앱은 켜질 때 알림에 보일 이름을 사용자 레지스트리에 적는다. 이 PC에 손대지 않는 방식에서는 도로 지운다.
-  if (mode !== 'real') execSync(`"${exe}" --forget`);
+  if (mode !== 'real' && !hadRun) execSync(`"${exe}" --forget`);
   // 디버그 빌드가 남긴 알림 기록(시각, 종류, 제목). 실제 알림은 HOMEVPN_QUIET_TOASTS로 띄우지 않았다.
   console.log('\n알림 기록:\n' + (existsSync(toastLog) ? readFileSync(toastLog, 'utf8') : '(없음)'));
 }

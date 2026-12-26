@@ -147,8 +147,12 @@ impl Worker {
     fn poll(&mut self) {
         let now = now();
         let next = self.ask(now, false);
-        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다.
-        self.memory.autostart = registry::autostart();
+        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다. 바뀌었으면 실패 줄은 옛말이다.
+        let autostart = registry::autostart();
+        if autostart != self.memory.autostart {
+            self.memory.autostart_failed = false;
+        }
+        self.memory.autostart = autostart;
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
@@ -457,7 +461,11 @@ fn main() {
                 app: app.app_handle().clone(),
                 latest,
                 messages,
-                memory: Memory::default(),
+                // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다.
+                memory: Memory {
+                    autostart: registry::autostart(),
+                    ..Memory::default()
+                },
                 observed: None,
                 in_flight: false,
                 then_connect: None,

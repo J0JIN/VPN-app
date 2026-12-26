@@ -98,7 +98,7 @@ pub fn setup(app: &AppHandle, first: &Tray) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    update(app, first, false);
+    update(app, first, crate::registry::light_taskbar());
     Ok(())
 }
 

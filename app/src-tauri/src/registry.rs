@@ -92,21 +92,34 @@ fn delete_value(key: &str, name: &str) {
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) };
 }
 
+/// 등록된 명령이 이 실행 파일의 것인지. Windows의 경로는 대소문자를 가리지 않는다.
+fn same_command(registered: &str, ours: &str) -> bool {
+    registered.to_lowercase() == ours.to_lowercase()
+}
+
 /// 지금 이 실행 파일이 시작 시 실행에 등록돼 있다. 다른 경로의 등록은 꺼진 것으로 본다(켜면 덮어쓴다).
 pub fn autostart() -> bool {
     let ours = std::env::current_exe().map(|path| run_command(&path));
-    ours.is_ok_and(|ours| read_string(RUN_KEY, RUN_NAME) == Some(ours))
+    let registered = read_string(RUN_KEY, RUN_NAME);
+    matches!((registered, ours), (Some(registered), Ok(ours)) if same_command(&registered, &ours))
 }
 
 /// 바꾼 뒤 다시 읽어 바란 대로 됐는지 돌려준다.
 pub fn set_autostart(on: bool) -> bool {
-    match std::env::current_exe() {
-        Ok(path) if on => {
-            write_string(RUN_KEY, RUN_NAME, &run_command(&path));
-        }
-        _ => delete_value(RUN_KEY, RUN_NAME),
+    if !on {
+        delete_value(RUN_KEY, RUN_NAME);
+        return !autostart();
     }
-    autostart() == on
+    let Ok(path) = std::env::current_exe() else {
+        return false;
+    };
+    write_string(RUN_KEY, RUN_NAME, &run_command(&path));
+    let registered = autostart();
+    if !registered {
+        // 읽어서 확인하지 못한 값(너무 긴 경로)을 남기면 스위치로도 --forget으로도 지울 수 없다.
+        delete_value(RUN_KEY, RUN_NAME);
+    }
+    registered
 }
 
 /// 작업 표시줄이 밝다. 값이 없으면(옛 Windows) 어두운 것으로 본다.
@@ -122,7 +135,8 @@ pub fn register_app_id(app_id: &str, display_name: &str) {
     }
 }
 
-/// 이 앱이 사용자 레지스트리에 쓴 것을 지운다(`--forget`). 제거 프로그램이 부른다.
+/// 이 앱이 사용자 레지스트리에 쓴 것을 지운다(`--forget`). 제거 프로그램이 앱을 끝낸 뒤에 부른다
+/// (떠 있는 앱은 다시 켤 때까지 알림의 이름을 잃는다).
 pub fn forget(app_id: &str) {
     // 다른 경로의 실행 파일(설치된 앱과 개발 빌드)이 등록한 것은 두고 간다.
     if autostart() {
@@ -143,5 +157,13 @@ mod tests {
             run_command(path),
             r#""C:\Program Files\HomeVPN\homevpn-app.exe" --hidden"#
         );
+        assert!(same_command(
+            &run_command(path),
+            &run_command(Path::new(r"c:\program files\homevpn\HOMEVPN-APP.EXE"))
+        ));
+        assert!(!same_command(
+            &run_command(path),
+            r#""C:\other\homevpn-app.exe" --hidden"#
+        ));
     }
 }
