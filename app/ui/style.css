@@ -77,6 +77,11 @@ h3{font-size:12px;color:var(--text2);font-weight:600}
 .setrow{display:flex;gap:12px;align-items:center;font-size:13px}
 .setrow div{flex:1;min-width:0}
 .setrow small{display:block;color:var(--text2);font-size:12.5px}
+.setrow small.failed{color:var(--text);font-weight:600}
+.switch{width:40px;height:22px;border-radius:11px;border:1.5px solid var(--text2);background:var(--surface);padding:0;flex:none;position:relative}
+.switch i{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--text2)}
+.switch[aria-checked=true]{background:var(--accent);border-color:var(--accent)}
+.switch[aria-checked=true] i{left:21px;background:var(--on-accent)}
 
 .route{display:flex;flex-direction:column;align-items:stretch}
 .node{display:flex;align-items:center;gap:12px;font-size:13px;line-height:1.25}

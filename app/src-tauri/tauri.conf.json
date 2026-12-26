@@ -15,6 +15,7 @@
         "title": "HomeVPN",
         "width": 400,
         "height": 560,
+        "visible": false,
         "resizable": false,
         "maximizable": false
       }

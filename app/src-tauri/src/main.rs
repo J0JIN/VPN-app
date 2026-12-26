@@ -6,9 +6,11 @@ compile_error!("가짜 서비스(fake)는 릴리스 빌드에 넣지 않는다")
 #[cfg(feature = "fake")]
 mod fake;
 mod memory;
+mod registry;
 // 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
 #[cfg_attr(not(feature = "fake"), allow(dead_code))]
 mod service;
+mod shell;
 mod view;
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -16,11 +18,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use memory::{Failure, FailureKind, Memory};
 use service::{ActiveState, Exits, Refused, Reply};
-use view::{Config, Observed, Reach, View};
+use view::{Config, Observed, Reach, View, Vpn};
 
 /// 연결·복구·해제 중과 서비스가 답하지 않을 때의 조회 주기. 지난 시간 표시도 이 주기로 다시 계산한다.
 const TICK: Duration = Duration::from_secs(1);
@@ -87,6 +89,10 @@ impl Worker {
                     self.publish(true);
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    #[cfg(feature = "fake")]
+                    if let Some(label) = fake::take_tray() {
+                        shell::press(&self.app, &label);
+                    }
                     ticks_since_poll += 1;
                     if self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
                         self.poll();
@@ -100,7 +106,7 @@ impl Worker {
     }
 
     fn fast(&self) -> bool {
-        if self.in_flight || self.memory.busy.is_some() || self.memory.starting_elsewhere {
+        if self.in_flight || self.memory.busy.is_some() || self.memory.starting {
             return true;
         }
         match &self.observed {
@@ -112,26 +118,41 @@ impl Worker {
                     )
             }
             Some(Observed::Pending | Observed::Unreachable(_)) | None => true,
-            Some(Observed::Off | Observed::OffBlocked(_) | Observed::NoConfig { .. }) => false,
+            Some(Observed::Off | Observed::OffBlocked(..) | Observed::NoConfig { .. }) => false,
         }
     }
 
     /// 명령 뒤에는 화면이 같아도 보낸다.
-    fn publish(&self, always: bool) {
+    fn publish(&mut self, always: bool) {
         let Some(observed) = &self.observed else {
             return;
         };
-        let made = view::view(observed, &self.memory, now());
-        let mut latest = self.latest.lock().unwrap();
-        if always || *latest != made {
-            *latest = made;
-            let _ = self.app.emit("view", &*latest);
+        let now = now();
+        let made = view::view(observed, &self.memory, now);
+        // 창이 숨어 있어도 트레이는 따라간다. 알림보다 먼저 바꾼다.
+        shell::update(&self.app, &made.tray, registry::light_taskbar());
+        {
+            let mut latest = self.latest.lock().unwrap();
+            if always || *latest != made {
+                *latest = made;
+                let _ = self.app.emit("view", &*latest);
+            }
+        }
+        let foreground = shell::foreground(&self.app);
+        if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
+            shell::notify(&self.app, &toast);
         }
     }
 
     fn poll(&mut self) {
         let now = now();
         let next = self.ask(now, false);
+        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다. 바뀌었으면 실패 줄은 옛말이다.
+        let autostart = registry::autostart();
+        if autostart != self.memory.autostart {
+            self.memory.autostart_failed = None;
+        }
+        self.memory.autostart = autostart;
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
@@ -141,7 +162,7 @@ impl Worker {
             Observed::Off | Observed::Active(_) | Observed::Pending => {
                 (None, late && self.then_connect.take().is_some())
             }
-            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(_) => {
+            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(..) => {
                 (None, self.then_connect.take().is_some())
             }
         };
@@ -167,15 +188,14 @@ impl Worker {
         let unreachable =
             |memory: &mut Memory| Observed::Unreachable(memory.reach(service::health(), now));
         let status = service::status();
-        self.memory.starting_elsewhere =
-            status == Ok(Reply::Starting) && self.memory.busy.is_none();
+        self.memory.starting = status == Ok(Reply::Starting);
         match status {
             Err(_) => unreachable(&mut self.memory),
             Ok(Reply::Pending) => Observed::Pending,
             // 차단이 걸렸는지 서비스가 아직 확인하지 못했다. 보던 화면을 그대로 두고(누른 버튼은 진행 표시),
             // 본 것이 없으면 확인 중으로 둔다. "연결하는 중"은 차단이 걸렸다는 뜻이라 앞질러 그리지 않는다.
             Ok(Reply::Starting) => match &self.observed {
-                Some(seen @ (Observed::Off | Observed::OffBlocked(_))) => seen.clone(),
+                Some(seen @ (Observed::Off | Observed::OffBlocked(..))) => seen.clone(),
                 // 차단됨에서 누른 다시 연결. 연결됨 같은 다른 상태를 보던 중이면 그 화면을 남기지 않는다.
                 Some(Observed::Active(seen)) if seen.state == ActiveState::Blocked => {
                     Observed::Active(seen.clone())
@@ -199,17 +219,12 @@ impl Worker {
                 }
                 Observed::Active(active)
             }
-            Ok(Reply::Off { killswitch_active }) => match self.exits() {
+            Ok(Reply::BlockedUnknown) => self.blocked(Vpn::Unknown, now),
+            Ok(Reply::Off {
+                killswitch_active: true,
+            }) => self.blocked(Vpn::Off, now),
+            Ok(Reply::Off { .. }) => match self.exits() {
                 Err(_) => unreachable(&mut self.memory),
-                // 차단이 남았으면 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
-                Ok(Exits::Missing) if killswitch_active => Observed::OffBlocked(Config::Missing),
-                Ok(Exits::Unreadable(_)) if killswitch_active => {
-                    Observed::OffBlocked(Config::Unreadable)
-                }
-                Ok(Exits::List { exits, .. }) if killswitch_active && exits.is_empty() => {
-                    Observed::OffBlocked(Config::Unreadable)
-                }
-                Ok(Exits::List { .. }) if killswitch_active => Observed::OffBlocked(Config::Listed),
                 Ok(Exits::Missing) => Observed::NoConfig { unreadable: None },
                 Ok(Exits::Unreadable(sentence)) => Observed::NoConfig {
                     unreadable: Some(sentence),
@@ -220,6 +235,18 @@ impl Worker {
                 Ok(Exits::List { .. }) => Observed::Off,
             },
         }
+    }
+
+    /// 막혀 있는데 서비스가 출구를 모른다. 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
+    fn blocked(&mut self, vpn: Vpn, now: u64) -> Observed {
+        let config = match self.exits() {
+            Err(_) => return Observed::Unreachable(self.memory.reach(service::health(), now)),
+            Ok(Exits::Missing) => Config::Missing,
+            Ok(Exits::Unreadable(_)) => Config::Unreadable,
+            Ok(Exits::List { exits, .. }) if exits.is_empty() => Config::Unreadable,
+            Ok(Exits::List { .. }) => Config::Listed,
+        };
+        Observed::OffBlocked(config, vpn)
     }
 
     fn exits(&mut self) -> Result<Exits, service::Unreachable> {
@@ -239,6 +266,14 @@ impl Worker {
     }
 
     fn act(&mut self, name: &str, argument: Option<String>) {
+        // 서비스와 무관하다. 명령의 답을 기다리는 중에도 되고, 실패 상자와 예약한 연결을 건드리지 않는다.
+        if name == "toggleAutostart" {
+            let wanted = !registry::autostart();
+            let changed = registry::set_autostart(wanted);
+            self.memory.autostart_failed = (!changed).then_some(wanted);
+            self.memory.autostart = registry::autostart();
+            return;
+        }
         // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다. 실제 서비스에서는 연결의 답이 늦으면
         // 그동안 해제가 먹지 않는다. 파이프를 넣을 때 고친다. 그때까지는 버려진 해제를 상자로 알린다.
         if self.in_flight {
@@ -291,8 +326,17 @@ impl Worker {
     fn disconnect(&mut self) {
         let (current, seen) = match &self.observed {
             Some(current @ Observed::Active(active)) => (current, Some(active.state)),
-            Some(current @ Observed::OffBlocked(_)) => (current, None),
+            Some(current @ Observed::OffBlocked(_, Vpn::Off)) => (current, None),
+            Some(current @ Observed::OffBlocked(_, Vpn::Unknown)) => {
+                (current, Some(ActiveState::Blocked))
+            }
             _ => return,
+        };
+        // 서비스가 연결을 막 받은 동안에는 그 연결을 해제한다(명세 15.4절).
+        let seen = if self.memory.starting {
+            Some(ActiveState::Connecting)
+        } else {
+            seen
         };
         self.memory.pressed_disconnect(current, now());
         self.send(Sent::Disconnect, move || service::disconnect(seen));
@@ -313,6 +357,8 @@ impl Worker {
             self.memory.busy = None;
         }
         if result.is_err() {
+            // 거부된 명령은 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
+            self.memory.told.own_release = false;
             self.memory.leaving = None;
             self.then_connect = None;
         }
@@ -322,7 +368,7 @@ impl Worker {
         let tell = matches!(
             (&self.observed, sent),
             (_, Sent::Start)
-                | (Some(Observed::Active(_) | Observed::OffBlocked(_)), _)
+                | (Some(Observed::Active(_) | Observed::OffBlocked(..)), _)
                 | (Some(Observed::Off), Sent::Connect)
         );
         let Err(refused) = result else {
@@ -358,11 +404,30 @@ fn current(shared: State<Shared>) -> View {
 }
 
 #[tauri::command]
-fn act(shared: State<Shared>, name: String, argument: Option<String>) {
+fn act(app: AppHandle, shared: State<Shared>, name: String, argument: Option<String>) {
+    // 끝내기는 앱만 끝낸다. VPN과 차단은 서비스가 쥐고 있어 달라지지 않는다.
+    if name == "quit" {
+        app.exit(0);
+        return;
+    }
     let _ = shared.messages.send(Message::Act { name, argument });
 }
 
+/// 화면이 메인인지 알린다. 알림을 낼지 정할 때 쓴다.
+#[tauri::command]
+fn screen(shell: State<shell::Shell>, main: bool) {
+    shell
+        .main_screen
+        .store(main, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn main() {
+    // 제거 프로그램이 부른다. 이 앱이 사용자 레지스트리에 쓴 것(시작 시 실행, 알림의 앱 이름)을 지우고 끝난다.
+    if std::env::args().any(|argument| argument == "--forget") {
+        registry::forget(shell::APP_ID);
+        return;
+    }
+    registry::register_app_id(shell::APP_ID, shell::APP_NAME);
     let (messages, received) = channel();
     // 첫 답을 받기 전의 모습.
     let waiting = view::view(
@@ -372,17 +437,36 @@ fn main() {
     );
     let latest = Arc::new(Mutex::new(waiting));
     tauri::Builder::default()
+        // 다시 실행하면 첫 프로세스가 창을 앞으로 가져온다. 다른 플러그인보다 먼저 등록한다.
+        .plugin(tauri_plugin_single_instance::init(
+            |app, _arguments, _folder| shell::show(app),
+        ))
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                shell::closed(window.app_handle());
+            }
+        })
         .manage(Shared {
             messages: messages.clone(),
             latest: latest.clone(),
         })
-        .invoke_handler(tauri::generate_handler![current, act])
+        .invoke_handler(tauri::generate_handler![current, act, screen])
         .setup(move |app| {
+            shell::setup(app.app_handle(), &latest.lock().unwrap().tray)?;
+            // "Windows 시작 시 실행"으로 뜬 때에는 창 없이 트레이에만 있는다.
+            if !std::env::args().any(|argument| argument == "--hidden") {
+                shell::show(app.app_handle());
+            }
             let worker = Worker {
                 app: app.app_handle().clone(),
                 latest,
                 messages,
-                memory: Memory::default(),
+                // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다.
+                memory: Memory {
+                    autostart: registry::autostart(),
+                    ..Memory::default()
+                },
                 observed: None,
                 in_flight: false,
                 then_connect: None,
