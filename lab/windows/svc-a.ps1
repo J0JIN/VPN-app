@@ -4,6 +4,12 @@ Remove-Item "$Results\sa-*.pcapng" -ErrorAction SilentlyContinue
 New-HomeConfig $ServiceConfig
 if (Get-Service HomeVPN -ErrorAction SilentlyContinue) { Invoke-HomeVpn $ServiceConfig service, uninstall }
 Invoke-HomeVpn $ServiceConfig disconnect
+$undecided = 0
+Add-Type -Namespace Wfp -Name Native -MemberDefinition @'
+[DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] public static extern uint FwpmEngineOpen0(string server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+'@
 $firewall = { @(Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue).Count }
 $firewallBefore = & $firewall
 
@@ -49,6 +55,21 @@ Move-Item $ServiceConfig "$ServiceConfig.away"
 $answer = Invoke-Agent user (Request '{"command":"status"}')
 Move-Item "$ServiceConfig.away" $ServiceConfig
 Check '2 설정 파일 없음을 따로 알리고, 막혀 있지 않음도 알림' ($answer -match '"kind":"no_config"' -and $answer -match '"killswitch_active":false' -and $answer -match '"connection_process":false')
+Move-Item $Data "$Data.away"
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '2 설정 폴더가 없으면 설정 없음' ($answer -match '"kind":"no_config"')
+# 일반 사용자가 빈자리에 같은 이름의 폴더와 가짜 설정, 가짜 상태를 만든다. 표식은 응답 어디에도 나오면 안 된다
+$fake = [IO.File]::ReadAllText("$Data.away\config.json") | ConvertFrom-Json
+$fake.state_dir = 'C:\Users\Public\hvsvc-user\state'
+[IO.File]::WriteAllText('C:\Users\Public\hvsvc-user\fake.json', ($fake | ConvertTo-Json -Depth 5))
+$answer = Invoke-Agent user 'New-Item -ItemType Directory C:\ProgramData\HomeVPN, C:\Users\Public\hvsvc-user\state | Out-Null; [IO.File]::WriteAllText("C:\Users\Public\hvsvc-user\state\state.json", "{`"exit`":`"leak-marker`",`"state`":`"leak-marker`"}"); Copy-Item C:\Users\Public\hvsvc-user\fake.json C:\ProgramData\HomeVPN\config.json; "만듦 $(Test-Path C:\ProgramData\HomeVPN\config.json)"'
+Check '2 일반 사용자가 가짜 설정 폴더를 만듦(시험이 유효함)' ($answer -eq '만듦 True')
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '2 가짜 설정은 읽지 않고 상태도 믿지 않음' ($answer -match '"kind":"bad_config"' -and $answer -match '관리자만' -and $answer -match '"killswitch_active":false' -and $answer -notmatch 'leak-marker') $answer
+$answer = Invoke-Agent user (Request '{"command":"exits"}')
+Check '2 가짜 설정의 출구 목록도 주지 않음' ($answer -match '"kind":"bad_config"' -and $answer -notmatch '"exits"')
+Remove-Item $Data -Recurse -Force
+Move-Item "$Data.away" $Data
 $answer = Invoke-Agent user (Request '{"command":"status","config":"C:\\x.json"}')
 Check '2 모르는 필드는 거부' ($answer -match '"ok":false')
 $answer = Invoke-Agent user (Connect-Text 'nowhere')
@@ -58,8 +79,10 @@ $logs = { "$(Get-ChildItem $Data -Recurse -Filter '*connect.log' | ForEach-Objec
 $before = & $logs
 $answer = Invoke-Agent user (Connect-Text home)
 Check '2 설치 뒤에 권한이 풀린 파일이 생기면 연결을 거부' ($answer -match '관리자만' -and -not (Get-ConnectProcess) -and (Get-OwnFilterCount) -eq 0)
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '2 그때의 조회는 설정 오류이고 막혀 있지 않음도 알림' ($answer -match '"kind":"bad_config"' -and $answer -match '관리자만' -and $answer -match '"killswitch_active":false' -and $answer -match '"connection_process":false')
 $answer = Invoke-Agent user (Disconnect-Text DISCONNECTED)
-Check '2 그때의 해제는 파일을 건드리지 않음' ($answer -match '상태 파일은 남김' -and (& $logs) -eq $before)
+Check '2 그때의 해제는 파일을 건드리지 않음' ($answer -match '"seen_checked":false' -and (& $logs) -eq $before)
 Remove-Item $loose
 $outside = 'C:\Users\Public\hvsvc-ca.pem'
 $original = [IO.File]::ReadAllText($ServiceConfig)
@@ -72,7 +95,7 @@ Check '2 일반 사용자가 바꿀 수 있는 곳의 CA는 거부' ($answer -ma
 [IO.File]::WriteAllText($ServiceConfig, $original)
 Remove-Item $outside
 $answer = Invoke-Agent user 'try { $p = New-Object IO.Pipes.NamedPipeServerStream("HomeVPN", "InOut", 4); "만들어짐" } catch { $_.Exception.GetBaseException().GetType().Name }'
-Check '2 같은 이름의 파이프를 만들지 못함' ($answer -ne '만들어짐' -and $answer -ne '답 없음')
+Check '2 같은 이름의 파이프를 만들지 못함' ($answer.Trim() -eq 'UnauthorizedAccessException') $answer   # 자리가 다 찼다는 IOException은 권한을 막았다는 증거가 아니다
 $answer = Invoke-Agent other (Request '{"command":"status"}')
 Check '2 다른 계정(LOCAL SERVICE)은 거부' ($answer -match 'UnauthorizedAccessException')
 $answer = Invoke-Agent user 'sc.exe stop HomeVPN; "code=$LASTEXITCODE"; sc.exe config HomeVPN start= disabled; "code=$LASTEXITCODE"; sc.exe delete HomeVPN; "code=$LASTEXITCODE"'
@@ -136,7 +159,8 @@ $answer = Invoke-Agent user (Connect-Text home)
 Check '5 스스로 복구하기를 기다리는 동안은 busy이고 끝내지 않음' ($waiting -and $answer -match '"kind":"busy"' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
 Wait-Recovery
 $status = (Get-PipeStatus).status
-Check '5 기다림이 15초 안에 끝나고 차단은 유지' ($recovery -le 16 -and $status.awaiting_recovery -eq $false -and $status.state -eq 'BLOCKED' -and $status.killswitch_active) "${recovery}초"
+# 15초에 마지막 조회 하나(최대 10초)가 더해진다
+Check '5 기다림이 끝나고 차단은 유지' ($recovery -le 25 -and $status.awaiting_recovery -eq $false -and $status.state -eq 'BLOCKED' -and $status.killswitch_active) "${recovery}초"
 Start-Capture sa-replace
 Start-Flood
 Send-Agent user (Connect-Text home)
@@ -177,10 +201,10 @@ function Stop-Home([string]$Name) { # 연결 프로세스만 죽여 차단만 �
 Connect-Home '권한'
 Stop-Home '권한'
 Set-Loose
-$answer = Invoke-Agent user (Disconnect-Text CONNECTED)
-Check '7 권한: 본 상태와 다르면 해제하지 않음' ($answer -match '"kind":"state_changed"' -and (Get-OwnFilterCount) -gt 0)
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '7 권한: 막혀 있는지 알림' ($answer -match '"kind":"bad_config"' -and $answer -match '"killswitch_active":true' -and $answer -match '"connection_process":false') $answer
 $answer = Invoke-Agent user (Disconnect-Text BLOCKED)
-Check '7 권한: 차단은 풀리고 상태 파일은 남음' ($answer -match '상태 파일은 남김' -and (Get-OwnFilterCount) -eq 0 -and (Test-Path "$Data\state\state.json")) $answer
+Check '7 권한: 차단은 풀리고 상태 파일은 남음' ($answer -match '"ok":true' -and $answer -match '"seen_checked":false' -and (Get-OwnFilterCount) -eq 0 -and (Test-Path "$Data\state\state.json")) $answer
 Remove-Item $loose
 # 서비스가 소유권을 쥔 채 남으면 여기부터 모두 실패한다
 Connect-Home '권한 뒤'
@@ -206,6 +230,21 @@ foreach ($case in @{ name = '설정 없음'; kind = 'no_config' }, @{ name = '�
         Check "7 ${name}: 설정을 되돌린 뒤 한 번 더 해제하면 정리됨" ($answer -match '"ok":true' -and (Get-PipeStatus).status.state -eq 'DISCONNECTED') "$($state.state)/$($state.killswitch_active)"
     }
 }
+# 차단표의 일부와 상태 파일을 밖에서 지운다. 남은 필터가 막고 있으므로 풀 수 있어야 한다
+Connect-Home '일부만 남음'
+Stop-Home '일부만 남음'
+$engine = [IntPtr]::Zero
+[void][Wfp.Native]::FwpmEngineOpen0([NullString]::Value, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+$key = [Guid]'020139e2-3929-4d04-8da8-dbe574433c00'
+$deleted = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
+[void][Wfp.Native]::FwpmEngineClose0($engine)
+$state = (Get-PipeStatus).status
+Check '7 일부만 남음: 상태가 있으면 보호되지 않음으로 알림' ($deleted -eq 0 -and $state.state -eq 'BLOCKED' -and -not $state.killswitch_active) "삭제 $deleted, $($state.state)/$($state.killswitch_active)"
+Remove-Item "$Data\state\state.json"
+$state = (Get-PipeStatus).status
+Check '7 일부만 남음: 꺼짐이어도 풀 것이 있음을 알림' ($state.state -eq 'DISCONNECTED' -and $state.killswitch_active) "$($state.state)/$($state.killswitch_active)"
+$answer = Invoke-Agent user (Disconnect-Text DISCONNECTED)
+Check '7 일부만 남음: 해제하면 모두 지워짐' ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0) $answer
 
 '== 8. 연결을 시작하자마자 취소'
 function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까지 차단이 이어지는지
@@ -227,7 +266,7 @@ function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까�
     $answer = Receive-Agent user
     Check "8 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
     "    연결 프로세스가 사는 동안의 필터 수: $($counts -join ' ') (시작 $filters), 해제 중으로 답한 횟수 $pending"
-    if (-not $counts.Count) { "판정 불가  8 ${Name}: 취소가 표본보다 빨리 끝남. svc-c의 cancel로 잰다"; return }
+    if (-not $counts.Count) { $script:undecided++; "판정 불가  8 ${Name}: 취소가 표본보다 빨리 끝남. svc-c의 cancel로 잰다"; return }
     Check "8 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" (@($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
 }
 $mixed = [IO.File]::ReadAllText($ServiceConfig) | ConvertFrom-Json
@@ -246,7 +285,7 @@ Wait-PipeState CONNECTED
 Check '9 재부팅 전 CONNECTED' ($seen[$seen.Count - 1] -eq 'CONNECTED/True')
 Stop-Agent user
 Stop-Agent other
-"합계: 실패 $failed. 재부팅"
-"exit=$failed" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii
+"합계: 실패 $failed, 판정 불가 $undecided. 재부팅"
+"exit=$($failed + $undecided)" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii
 Restart-Computer -Force
 Start-Sleep 600   # 끝나면 실행기가 재부팅되기 전에 다음 시험을 시작한다

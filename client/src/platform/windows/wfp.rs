@@ -461,6 +461,23 @@ fn all_blocking(
     Ok(false)
 }
 
+/// 앱의 필터가 하나라도 남아 있는지. 차단표가 온전하지 않아도 남은 필터가 통신을 막을 수 있다.
+pub fn leftover() -> Result<bool, String> {
+    let engine = Engine::open()?;
+    any_filter(|index| filter_action(&engine, index))
+}
+
+fn any_filter(
+    action: impl Fn(usize) -> Result<Option<FWP_ACTION_TYPE>, String>,
+) -> Result<bool, String> {
+    for index in 0..MAX_FILTERS {
+        if action(index)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 필터의 동작. 없으면 None.
 fn filter_action(engine: &Engine, index: usize) -> Result<Option<FWP_ACTION_TYPE>, String> {
     let key = filter_key(index);
@@ -491,6 +508,15 @@ mod tests {
             _ => Err("잠김".into()),
         };
         assert!(all_blocking(boot_unreadable).is_err());
+        assert!(any_filter(|_| Err("잠김".into())).is_err());
+    }
+
+    #[test]
+    fn partial_killswitch_is_left_over_but_not_protection() {
+        let only_persistent = |index: usize| Ok((index < BLOCK_RULES).then_some(FWP_ACTION_BLOCK));
+        assert_eq!(all_blocking(only_persistent), Ok(false));
+        assert_eq!(any_filter(only_persistent), Ok(true));
+        assert_eq!(any_filter(|_| Ok(None)), Ok(false));
     }
 
     fn text(guid: GUID) -> String {

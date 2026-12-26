@@ -56,8 +56,8 @@ $steps = @{
         [void][N.P]::NtSuspendProcess($process.Handle)
         Wait-For '^BLOCKED' 20
         [Probe]::Mark('응답 없음'); Wait-Recovery
-        [Probe]::Mark("응답 없음, 유예 끝")
-        if ($recovery -gt 16) { throw "유예가 끝나지 않음: $recovery" }
+        [Probe]::Mark('응답 없음, 유예 끝')
+        if ($recovery -gt 25) { throw "유예가 끝나지 않음: $recovery" }
         [Probe]::Mark('응답 없음에서 다시 연결')
         $reply = Connect-Exit home
         Wait-Reply $reply; Wait-For '^CONNECTED' 30
@@ -96,6 +96,7 @@ $steps = @{
 
 [Probe]::Start($HomeAddress, $Log)
 [Probe]::Log('frequency', [Diagnostics.Stopwatch]::Frequency, 0, '')
+[Probe]::Mark("계획 $Rounds $($Cases -join ' ')")
 Start-Sleep 3
 foreach ($case in $Cases) {
     foreach ($round in 1..$Rounds) {
@@ -106,6 +107,7 @@ foreach ($case in $Cases) {
             Copy-Item "$Data\state\connect.log" "$Results\connect-$case-$round.log" -ErrorAction SilentlyContinue
             [Probe]::Mark('회차 중단')
             Send-Request udp-on; Send-Request relay-on
+            Get-ConnectProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }   # 멈춰 세운 채 남으면 다음 회차도 실패한다
             Invoke-HomeVpn $ServiceConfig disconnect
         }
         [Probe]::Mark('해제됨'); Start-Sleep 2

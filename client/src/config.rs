@@ -57,6 +57,16 @@ pub struct Config {
     pub homes: BTreeMap<String, Home>,
 }
 
+impl Config {
+    /// connect와 서비스가 부른다. 해석할 때 거부하면 옛 설정으로 disconnect를 할 수 없다.
+    pub fn check_names(&self) -> Result<(), String> {
+        if self.exits.contains_key("") || self.homes.contains_key("") {
+            return Err("출구 이름은 비울 수 없음".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exit {
     /// 게이트웨이의 WireGuard 주소. 터널을 올리기 전에 DNS를 쓰지 않도록 IP로만 받는다.
@@ -224,9 +234,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
     if raw.connect_timeout_seconds == 0 {
         return Err("connect_timeout_seconds는 1 이상이어야 함".into());
     }
-    if raw.exits.contains_key("") || raw.homes.contains_key("") {
-        return Err("출구 이름은 비울 수 없음".into());
-    }
     let mut exits = BTreeMap::new();
     for (name, raw_exit) in raw.exits {
         let exit = parse_exit(&name, raw_exit)?;
@@ -282,8 +289,10 @@ mod tests {
 
     #[test]
     fn empty_exit_name_is_an_error() {
-        let error = parse(&sample("").replace("\"seoul\"", "\"\"")).unwrap_err();
-        assert!(error.contains("출구 이름"), "{error}");
+        // 해석은 되어야 옛 설정으로도 disconnect를 할 수 있다.
+        let config = parse(&sample("").replace("\"seoul\"", "\"\"")).unwrap();
+        assert!(config.check_names().unwrap_err().contains("출구 이름"));
+        assert!(parse(&sample("")).unwrap().check_names().is_ok());
     }
 
     #[test]

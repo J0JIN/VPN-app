@@ -8,6 +8,8 @@
 - 끝까지 한 회차가 없거나, 중단된 회차가 있거나, 꺼진 동안 나간 패킷이 캡처에 없는 회차가 있으면 판정할 수 없다(종료 코드 2).
 - 차단표가 걸리거나 지워진 때는 확인 간격만큼 불확실하다. 그 사이의 패킷은 누수로도 정상으로도 세지 않고 따로 적는다.
 - homevpn의 ICE 연결성 검사(STUN)는 설계대로 나가는 것이라 누수로 세지 않고, 받은 후보로 간 것과 중계의 가상 포트로 간 것을 따로 적는다.
+- 계획한 사례와 회차 수가 기록과 다르거나, 해제된 뒤에 나간 패킷이 없는 회차가 있으면(캡처가 끊김) 판정할 수 없다(종료 코드 2).
+- 집 출구의 허용은 단계마다 좁힌다. 연결 프로세스가 끝난 "차단됨"에서는 아무것도, "연결됨"에서는 STUN 서버와 ICE 검사를 허용하지 않는다.
 - 회차가 중단됐거나 이 PC의 소켓 실패와 앞뒤 30초 안에 겹치면 표시한다.
 """
 import bisect
@@ -117,7 +119,8 @@ def main():
     # 구간마다 모은다. 차단표가 걸리기 전과 지워진 뒤를 나누려고 표시 사이를 차단표의 경계로 한 번 더 자른다
     totals = collections.defaultdict(lambda: collections.defaultdict(list))
     leaks, unsure, flagged, rounds, checks = [], [], [], collections.Counter(), collections.Counter()
-    gaps, unseen, protected, released = [], [], False, False
+    gaps, unseen, unfinished, protected, released = [], [], [], False, False
+    plan = next((text.split()[1:] for _, text in marks if text.startswith("계획 ")), None)
     times = [packet[0] for packet in packets]
     probes = [record for record in records if record[0] in ("http", "dns", "ping", "tcp6")]
     probe_times = [record[1] for record in probes]
@@ -138,14 +141,16 @@ def main():
                 flagged.append(f"{case} {number}(최대 {max(hits)}/50)")
             text, protected, released = "꺼짐", False, False
             unseen.append(f"{case} {number}")
-        elif text.startswith("회차 끝"):
+            unfinished.append(f"{case} {number}")
+        elif text.startswith(("회차 끝", "계획 ")):
             continue
         elif text in RELEASING:
             if text != "해제됨" and usable and not protected and not released:
                 gaps.append(f"{case} {number}: 해제할 때까지 차단이 걸린 적 없음")
             protected, released = False, True
         stop = marks[index + 1][0] if index + 1 < len(marks) else end
-        permitted = {(17, gateway, 51820)} if case.startswith("seoul") else HOME
+        permitted = {(17, gateway, 51820)} if case.startswith("seoul") else set() if text == "차단됨" else HOME - {(17, LAB, 3478)} if text == "연결됨" else HOME
+        ice = not case.startswith("seoul") and text not in ("차단됨", "연결됨")
         cuts = [start, *sorted({edge for a, b, _ in edges for edge in (a, b) if start < edge < stop}), stop]
         for a, b in zip(cuts, cuts[1:]):
             middle = (a + b) / 2
@@ -165,13 +170,15 @@ def main():
                 allowed, label = judge_capture.classify(frame, permitted)
                 if allowed:
                     continue
-                if not case.startswith("seoul") and (check := ice_check(frame)):
+                if ice and (check := ice_check(frame)):
                     checks[check] += 1
                     continue
                 outside[label] += 1
                 (leaks if blocked else unsure if edge else []).append((name, label, exact, round((time - a) * 1000), round((b - time) * 1000)))
             if text == "꺼짐" and outside and unseen and unseen[-1] == f"{case} {number}":
                 unseen.pop()
+            if text == "해제됨" and outside and unfinished and unfinished[-1] == f"{case} {number}":
+                unfinished.pop()
             total["outside"].append(sum(outside.values()))
             for label, count in outside.items():
                 total["labels"].append((label, count))
@@ -202,9 +209,12 @@ def main():
     for gap in gaps:
         print("  " + gap)
     print(f"꺼진 동안 나간 패킷이 캡처에 없는 회차: {', '.join(unseen) or '없음'}")
+    print(f"해제된 뒤 나간 패킷이 캡처에 없는 회차: {', '.join(unfinished) or '없음'}")
+    planned = plan is not None and all(rounds[name, True] + rounds[name, False] == int(plan[0]) for name in plan[1:])
+    print(f"계획: {' '.join(plan) if plan else '기록 없음'}{'' if planned else ' (기록된 회차와 다름)'}")
     if leaks or gaps:
         return 1
-    return 2 if unseen or not rounds or any(not usable for _, usable in rounds) else 0
+    return 2 if unseen or unfinished or not planned or not rounds or any(not usable for _, usable in rounds) else 0
 
 
 if __name__ == "__main__":

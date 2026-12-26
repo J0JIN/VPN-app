@@ -238,6 +238,7 @@ fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
 }
 
 fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
+    config.check_names()?;
     if let Some(home) = config.homes.get(name) {
         #[cfg(windows)]
         net::claim_connection()?;
@@ -490,10 +491,14 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
         });
     }
     // 상태 파일만 지워졌으면 해제된 것처럼 보여도 인터넷은 막혀 있다. 그대로 알린다.
-    let killswitch_active = net::killswitch_state()?;
-    if saved.is_none() && killswitch_active {
+    // 이때는 차단표가 온전한지가 아니라 풀 것이 남았는지를 본다.
+    let mut killswitch_active = saved.is_none() && net::killswitch_leftover()?;
+    if killswitch_active {
         // 상태를 읽은 뒤에 시작한 연결이 건 차단표일 수 있다.
         saved = load_saved(config)?;
+    }
+    if saved.is_some() {
+        killswitch_active = net::killswitch_state()?;
     }
     let exit = saved
         .as_ref()

@@ -302,7 +302,8 @@ fn use_default_config() {
 }
 
 /// 서비스가 SYSTEM으로 실행하고 읽고 쓰는 곳을 일반 사용자가 바꿀 수 있으면 그 사용자가 SYSTEM 권한을 얻는 셈이다.
-/// 설치한 뒤에도 바뀔 수 있으므로 등록할 때와, 서비스가 파일을 쓰거나 지우기 전마다 본다.
+/// 읽기만 해도 가짜 상태를 보이거나 다른 파일의 내용을 오류 문장으로 흘릴 수 있다.
+/// 설치한 뒤에도 바뀔 수 있으므로 등록할 때와, 서비스가 파일을 읽거나 쓰기 전마다 본다.
 fn check_files() -> Result<(), String> {
     let program =
         std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
@@ -318,6 +319,7 @@ fn check_files() -> Result<(), String> {
         return Ok(());
     }
     let config = crate::load_config()?;
+    config.check_names()?;
     let state = &config.state_dir;
     let inside = state.starts_with(directory)
         && !state

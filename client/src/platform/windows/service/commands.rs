@@ -82,7 +82,7 @@ impl Commands {
     pub fn answer(&self, line: &[u8]) -> String {
         let mut response = self
             .handle(line)
-            .unwrap_or_else(|failure| failed(&failure, net::killswitch_state));
+            .unwrap_or_else(|failure| failed(&failure, net::killswitch_leftover));
         response["ok"] = response.get("error").is_none().into();
         response.to_string()
     }
@@ -126,8 +126,9 @@ impl Commands {
 
     /// 조회하고, 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
     fn observe(&self) -> Report {
+        let config = super::trusted_config()?;
         let (mut observed, mut status) = run_status()?;
-        let unresponsive = observed.state == State::Blocked && recovers_by_itself()?;
+        let unresponsive = observed.state == State::Blocked && recovers_by_itself(&config);
         let waiting = requests::awaiting_recovery(
             &mut lock(&self.unresponsive),
             unresponsive,
@@ -151,8 +152,7 @@ impl Commands {
             .changing
             .try_lock()
             .map_err(|_| Failure::new(Kind::Busy, "다른 연결이나 해제를 처리하는 중"))?;
-        load_config()?;
-        let config = super::trusted_config()?;
+        let config = load_config()?;
         if !config.exits.contains_key(exit) && !config.homes.contains_key(exit) {
             return Err("설정에 없는 출구".to_string().into());
         }
@@ -166,7 +166,8 @@ impl Commands {
                 ConnectPlan::Start => {}
                 ConnectPlan::Replace => stop_unresponsive(&config)?,
             }
-            start(&config, exit)?
+            // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
+            start(&load_config()?, exit)?
         };
         self.wait_until_settled(&config, &mut child)?;
         Ok(json!({}))
@@ -213,20 +214,15 @@ impl Commands {
         let _pending = Pending::set(&self.pending, json!({"command": "disconnect"}));
         let mut last = lock(&self.last);
         *last = None;
-        // 설정이 없거나 깨져도 막힌 사람이 풀 수 있어야 한다. 상태 파일이 어디 있는지 몰라 남긴다.
-        let Ok(config) = load_config() else {
-            let seen_checked = requests::check_disconnect(None, seen)?;
-            release()?;
-            return Ok(json!({"seen_checked": seen_checked}));
-        };
         // 조회가 실패하면 화면이 본 상태와 맞는지 알 수 없다. 그래도 해제는 한다.
         let observed = self.observe().ok();
         let observed = observed.as_ref().map(|(observed, _)| observed);
         let seen_checked = requests::check_disconnect(observed, seen)?;
-        if let Err(error) = super::check_files() {
+        // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
+        let Ok(config) = load_config() else {
             release()?;
-            return Err(format!("연결과 차단은 풀었지만 상태 파일은 남김: {error}").into());
-        }
+            return Ok(json!({"seen_checked": seen_checked}));
+        };
         let log = log_path(&config, "disconnect");
         let status = homevpn(&["disconnect"], &log)?
             .wait()
@@ -244,7 +240,7 @@ fn load_config() -> Result<Config, Failure> {
         let error = format!("설정 파일 {path} 없음");
         return Err(Failure::new(Kind::NoConfig, error));
     }
-    crate::load_config().map_err(|error| Failure::new(Kind::BadConfig, error))
+    super::trusted_config().map_err(|error| Failure::new(Kind::BadConfig, error))
 }
 
 /// 설정과 상태 파일을 읽거나 쓰지 않고 연결과 차단만 푼다. 소유권은 프로세스가 끝나야 놓이므로 서비스 안에서 하지 않는다.
@@ -260,14 +256,13 @@ fn release() -> Result<(), String> {
 
 /// BLOCKED로 보고된 연결이 스스로 복구를 시작할 수 있는지. 집 출구가 연결된 채 응답만 없을 때다(상태 파일은 CONNECTED).
 /// 클라우드 출구에는 복구가 없고, 검증이나 복구에 실패해 끝난 연결은 상태 파일도 BLOCKED다.
-fn recovers_by_itself() -> Result<bool, String> {
-    let config = crate::load_config()?;
+fn recovers_by_itself(config: &Config) -> bool {
     // 상태 파일이 깨졌으면 스스로 복구할 연결로 보지 않는다. 조회는 그 이유를 이미 알린다.
-    let saved = crate::load_saved(&config).unwrap_or(None);
-    Ok(saved.is_some_and(|saved| {
+    let saved = crate::load_saved(config).unwrap_or(None);
+    saved.is_some_and(|saved| {
         matches!(saved.state, State::Connected | State::Recovering)
             && config.homes.contains_key(&saved.exit)
-    }) && !net::holder_missing())
+    }) && !net::holder_missing()
 }
 
 /// 이름과 종류, 연결 제한 시간만 준다. 주소와 키는 넘기지 않는다.

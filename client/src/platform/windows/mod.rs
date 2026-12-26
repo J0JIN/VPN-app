@@ -255,6 +255,11 @@ pub fn killswitch_state() -> Result<bool, String> {
     wfp::present().map_err(|error| format!("차단을 확인하지 못함: {error}"))
 }
 
+/// 해제로 지울 것이 남았는지. 보호되는지는 `killswitch_state`로 본다.
+pub fn killswitch_leftover() -> Result<bool, String> {
+    wfp::leftover().map_err(|error| format!("차단을 확인하지 못함: {error}"))
+}
+
 /// 없어도 성공한다. 앱이 만든 provider, sublayer, 필터만 지운다.
 pub fn remove_killswitch() -> Result<(), String> {
     wfp::remove()

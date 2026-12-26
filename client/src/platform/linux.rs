@@ -119,6 +119,11 @@ pub fn killswitch_state() -> Result<bool, String> {
     Ok(killswitch_present())
 }
 
+/// 차단표는 테이블 하나라 일부만 남지 않는다.
+pub fn killswitch_leftover() -> Result<bool, String> {
+    killswitch_state()
+}
+
 /// 표가 없어도 성공한다. 앱이 만든 표 하나만 지운다.
 pub fn remove_killswitch() -> Result<(), String> {
     let text = format!("add table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n");
