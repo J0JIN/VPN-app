@@ -20,7 +20,7 @@ mod view;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
@@ -155,15 +155,26 @@ struct Shared {
     latest: Arc<Mutex<View>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 시험의 시계. Worker의 흐름을 스레드 없이 돌릴 때 쓴다.
+    static CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+}
+
+#[cfg(test)]
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    CLOCK.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
 
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
-    app: AppHandle,
     latest: Arc<Mutex<View>>,
     messages: Sender<Message>,
     memory: Memory,
@@ -196,7 +207,32 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, messages: Receiver<Message>) {
+    fn new(messages: Sender<Message>, latest: Arc<Mutex<View>>) -> Worker {
+        Worker {
+            latest,
+            messages,
+            memory: Memory {
+                autostart: registry::autostart(),
+                ..Memory::default()
+            },
+            observed: None,
+            asking: false,
+            stale: false,
+            commanding: false,
+            releasing: false,
+            release_is_cancel: false,
+            connect_exit: String::new(),
+            reconnecting: false,
+            deferred: Vec::new(),
+            command_pressed_on: String::new(),
+            release_pressed_on: String::new(),
+            settling: Vec::new(),
+            then_connect: None,
+            then_connect_since: 0,
+        }
+    }
+
+    fn run(mut self, app: AppHandle, messages: Receiver<Message>) {
         let mut ticks_since_poll = 0;
         self.ask(false);
         loop {
@@ -208,29 +244,24 @@ impl Worker {
                             true
                         }
                         Message::Done(sent, result) => {
-                            let pressed_on = match sent {
-                                Sent::Disconnect => self.release_pressed_on.clone(),
-                                Sent::Connect | Sent::Start => self.command_pressed_on.clone(),
-                            };
-                            self.settling.push((sent, result, pressed_on));
-                            self.ask(true);
+                            self.done(sent, result);
                             false
                         }
                         Message::Asked(asked) => self.answered(asked),
                     };
-                    self.publish(always);
+                    self.publish(&app, always);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     #[cfg(feature = "fake")]
                     if let Some(label) = fake::take_tray() {
-                        shell::press(&self.app, &label);
+                        shell::press(&app, &label);
                     }
                     ticks_since_poll += 1;
                     if self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
                         self.ask(false);
                         ticks_since_poll = 0;
                     }
-                    self.publish(false);
+                    self.publish(&app, false);
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -262,25 +293,35 @@ impl Worker {
     }
 
     /// 명령 뒤에는 화면이 같아도 보낸다.
-    fn publish(&mut self, always: bool) {
+    fn publish(&mut self, app: &AppHandle, always: bool) {
         let Some(observed) = &self.observed else {
             return;
         };
         let now = now();
         let made = view::view(observed, &self.memory, now);
         // 창이 숨어 있어도 트레이는 따라간다. 알림보다 먼저 바꾼다.
-        shell::update(&self.app, &made.tray, registry::light_taskbar());
+        shell::update(app, &made.tray, registry::light_taskbar());
         {
             let mut latest = self.latest.lock().unwrap();
             if always || *latest != made {
                 *latest = made;
-                let _ = self.app.emit("view", &*latest);
+                let _ = app.emit("view", &*latest);
             }
         }
-        let foreground = shell::foreground(&self.app);
+        let foreground = shell::foreground(app);
         if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
-            shell::notify(&self.app, &toast);
+            shell::notify(app, &toast);
         }
+    }
+
+    /// 명령이 끝났다. 그 뒤의 상태를 조회해 함께 반영한다.
+    fn done(&mut self, sent: Sent, result: Result<(), Refused>) {
+        let pressed_on = match sent {
+            Sent::Disconnect => self.release_pressed_on.clone(),
+            Sent::Connect | Sent::Start => self.command_pressed_on.clone(),
+        };
+        self.settling.push((sent, result, pressed_on));
+        self.ask(true);
     }
 
     /// fresh: 명령이 끝난 뒤의 상태를 본다. 서비스가 앞의 답을 되풀이하지 않게 쉬었다 묻는다.
@@ -306,6 +347,10 @@ impl Worker {
         };
         let exits_unknown =
             self.memory.exits.is_empty() || self.memory.connect_timeout_seconds.is_none();
+        // 시험은 서비스에 묻지 않는다. 답을 answered에 직접 넣는다.
+        if cfg!(test) {
+            return;
+        }
         let messages = self.messages.clone();
         std::thread::spawn(move || {
             let asked = ask(fresh, already_without_rules, exits_unknown);
@@ -652,6 +697,10 @@ impl Worker {
         if sent != Sent::Start {
             self.deferred.clear();
         }
+        // 시험은 명령을 보내지 않는다. 결과를 done에 직접 넣는다.
+        if cfg!(test) {
+            return;
+        }
         let messages = self.messages.clone();
         std::thread::spawn(move || {
             let _ = messages.send(Message::Done(sent, run()));
@@ -762,31 +811,10 @@ fn main() {
             {
                 let _ = window.set_title(&format!("HomeVPN [개발] {name}"));
             }
-            let worker = Worker {
-                app: app.app_handle().clone(),
-                latest,
-                messages,
-                // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다.
-                memory: Memory {
-                    autostart: registry::autostart(),
-                    ..Memory::default()
-                },
-                observed: None,
-                asking: false,
-                stale: false,
-                commanding: false,
-                releasing: false,
-                release_is_cancel: false,
-                connect_exit: String::new(),
-                reconnecting: false,
-                deferred: Vec::new(),
-                command_pressed_on: String::new(),
-                release_pressed_on: String::new(),
-                settling: Vec::new(),
-                then_connect: None,
-                then_connect_since: 0,
-            };
-            std::thread::spawn(move || worker.run(received));
+            // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다(Worker::new가 읽는다).
+            let worker = Worker::new(messages, latest);
+            let handle = app.app_handle().clone();
+            std::thread::spawn(move || worker.run(handle, received));
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -974,3 +1002,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod flow;
