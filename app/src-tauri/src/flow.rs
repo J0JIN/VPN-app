@@ -241,3 +241,75 @@ fn 받아들여진_늦은_취소가_꺼짐만_보고_끝나도_연결_버튼이_
     assert!(flow.has("connect"));
     assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
 }
+
+/// 서비스가 멈춘 것을 화면이 판정할 때까지 둔다("서비스 시작"이 나온다).
+fn stopped(flow: &mut Flow) {
+    flow.poll(STOPPED);
+    flow.wait(5);
+    flow.poll(STOPPED);
+    assert!(flow.has("start"));
+}
+
+#[test]
+fn 답_없는_늦은_취소의_증거는_서비스_시작에_깨지지_않는다() {
+    // 5회 지적 1. 시작을 기다렸다는 것도 명령과 함께 간다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    for _ in 0..11 {
+        flow.poll(Svc::Starting);
+        flow.wait(1);
+    }
+    flow.act("disconnect", None);
+    flow.poll(STOPPED);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Ok(()));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert_eq!(
+        flow.failure().as_deref(),
+        Some("취소 명령의 답을 받지 못했습니다")
+    );
+}
+
+#[test]
+fn 실패한_서비스_시작은_해제의_기억을_지우지_않는다() {
+    // 5회 지적 3. 자기 해제로 꺼졌으면 "VPN이 꺼졌습니다"를 보내지 않는다.
+    for refused in [Refused::Failed(String::new()), Refused::Unknown] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("disconnect", None);
+        flow.poll(STOPPED);
+        flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+        stopped(&mut flow);
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Err(refused));
+        flow.poll(STOPPED);
+        assert!(flow.worker.memory.told.own_release && flow.worker.memory.leaving.is_some());
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Ok(()));
+        flow.poll(Svc::Off);
+        flow.wait(2);
+        assert!(
+            flow.toasts.iter().all(|title| title != "VPN이 꺼졌습니다"),
+            "{:?}",
+            flow.toasts
+        );
+    }
+}
+
+#[test]
+fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
+    // 5회 지적 4. 본 것 없이 시작하는 중이라 화면은 "확인하는 중" 그대로다.
+    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다.
+    for (next, kept) in [(RUNNING, true), (Svc::Starting, false)] {
+        let mut flow = flow();
+        stopped(&mut flow);
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Err(Refused::Unknown));
+        flow.poll(STOPPED);
+        assert!(flow.failure().is_some());
+        flow.poll(next);
+        assert_eq!(flow.failure().is_some(), kept);
+    }
+}

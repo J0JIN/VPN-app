@@ -173,6 +173,16 @@ fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// 답 없는 명령을 알릴지의 증거. 보낼 때 정해 두고 판정 때의 기억(진행 표시, 해제하는 중)에 기대지 않는다.
+/// 그 기억은 그 사이 누른 "서비스 시작"이 바꿀 수 있다.
+#[derive(Clone, Default)]
+struct Pressed {
+    /// 보던 상태(view::key).
+    on: String,
+    /// 연결을 시작하는 중에 누른 취소다. 서비스가 시작을 마친 뒤의 상태는 누른 때와 다르다.
+    waited_start: bool,
+}
+
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
     latest: Arc<Mutex<View>>,
@@ -194,12 +204,12 @@ struct Worker {
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
     reconnecting: bool,
     /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
-    deferred: Vec<(Sent, Refused, bool, String)>,
-    /// 명령을 보낼 때 보던 상태(view::key). 답 없는 명령을 알릴지의 증거로 명령의 결과와 함께 간다.
-    command_pressed_on: String,
-    release_pressed_on: String,
+    deferred: Vec<(Sent, Refused, bool, Pressed)>,
+    /// 명령을 보낼 때의 증거. 명령의 결과와 함께 간다.
+    command_pressed: Pressed,
+    release_pressed: Pressed,
     /// 끝난 명령. 그 뒤의 조회를 보고 반영한다(실패 상자는 다시 조회한 상태로 고른다).
-    settling: Vec<(Sent, Result<(), Refused>, String)>,
+    settling: Vec<(Sent, Result<(), Refused>, Pressed)>,
     /// "해제 후 다시 연결": 해제가 끝나 꺼짐을 보면 이 출구로 연결을 보낸다.
     then_connect: Option<String>,
     /// 그 예약을 누른 때. 해제가 "끝나지 않음"이 되는 시간을 넘기면 예약을 버린다.
@@ -224,8 +234,8 @@ impl Worker {
             connect_exit: String::new(),
             reconnecting: false,
             deferred: Vec::new(),
-            command_pressed_on: String::new(),
-            release_pressed_on: String::new(),
+            command_pressed: Pressed::default(),
+            release_pressed: Pressed::default(),
             settling: Vec::new(),
             then_connect: None,
             then_connect_since: 0,
@@ -316,11 +326,11 @@ impl Worker {
 
     /// 명령이 끝났다. 그 뒤의 상태를 조회해 함께 반영한다.
     fn done(&mut self, sent: Sent, result: Result<(), Refused>) {
-        let pressed_on = match sent {
-            Sent::Disconnect => self.release_pressed_on.clone(),
-            Sent::Connect | Sent::Start => self.command_pressed_on.clone(),
+        let pressed = match sent {
+            Sent::Disconnect => self.release_pressed.clone(),
+            Sent::Connect | Sent::Start => self.command_pressed.clone(),
         };
-        self.settling.push((sent, result, pressed_on));
+        self.settling.push((sent, result, pressed));
         self.ask(true);
     }
 
@@ -366,7 +376,7 @@ impl Worker {
             return false;
         }
         let mut refusals = Vec::new();
-        for (sent, result, pressed_on) in std::mem::take(&mut self.settling) {
+        for (sent, result, pressed) in std::mem::take(&mut self.settling) {
             match sent {
                 Sent::Disconnect => self.releasing = false,
                 Sent::Connect | Sent::Start => self.commanding = false,
@@ -392,14 +402,11 @@ impl Worker {
                 Ok(()) => self.memory.busy = None,
                 Err(_) => {
                     self.memory.busy = None;
-                    // 거부된 명령은 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
-                    self.memory.told.own_release = false;
-                    self.memory.leaving = None;
-                    self.then_connect = None;
+                    self.forget(sent);
                 }
             }
             if let Err(refused) = result {
-                refusals.push((sent, refused, cancel, pressed_on));
+                refusals.push((sent, refused, cancel, pressed));
             }
         }
         self.seen(asked);
@@ -407,17 +414,17 @@ impl Worker {
         // (서비스가 죽었다 다시 떠 그대로이면 명령이 되지 않은 것을 알려야 한다).
         let mut waiting = std::mem::take(&mut self.deferred);
         waiting.extend(refusals);
-        for (sent, refused, cancel, pressed_on) in waiting {
+        for (sent, refused, cancel, pressed) in waiting {
             if !self.memory.unanswered || sent == Sent::Start {
-                self.refused(sent, refused, cancel, &pressed_on);
+                self.refused(sent, refused, cancel, &pressed);
             } else {
-                self.deferred.push((sent, refused, cancel, pressed_on));
+                self.deferred.push((sent, refused, cancel, pressed));
             }
         }
         true
     }
 
-    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed_on: &str) {
+    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed: &Pressed) {
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
@@ -426,12 +433,11 @@ impl Worker {
             (_, Sent::Disconnect) => FailureKind::Release,
             (_, Sent::Start) => FailureKind::Start,
         };
-        // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다. 누른 때의 상태는 명령과 함께 들고 온다
-        // (진행 표시인 busy는 그 사이 다른 버튼이 덮을 수 있다). 시작을 기다리는 늦은 취소는 상태가 달라져도 알린다.
-        let same = unchanged(self.observed.as_ref(), pressed_on);
-        let waited = sent == Sent::Disconnect
-            && matches!(&self.memory.leaving, Some(leaving) if leaving.waited_start);
-        let pressed = refused != Refused::Unknown || same || waited;
+        // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다.
+        // 시작을 기다린 늦은 취소는 상태가 달라져도 알린다.
+        let pressed = refused != Refused::Unknown
+            || unchanged(self.observed.as_ref(), &pressed.on)
+            || pressed.waited_start;
         // 답 없이 끝난 명령의 진행 표시를 거둔다. 다른 명령의 것은 두고.
         if refused == Refused::Unknown
             && matches!(&self.memory.busy, Some(busy) if busy.release == (sent == Sent::Disconnect))
@@ -450,9 +456,7 @@ impl Worker {
         if tell && refused == Refused::Unknown {
             // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
             // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
-            self.memory.told.own_release = false;
-            self.memory.leaving = None;
-            self.then_connect = None;
+            self.forget(sent);
         }
         let lost = match refused {
             Refused::Unknown => Some(Lost::Unanswered),
@@ -478,6 +482,18 @@ impl Worker {
                 },
                 lost,
             });
+        }
+    }
+
+    /// 되지 않은 명령을 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
+    /// "서비스 시작"의 실패는 해제의 기억에 닿지 않는다.
+    fn forget(&mut self, sent: Sent) {
+        if sent == Sent::Disconnect {
+            self.memory.told.own_release = false;
+            self.memory.leaving = None;
+        }
+        if sent != Sent::Start {
+            self.then_connect = None;
         }
     }
 
@@ -597,7 +613,6 @@ impl Worker {
             self.memory.autostart_failed = None;
         }
         self.memory.autostart = autostart;
-        self.memory.unanswered = matches!(next, Observed::Unreachable(_)) && !self.memory.starting;
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
@@ -682,15 +697,20 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
-        let pressed_on = self.observed.as_ref().map(view::key).unwrap_or_default();
+        let on = self.observed.as_ref().map(view::key).unwrap_or_default();
         match sent {
             Sent::Disconnect => {
                 self.releasing = true;
-                self.release_pressed_on = pressed_on;
+                let waited_start =
+                    matches!(&self.memory.leaving, Some(leaving) if leaving.waited_start);
+                self.release_pressed = Pressed { on, waited_start };
             }
             Sent::Connect | Sent::Start => {
                 self.commanding = true;
-                self.command_pressed_on = pressed_on;
+                self.command_pressed = Pressed {
+                    on,
+                    waited_start: false,
+                };
             }
         }
         // 새로 보낸 연결·해제는 미뤄 둔 판정을 버린다. "서비스 시작"은 버리지 않는다(명세 15.12절).

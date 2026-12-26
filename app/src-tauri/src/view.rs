@@ -2707,7 +2707,6 @@ mod tests {
         let stopped = Observed::Unreachable(Reach::Stopped);
         let mut memory = memory();
         memory.pressed_disconnect(&connected, NOW);
-        memory.unanswered = true;
         memory.observe(Some(&connected), &stopped, NOW + 1);
         // 서비스가 끝내 돌아오지 않아도 남은 기억(busy, leaving)이 버튼을 막지 않는다.
         memory.observe(Some(&stopped), &stopped, NOW + 600);
@@ -2826,6 +2825,7 @@ mod tests {
         };
         let checking = Observed::Unreachable(Reach::Checking);
         let stopped = Observed::Unreachable(Reach::Stopped);
+        memory.observe(None, &checking, NOW);
         memory.failure = Some(failure(FailureKind::Connect));
         memory.observe(Some(&checking), &stopped, NOW);
         assert!(memory.failure.is_some());

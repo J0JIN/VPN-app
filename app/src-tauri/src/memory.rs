@@ -102,6 +102,7 @@ pub struct Memory {
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
     /// 이번 조회에 서비스가 답하지 않았다. 본 것 없이 연결을 시작하는 중이면 화면은 "확인하는 중"이어도 답한 것이다.
+    /// observe가 넣는다.
     pub unanswered: bool,
     /// 그것을 처음 본 때. 오래 이어지면 취소 버튼을 보인다.
     pub starting_since: Option<u64>,
@@ -132,10 +133,9 @@ impl Memory {
     /// 새로 본 것을 반영한다. 화면 값을 만들기 전에 부른다.
     pub fn observe(&mut self, previous: Option<&Observed>, next: &Observed, now: u64) {
         // 응답 없음 안에서 판정만 바뀐 것으로는 실패 상자를 지우지 않는다(명세 15.12절).
-        let judging = matches!(
-            (previous, next),
-            (Some(Observed::Unreachable(_)), Observed::Unreachable(_))
-        );
+        let unanswered = matches!(next, Observed::Unreachable(_)) && !self.starting;
+        let judging = self.unanswered && unanswered;
+        self.unanswered = unanswered;
         let changed = previous.map(key) != Some(key(next));
         // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
         let kept = !matches!(next, Observed::Active(_))
@@ -387,13 +387,11 @@ mod tests {
         memory.observe(Some(&connected), &connected, 11);
         assert!(memory.told.own_release);
         // 답 없이 끊겼고 서비스도 닿지 않다가, 다시 닿으니 연결이 그대로다.
-        memory.unanswered = true;
         memory.observe(Some(&connected), &unknown, 12);
         assert!(memory.told.own_release);
         // 잠깐 닿지 않은 것으로는 누른 때의 기억을 지우지 않는다.
         assert!(memory.busy.is_some());
         memory.busy = None;
-        memory.unanswered = false;
         memory.observe(Some(&unknown), &connected, 20);
         assert!(!memory.told.own_release);
     }
@@ -461,9 +459,7 @@ mod tests {
         memory.observe(Some(&connecting), &Observed::Pending, 11);
         assert!(memory.busy.is_none());
         // 해제하는 중을 본 뒤 조회가 한 번 실패해도 취소라는 것과 센 시각이 남는다.
-        memory.unanswered = true;
         memory.observe(Some(&Observed::Pending), &checking, 12);
-        memory.unanswered = false;
         memory.observe(Some(&checking), &Observed::Pending, 13);
         let leaving = memory.leaving.as_ref().unwrap();
         assert!(leaving.cancel && leaving.since == 10);
@@ -478,10 +474,8 @@ mod tests {
         let checking = Observed::Unreachable(Reach::Checking);
         let mut memory = Memory::default();
         memory.reach(Health::Running, 10);
-        memory.unanswered = true;
         memory.observe(None, &checking, 10);
         assert!(memory.unreachable_since.is_some());
-        memory.unanswered = false;
         memory.starting = true;
         memory.observe(Some(&checking), &checking, 11);
         assert!(memory.unreachable_since.is_none());
