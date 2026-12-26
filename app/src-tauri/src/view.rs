@@ -2024,6 +2024,33 @@ mod tests {
     }
 
     #[test]
+    fn 시작_시_실행의_스위치는_실제_값과_실패한_쪽의_문장을_보인다() {
+        for (on, failed, line) in [
+            (false, None, None),
+            (true, None, None),
+            (false, Some(true), Some("등록하지 못했습니다")),
+            (
+                true,
+                Some(false),
+                Some("끄지 못했습니다. Windows를 시작하면 계속 실행됩니다."),
+            ),
+        ] {
+            let memory = Memory {
+                autostart: on,
+                autostart_failed: failed,
+                ..memory()
+            };
+            let row = settings(&memory)[0].rows[0].clone();
+            assert_eq!(row.label, "Windows 시작 시 실행");
+            let toggle = row.toggle.unwrap();
+            assert_eq!(
+                (toggle.act, toggle.on, toggle.failed),
+                ("toggleAutostart", on, line)
+            );
+        }
+    }
+
+    #[test]
     fn 꺼짐인데_막혀_있을_때_해제를_누르면_해제하는_중이다() {
         let mut memory = memory();
         let blocked_off = Observed::OffBlocked(Config::Listed, Vpn::Off);
