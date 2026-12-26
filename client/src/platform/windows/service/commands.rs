@@ -104,24 +104,28 @@ impl Commands {
         load_config()?;
         let report = self.query();
         // 조회하는 동안 시작한 연결이나 해제의 중간 상태는 알리지 않는다.
-        if let Some(pending) = pending() {
+        if let Some(pending) = report.as_ref().err().cloned().or_else(pending) {
             return Ok(json!({"pending": pending, "status": null}));
         }
-        let (_, status) = report?;
+        let (_, status) = report.expect("하고 있는 일이 있으면 위에서 답함")?;
         Ok(json!({"pending": null, "status": status}))
     }
 
-    fn query(&self) -> Report {
+    /// 기다리는 사이 받아들여진 일이 있으면 조회하지 않고 그것을 Err로 준다.
+    fn query(&self) -> Result<Report, Value> {
         let asked = Instant::now();
         let mut last = lock(&self.last);
+        if let Some(pending) = lock(&self.pending).clone() {
+            return Err(pending);
+        }
         if let Some((finished, report)) = last.as_ref() {
             if *finished >= asked || finished.elapsed() < STATUS_FRESH {
-                return report.clone();
+                return Ok(report.clone());
             }
         }
         let report = self.observe();
         *last = Some((Instant::now(), report.clone()));
-        report
+        Ok(report)
     }
 
     /// 조회하고, 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
@@ -156,19 +160,25 @@ impl Commands {
         if !config.exits.contains_key(exit) && !config.homes.contains_key(exit) {
             return Err("설정에 없는 출구".to_string().into());
         }
-        let _pending = Pending::set(&self.pending, json!({"command": "connect", "exit": exit}));
-        let mut child = {
-            // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다. 조회를 막고 시작한다.
+        // 거부할 요청이 연결 중으로 보이지 않게, 조회를 막은 채 정하고 받아들인 것만 알린다.
+        let (plan, _pending) = {
             let mut last = lock(&self.last);
+            // 거부하면 기다리던 조회가 이 결과를 쓴다. 다시 조회하면 답이 두 배로 늦어진다.
+            let report = self.observe();
+            *last = Some((Instant::now(), report.clone()));
+            let (observed, _) = report?;
+            let plan = requests::plan_connect(&observed, exit, !net::holder_missing())?;
             *last = None;
-            let (observed, _) = self.observe()?;
-            match requests::plan_connect(&observed, exit, !net::holder_missing())? {
-                ConnectPlan::Start => {}
-                ConnectPlan::Replace => stop_unresponsive(&config)?,
-            }
-            // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
-            start(&load_config()?, exit)?
+            let connecting = json!({"command": "connect", "exit": exit});
+            (plan, Pending::set(&self.pending, connecting))
         };
+        // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다.
+        // 여기서부터는 pending이 있어 새 조회 프로세스가 뜨지 않는다.
+        if let ConnectPlan::Replace = plan {
+            stop_unresponsive(&config)?;
+        }
+        // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
+        let mut child = start(&load_config()?, exit)?;
         self.wait_until_settled(&config, &mut child)?;
         Ok(json!({}))
     }
@@ -512,6 +522,22 @@ mod tests {
         assert_eq!(again.unwrap_err().kind, Some(Kind::Busy));
         drop(pending);
         assert!(lock(&commands.pending).is_none());
+    }
+
+    #[test]
+    fn waiting_query_sees_the_accepted_connect() {
+        // connect가 정하는 동안 기다리던 조회는, 받아들인 뒤 새로 조회하지 않고 연결 중이라고 답해야 한다.
+        let commands = Commands::default();
+        let deciding = lock(&commands.last);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| commands.query());
+            std::thread::sleep(POLL);
+            let _pending = Pending::set(&commands.pending, json!({"command": "connect"}));
+            drop(deciding);
+            let answer = waiting.join().unwrap();
+            assert_eq!(answer.err(), Some(json!({"command": "connect"})));
+        });
+        assert!(lock(&commands.last).is_none());
     }
 
     #[test]
