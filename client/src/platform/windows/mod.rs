@@ -77,7 +77,7 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn os_error(call: &str, error: std::io::Error) -> String {
+pub fn os_error(call: &str, error: std::io::Error) -> String {
     if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
         return format!("{call} 실패: 관리자 권한 필요");
     }
@@ -132,12 +132,16 @@ fn with_boundary(
     }
 }
 
-/// ADMIN_ONLY로 만든 보안 속성. 프로세스가 곧 끝나므로 풀지 않는다(disconnect가 기다리며 되풀이해도 한 번에 수십 바이트다).
 fn admin_only() -> Result<SECURITY_ATTRIBUTES, String> {
+    security_attributes(ADMIN_ONLY)
+}
+
+/// SDDL로 만든 보안 속성. 풀지 않는다(disconnect가 기다리며 되풀이해도 한 번에 수십 바이트이고, 서비스는 한 번만 부른다).
+pub fn security_attributes(sddl: &str) -> Result<SECURITY_ATTRIBUTES, String> {
     let mut descriptor = std::ptr::null_mut();
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(ADMIN_ONLY).as_ptr(),
+            wide(sddl).as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),
@@ -220,7 +224,7 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     let current = permits.take();
     // 터널이 떠 있으면(복구) 그 허용이 남아 있어 차단표를 다시 걸 수 없다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
     if tunnel().is_some() {
-        if !wfp::present() {
+        if !killswitch_present() {
             return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
         }
     } else if current.is_none() {
@@ -241,8 +245,19 @@ pub fn restore_home_killswitch() -> Result<(), String> {
 }
 
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
+/// 확인하지 못하면 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다. 화면에 알릴 때는 `killswitch_state`를 쓴다.
 pub fn killswitch_present() -> bool {
-    wfp::present()
+    wfp::present().unwrap_or(false)
+}
+
+/// 없는 것과 확인하지 못한 것을 가른다.
+pub fn killswitch_state() -> Result<bool, String> {
+    wfp::present().map_err(|error| format!("차단을 확인하지 못함: {error}"))
+}
+
+/// 해제로 지울 것이 남았는지. 보호되는지는 `killswitch_state`로 본다.
+pub fn killswitch_leftover() -> Result<bool, String> {
+    wfp::leftover().map_err(|error| format!("차단을 확인하지 못함: {error}"))
 }
 
 /// 없어도 성공한다. 앱이 만든 provider, sublayer, 필터만 지운다.

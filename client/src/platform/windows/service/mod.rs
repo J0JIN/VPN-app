@@ -1,0 +1,407 @@
+//! Windows 서비스. 일반 권한의 화면이 파이프로 보낸 요청을 받아 연결과 해제를 대신 실행한다.
+//! 부팅하면 저절로 뜨지만 연결은 시작하지 않는다. 멈춰도 연결 프로세스와 차단은 그대로 남는다.
+
+mod access;
+mod commands;
+mod pipe;
+mod requests;
+
+use crate::net::{self, wide};
+use access::User;
+use commands::Commands;
+use std::os::windows::ffi::OsStrExt;
+use std::process::ExitCode;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows_sys::core::PWSTR;
+use windows_sys::Win32::Foundation::{
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
+    NO_ERROR,
+};
+use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Storage::FileSystem::{DELETE, WRITE_DAC};
+use windows_sys::Win32::System::Services::*;
+
+const NAME: &str = "HomeVPN";
+/// 서비스가 죽으면 다시 띄운다. 연결은 다시 하지 않는다.
+const RESTART_DELAY_MS: u32 = 1000;
+const FAILURE_RESET_SECONDS: u32 = 3600;
+/// 서비스가 뜨거나 멈추기를, 연결 프로세스가 끝나기를 기다리는 시간.
+const STATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 등록된 명령줄에서 읽은 사용자. 명령줄은 관리자만 바꿀 수 있다.
+static USER: OnceLock<User> = OnceLock::new();
+/// SCM이 준 상태 핸들. 닫지 않는다.
+static STATUS: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+
+struct Handle(SC_HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn opened(call: &str, handle: SC_HANDLE) -> Result<Handle, String> {
+    if handle.is_null() {
+        return Err(net::os_error(call, std::io::Error::last_os_error()));
+    }
+    Ok(Handle(handle))
+}
+
+fn checked(call: &str, result: i32) -> Result<(), String> {
+    if result == 0 {
+        return Err(net::os_error(call, std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn last_code() -> u32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+fn report(state: SERVICE_STATUS_CURRENT_STATE) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP
+        } else {
+            0
+        },
+        dwWin32ExitCode: NO_ERROR,
+        ..Default::default()
+    };
+    unsafe { SetServiceStatus(STATUS.load(Ordering::Relaxed), &status) };
+}
+
+unsafe extern "system" fn on_control(
+    control: u32,
+    _event: u32,
+    _data: *mut std::ffi::c_void,
+    _context: *mut std::ffi::c_void,
+) -> u32 {
+    if control == SERVICE_CONTROL_STOP {
+        // 멈춤을 알리면 run의 디스패처가 돌아와 프로세스가 끝난다.
+        report(SERVICE_STOPPED);
+    }
+    NO_ERROR
+}
+
+unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
+    let handle = RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), Some(on_control), null());
+    if handle.is_null() {
+        std::process::exit(1);
+    }
+    STATUS.store(handle, Ordering::Relaxed);
+    // 멈춤을 알리지 않고 끝나야 SCM이 비정상 종료로 보고 다시 띄운다.
+    let instances = USER
+        .get()
+        .ok_or_else(|| "사용자가 없음".to_string())
+        .and_then(|user| net::security_attributes(&user.pipe_descriptor()))
+        .and_then(|security| pipe::create(pipe::NAME, &security).map_err(|error| error.to_string()))
+        .unwrap_or_else(|_| std::process::exit(1));
+    let commands: &'static Commands = Box::leak(Box::default());
+    for instance in instances {
+        std::thread::spawn(move || loop {
+            if instance.serve(|line| commands.answer(line)).is_err() {
+                // 붙자마자 끊는 상대가 이어져도 CPU를 다 쓰지 않는다.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+    report(SERVICE_RUNNING);
+}
+
+pub fn run(sid: &str) -> Result<ExitCode, String> {
+    use_default_config();
+    let _ = USER.set(User::parse(sid)?);
+    // 스레드 하나만 죽은 채 도는 서비스가 되지 않게 전체를 끝낸다. SCM이 다시 띄운다.
+    std::panic::set_hook(Box::new(|_| std::process::exit(1)));
+    let mut name = wide(NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT as i32) {
+            return Err("service run은 Windows 서비스 관리자만 실행한다".into());
+        }
+        return Err(net::os_error("StartServiceCtrlDispatcherW", error));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn manager(access: u32) -> Result<Handle, String> {
+    opened("OpenSCManagerW", unsafe {
+        OpenSCManagerW(null(), null(), access)
+    })
+}
+
+/// 지금 실행 파일을 서비스로 등록하고 시작한다. sid의 사용자는 관리자 승인 없이 연결하고 해제할 수 있게 된다.
+/// 설정과 연결은 건드리지 않는다.
+pub fn install(sid: &str) -> Result<ExitCode, String> {
+    use_default_config();
+    let user = User::parse(sid)?;
+    user.check_exists()?;
+    let program =
+        std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
+    // SYSTEM으로 도는 파일이다. 일반 사용자가 바꿀 수 있는 곳에서 등록하면 그 사용자가 SYSTEM 권한을 얻는다.
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    let protected = std::env::var_os("ProgramFiles")
+        .and_then(|directory| real(directory.as_ref()))
+        .zip(real(&program))
+        .is_some_and(|(directory, program)| program.starts_with(directory));
+    if !protected {
+        return Err(format!(
+            "{}는 Program Files 아래가 아니라 서비스로 등록하지 않음",
+            program.display()
+        ));
+    }
+    check_files()?;
+    let mut command_line = vec![u16::from(b'"')];
+    command_line.extend(program.as_os_str().encode_wide());
+    command_line.extend(wide(&format!("\" service run {}", user.sid())));
+    let manager = manager(SC_MANAGER_CREATE_SERVICE)?;
+    let service = unsafe {
+        CreateServiceW(
+            manager.0,
+            wide(NAME).as_ptr(),
+            wide(NAME).as_ptr(),
+            SERVICE_CHANGE_CONFIG
+                | SERVICE_START
+                | SERVICE_STOP
+                | SERVICE_QUERY_STATUS
+                | DELETE
+                | WRITE_DAC,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            command_line.as_ptr(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if service.is_null() && last_code() == ERROR_SERVICE_EXISTS {
+        return Err("HomeVPN 서비스가 이미 있음".into());
+    }
+    let service = opened("CreateServiceW", service)?;
+    let configured = configure(&service, &user).and_then(|()| {
+        checked("StartServiceW", unsafe {
+            StartServiceW(service.0, 0, null())
+        })?;
+        // 시작 명령이 받아들여져도 파이프를 만들지 못하면 바로 죽고, 되풀이해 다시 뜬다.
+        wait_for(&service, SERVICE_RUNNING)
+    });
+    if let Err(error) = configured {
+        let _ = stop(&service);
+        unsafe { DeleteService(service.0) };
+        return Err(format!("{error}. 서비스 등록을 되돌림"));
+    }
+    crate::log("서비스 등록하고 시작함");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn configure(service: &Handle, user: &User) -> Result<(), String> {
+    let mut description =
+        wide("HomeVPN 화면의 요청을 받아 연결하고 해제합니다. 멈춰도 연결과 차단은 유지됩니다.");
+    let description = SERVICE_DESCRIPTIONW {
+        lpDescription: description.as_mut_ptr(),
+    };
+    let mut actions = [SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: RESTART_DELAY_MS,
+    }];
+    // 마지막 동작이 되풀이되므로 하나면 된다.
+    let failure = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: FAILURE_RESET_SECONDS,
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+        ..Default::default()
+    };
+    checked("서비스 설명 쓰기", unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            (&raw const description).cast(),
+        )
+    })?;
+    checked("서비스 다시 시작 설정", unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            (&raw const failure).cast(),
+        )
+    })?;
+    let security = net::security_attributes(&user.service_descriptor())?;
+    checked("서비스 권한 설정", unsafe {
+        SetServiceObjectSecurity(
+            service.0,
+            DACL_SECURITY_INFORMATION,
+            security.lpSecurityDescriptor,
+        )
+    })
+}
+
+/// 서비스를 멈추고, 연결과 차단을 푼 뒤 등록을 지운다. 해제하지 못하면 등록을 남긴다.
+/// 차단을 남긴 채 지우면 인터넷이 막힌 PC에 풀 프로그램이 없게 된다.
+pub fn uninstall() -> Result<ExitCode, String> {
+    use_default_config();
+    let manager = manager(SC_MANAGER_CONNECT)?;
+    let service = opened("OpenServiceW", unsafe {
+        OpenServiceW(
+            manager.0,
+            wide(NAME).as_ptr(),
+            SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
+        )
+    })?;
+    // 해제하는 동안 정한 사용자가 다시 시작하면 지운 뒤에도 서비스가 남아 연결을 받는다.
+    set_start_type(&service, SERVICE_DISABLED)?;
+    if let Err(error) = stop(&service).and_then(|()| release()) {
+        let restored = set_start_type(&service, SERVICE_AUTO_START);
+        let restored = restored.map_or_else(|error| format!(" {error}."), |()| String::new());
+        return Err(format!(
+            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{restored} 다시 service uninstall할 것"
+        ));
+    }
+    checked("DeleteService", unsafe { DeleteService(service.0) })?;
+    crate::log("서비스를 지움");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<(), String> {
+    checked("서비스 시작 유형 바꾸기", unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            start_type,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    })
+}
+
+/// 서비스는 환경 변수를 물려받지 않아 늘 기본 설정을 읽는다. 등록하고 지울 때도 같은 설정을 본다.
+fn use_default_config() {
+    std::env::remove_var("HOMEVPN_CONFIG");
+}
+
+/// 서비스가 SYSTEM으로 실행하고 읽고 쓰는 곳을 일반 사용자가 바꿀 수 있으면 그 사용자가 SYSTEM 권한을 얻는 셈이다.
+/// 읽기만 해도 가짜 상태를 보이거나 다른 파일의 내용을 오류 문장으로 흘릴 수 있다.
+/// 설치한 뒤에도 바뀔 수 있으므로 등록할 때와 요청마다 본다. 이미 도는 연결 프로세스는 다시 보지 않는다.
+fn check_files() -> Result<(), String> {
+    let program =
+        std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
+    // 실행 파일 옆에 새 DLL을 넣을 수 있어도 안 된다.
+    access::check_admin_only(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
+    access::check_admin_only(&program)?;
+    access::check_admin_only(&program.with_file_name("wireguard.dll"))?;
+    let config = std::path::PathBuf::from(crate::config_path());
+    let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
+    access::check_admin_only(directory)?;
+    access::check_contents(directory)?;
+    if !config.exists() {
+        return Ok(());
+    }
+    let config = crate::load_config()?;
+    config.check_names()?;
+    let state = &config.state_dir;
+    let inside = state.starts_with(directory)
+        && !state
+            .components()
+            .any(|part| part == std::path::Component::ParentDir);
+    if !inside {
+        return Err(format!(
+            "state_dir {}가 설정 폴더 {} 아래가 아니라 서비스가 쓰지 않음(대소문자도 같아야 함)",
+            state.display(),
+            directory.display()
+        ));
+    }
+    // CA나 키를 바꿔 놓으면 다른 곳을 집으로 믿고 연결한다. 설정 폴더 밖에 있을 수도 있다.
+    let home_files = config.homes.values().flat_map(|home| {
+        [
+            &home.control_ca,
+            &home.control_certificate,
+            &home.control_key,
+        ]
+    });
+    for file in home_files.chain([&config.private_key_file]) {
+        // 아직 없는 파일은 만들 수 있는 사람을 본다. 없다는 것은 연결할 때 알린다.
+        let missing = !file.exists();
+        let place = file.parent().filter(|_| missing).unwrap_or(file);
+        access::check_admin_only(place)?;
+    }
+    Ok(())
+}
+
+fn trusted_config() -> Result<crate::config::Config, String> {
+    check_files()?;
+    crate::load_config()
+}
+
+fn stop(service: &Handle) -> Result<(), String> {
+    let mut status = SERVICE_STATUS::default();
+    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0
+        && last_code() != ERROR_SERVICE_NOT_ACTIVE
+    {
+        return Err(net::os_error(
+            "서비스 멈추기",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    wait_for(service, SERVICE_STOPPED)
+}
+
+fn wait_for(service: &Handle, state: SERVICE_STATUS_CURRENT_STATE) -> Result<(), String> {
+    let mut status = SERVICE_STATUS::default();
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    loop {
+        checked("QueryServiceStatus", unsafe {
+            QueryServiceStatus(service.0, &mut status)
+        })?;
+        if status.dwCurrentState == state {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(if state == SERVICE_STOPPED {
+                "서비스가 멈추지 않음"
+            } else {
+                "서비스가 뜨지 않음"
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn release() -> Result<(), String> {
+    match trusted_config() {
+        Ok(config) => crate::disconnect(&config).map(|_| ()),
+        Err(error) => {
+            crate::log(&format!("{error}. 차단만 풀고 상태 파일은 남김"));
+            release_without_files().map(|_| ())
+        }
+    }
+}
+
+/// 설정을 읽지 못하거나 믿을 수 없어도 연결과 차단은 풀 수 있다. 파일은 건드리지 않는다.
+pub fn release_without_files() -> Result<ExitCode, String> {
+    net::stop_holder(STATE_TIMEOUT)?;
+    net::remove_killswitch()?;
+    Ok(ExitCode::SUCCESS)
+}

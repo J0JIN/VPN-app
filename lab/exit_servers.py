@@ -12,11 +12,12 @@ import signal
 import socket
 import struct
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def serve_http(port, log_path):
-    class DualStackServer(HTTPServer):
+    # 요청을 하나씩 처리하면, 경로가 끊겨 닫히지 않은 연결 하나가 서버를 영영 멈춘다.
+    class DualStackServer(ThreadingHTTPServer):
         address_family = socket.AF_INET6
 
         def server_bind(self):
@@ -54,7 +55,7 @@ def serve_fixed(address, port, answer):
         def log_message(self, *args):
             pass
 
-    HTTPServer((address, int(port)), Fixed).serve_forever()
+    ThreadingHTTPServer((address, int(port)), Fixed).serve_forever()
 
 
 def serve_dns(address, name, answer, log_path):

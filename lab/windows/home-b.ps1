@@ -38,6 +38,10 @@ Stop-Process -Id $holder.Id -Force
 $killed = [Diagnostics.Stopwatch]::StartNew()
 while ((Get-OwnFilterCount) -ne $FiltersHomeBlocked -and $killed.Elapsed.TotalSeconds -lt 10) {}
 "  허용이 사라지기까지 $([int]$killed.Elapsed.TotalMilliseconds)ms 안"
+$adapterLimit = 5   # 다시 연결할 때 앞 어댑터를 기다리는 제한(tunnel.rs의 remove_leftover)과 같은 값. 넘으면 다시 연결이 BLOCKED로 끝날 수 있다
+while (($left = Get-Adapters) -and $killed.Elapsed.TotalSeconds -lt $adapterLimit) { Start-Sleep -Milliseconds 50 }
+$booted = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds
+Check "1 강제 종료 뒤 ${adapterLimit}초 안에 어댑터가 사라짐" ($left -eq 0) "$([math]::Round($killed.Elapsed.TotalSeconds, 2))초, 부팅 뒤 ${booted}초"
 Start-Sleep 2
 Stop-Flood '1'
 Check-Dead '1'
@@ -114,8 +118,10 @@ Start-Capture hb-transition
 $waiting = [Diagnostics.Stopwatch]::StartNew()
 [void]$holder.WaitForExit(15000)
 "  잠근 지 $([math]::Round($waiting.Elapsed.TotalSeconds, 1))초: 연결 프로세스 끝남 $($holder.HasExited)"
+$asked = [Diagnostics.Stopwatch]::StartNew()
 Invoke-HomeVpn $HomeConfig status, --json
-Check '5 잠긴 동안 status가 CONNECTED로 보고하지 않음' ($output -match '"state"' -and $output -notmatch '"CONNECTED"')   # 필터를 읽지 못해 killswitch_active는 false로 나온다(보호되지 않음 쪽으로 틀림)
+Check '5 잠긴 동안 status는 상태를 답하지 않고 확인하지 못했다고 알림' ($code -eq 2 -and $output -match '차단을 확인하지 못함' -and $output -notmatch '"state"|CONNECTED')
+Check '5 잠긴 동안 status가 10초 안에 끝남' ($asked.Elapsed.TotalSeconds -lt 10) "$([math]::Round($asked.Elapsed.TotalSeconds, 1))초"   # WFP를 기다리는 제한 5초(wfp.rs)에 여유를 둔 값. 서비스가 조회를 끊는 시간과 같다
 [void][N.F]::FwpmEngineClose0($engine)
 $waiting.Restart()
 [void]$holder.WaitForExit(30000)

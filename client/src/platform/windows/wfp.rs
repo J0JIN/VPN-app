@@ -433,16 +433,49 @@ pub fn remove() -> Result<(), String> {
 }
 
 /// 차단 필터(앞의 BLOCK_RULES개)가 영구용과 부팅용 모두 있고 동작이 차단인지.
-/// 엔진을 열 수 없으면(관리자 권한 없음, BFE 중지) 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다.
-pub fn present() -> bool {
-    let Ok(engine) = Engine::open() else {
-        return false;
+/// 확인하지 못하면(관리자 권한 없음, BFE 중지, 잠김) 없다고 하지 않고 실패한다.
+pub fn present() -> Result<bool, String> {
+    let engine = Engine::open()?;
+    all_blocking(|index| filter_action(&engine, index))
+}
+
+fn all_blocking(
+    action: impl Fn(usize) -> Result<Option<FWP_ACTION_TYPE>, String>,
+) -> Result<bool, String> {
+    let blocks = |start: usize| -> Result<bool, String> {
+        for index in start..start + BLOCK_RULES {
+            if action(index)? != Some(FWP_ACTION_BLOCK) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     };
-    let blocks = |start: usize| {
-        (start..start + BLOCK_RULES)
-            .all(|index| filter_action(&engine, index) == Ok(Some(FWP_ACTION_BLOCK)))
-    };
-    blocks(0) && BOOT_KEY_STARTS.into_iter().any(blocks)
+    if !blocks(0)? {
+        return Ok(false);
+    }
+    for start in BOOT_KEY_STARTS {
+        if blocks(start)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 앱의 필터가 하나라도 남아 있는지. 차단표가 온전하지 않아도 남은 필터가 통신을 막을 수 있다.
+pub fn leftover() -> Result<bool, String> {
+    let engine = Engine::open()?;
+    any_filter(|index| filter_action(&engine, index))
+}
+
+fn any_filter(
+    action: impl Fn(usize) -> Result<Option<FWP_ACTION_TYPE>, String>,
+) -> Result<bool, String> {
+    for index in 0..MAX_FILTERS {
+        if action(index)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 필터의 동작. 없으면 None.
@@ -462,6 +495,29 @@ fn filter_action(engine: &Engine, index: usize) -> Result<Option<FWP_ACTION_TYPE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_filters_are_not_reported_as_absent() {
+        let block = Ok(Some(FWP_ACTION_BLOCK));
+        assert_eq!(all_blocking(|_| block.clone()), Ok(true));
+        assert_eq!(all_blocking(|_| Ok(None)), Ok(false));
+        assert!(all_blocking(|_| Err("잠김".into())).is_err());
+        // 영구 필터는 있지만 부팅용을 읽지 못한 경우
+        let boot_unreadable = |index: usize| match index {
+            0..BLOCK_RULES => block.clone(),
+            _ => Err("잠김".into()),
+        };
+        assert!(all_blocking(boot_unreadable).is_err());
+        assert!(any_filter(|_| Err("잠김".into())).is_err());
+    }
+
+    #[test]
+    fn partial_killswitch_is_left_over_but_not_protection() {
+        let only_persistent = |index: usize| Ok((index < BLOCK_RULES).then_some(FWP_ACTION_BLOCK));
+        assert_eq!(all_blocking(only_persistent), Ok(false));
+        assert_eq!(any_filter(only_persistent), Ok(true));
+        assert_eq!(any_filter(|_| Ok(None)), Ok(false));
+    }
 
     fn text(guid: GUID) -> String {
         format!(
