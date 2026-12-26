@@ -81,7 +81,10 @@ pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
             Some("no_config") => None,
             Some("bad_config") => Some(text(&answer, "error").unwrap_or_default()),
             // 종류 없는 실패: 서비스가 상태를 확인하지 못했다고 답한 것이다(명세 15.16절).
-            None if answer["ok"] == json!(false) && answer["kind"].is_null() => {
+            // 모르는 종류는 종류 없는 것처럼 다룬다(서비스 규격).
+            _ if answer["ok"] == json!(false)
+                && (answer["kind"].is_null() || answer["kind"].is_string()) =>
+            {
                 return Ok(Reply::Unstated(text(&answer, "error").unwrap_or_default()));
             }
             // 그 밖의 실패는 뜻을 모른다.
@@ -292,12 +295,16 @@ mod tests {
             read_status(r#"{"ok": false, "error": "차단을 확인하지 못함", "kind": null}"#),
             Ok(Reply::Unstated("차단을 확인하지 못함".into()))
         );
+        assert_eq!(
+            read_status(r#"{"ok": false, "error": "새 종류의 실패", "kind": "new_kind"}"#),
+            Ok(Reply::Unstated("새 종류의 실패".into()))
+        );
         for broken in [
             "",
             "서비스가 아님",
             "[]",
             r#"{"ok": false, "error": "설정 파일이 없음", "kind": "no_config"}"#,
-            r#"{"ok": false, "error": "새 종류의 실패", "kind": "new_kind", "killswitch_active": true, "connection_process": true}"#,
+            r#"{"ok": false, "error": "종류가 글이 아님", "kind": 7}"#,
             r#"{"error": "ok가 없음", "kind": null}"#,
             r#"{"ok": true, "pending": null, "status": null}"#,
             &status(r#""state": "CONNECTED", "exit": "home""#),

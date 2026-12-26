@@ -85,6 +85,8 @@ pub struct Told {
     pub own_release: bool,
     /// 설정 파일을 읽지 못하고 차단만 확인된 상태가 이어지기 시작한 때.
     pub unconfigured_since: Option<u64>,
+    /// "해제 후 다시 연결"에서 해제 뒤에 보낸 연결이 거부돼 꺼진 채 남았다. 한 번 알린다.
+    pub reconnect_refused: bool,
 }
 
 #[derive(Debug, Default)]
@@ -221,7 +223,12 @@ impl Memory {
             Observed::Off | Observed::NoConfig { .. } | Observed::Unreachable(_) => {
                 // 잠깐 닿지 않은 동안에는 해제의 기억(busy)과 함께 남긴다. 한쪽만 남으면 "해제하는 중"이 틀린 띠로 그려진다.
                 let releasing = unreachable && self.busy.as_ref().is_some_and(|busy| busy.release);
-                if !waiting_start && !releasing {
+                // 시작도 끝난 꺼짐을 실제로 봤다. 해제하는 중(pending)을 조회가 놓쳤어도 맡긴 취소는 끝난 것이다.
+                let settled = !unreachable && !self.starting;
+                if settled && self.busy.as_ref().is_some_and(|busy| busy.release) {
+                    self.busy = None;
+                }
+                if settled || (!waiting_start && !releasing) {
                     self.leaving = None;
                 }
                 self.firewall_note = false;

@@ -95,8 +95,8 @@ fn tells(
         // 닿지 않으면 확인 불가 화면이, 해제하는 중이면 그 화면이 스스로 말한다.
         _ if !reached => false,
         (Some(Observed::Pending), _) => false,
-        // 이미 꺼져 있으면 해제·취소는 바라던 결과다.
-        (Some(Observed::Off | Observed::NoConfig { .. }), Sent::Disconnect) => false,
+        // 이미 꺼져 있으면 해제·취소는 바라던 결과다. 연결을 시작하는 중의 꺼짐은 보던 화면일 뿐이다.
+        (Some(Observed::Off | Observed::NoConfig { .. }), Sent::Disconnect) if !starting => false,
         // 이미 그 출구로 연결돼 있거나 연결하는 중이면 연결은 바라던 결과다.
         (Some(Observed::Active(active)), Sent::Connect)
             if active.exit == connect_exit
@@ -174,6 +174,8 @@ struct Worker {
     release_is_cancel: bool,
     /// 보낸 연결의 출구. 거부됐는데 이미 그 출구로 연결돼 있으면 알리지 않는다.
     connect_exit: String,
+    /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
+    reconnecting: bool,
     /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
     deferred: Vec<(Sent, Refused, bool)>,
     /// 끝난 명령. 그 뒤의 조회를 보고 반영한다(실패 상자는 다시 조회한 상태로 고른다).
@@ -319,7 +321,12 @@ impl Worker {
             match &result {
                 // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
                 // (끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다).
-                Ok(()) if sent == Sent::Disconnect => {}
+                Ok(()) if sent == Sent::Disconnect => {
+                    // 맡긴 취소가 받아들여졌다. 이제부터는 여느 해제처럼 다른 상태를 보면 거둔다.
+                    if let Some(leaving) = &mut self.memory.leaving {
+                        leaving.waited_start = false;
+                    }
+                }
                 // 답을 받지 못했다. 누른 때의 기억을 두고 조회한 상태가 그때와 같은지 본다.
                 Err(Refused::Unknown) => {}
                 // 다시 조회한 상태가 그대로면 버튼이 되살아난다
@@ -390,6 +397,12 @@ impl Worker {
             _ => None,
         };
         if tell {
+            self.memory.told.reconnect_refused = sent == Sent::Connect
+                && self.reconnecting
+                && matches!(
+                    &self.observed,
+                    Some(Observed::Off | Observed::NoConfig { .. })
+                );
             self.memory.failure = Some(Failure {
                 kind,
                 detail: match refused {
@@ -544,6 +557,7 @@ impl Worker {
         self.observed = Some(next);
         if let Some(exit) = fire {
             self.connect(exit);
+            self.reconnecting = true;
         }
         if dropped {
             // 예약한 연결을 조용히 버리지 않는다. 뒤늦게 다시 보내지도 않는다.
@@ -621,6 +635,7 @@ impl Worker {
         self.memory
             .pressed("connect", Some(exit.clone()), self.observed.as_ref(), now());
         self.connect_exit.clone_from(&exit);
+        self.reconnecting = false;
         self.send(Sent::Connect, move || service::connect(&exit));
     }
 
@@ -736,6 +751,7 @@ fn main() {
                 releasing: false,
                 release_is_cancel: false,
                 connect_exit: String::new(),
+                reconnecting: false,
                 deferred: Vec::new(),
                 settling: Vec::new(),
                 then_connect: None,
@@ -829,6 +845,15 @@ mod tests {
         assert!(unknown(true, false));
         assert!(!unknown(false, false));
         assert!(!unknown(true, true));
+        // 연결을 시작하는 중에 못 나간 취소는 알린다.
+        assert!(tells(
+            Some(&Observed::Off),
+            Sent::Disconnect,
+            &failed,
+            true,
+            true,
+            ""
+        ));
         assert!(!tells(
             Some(&Observed::Off),
             Sent::Disconnect,
