@@ -6,6 +6,9 @@ compile_error!("가짜 서비스(fake)는 릴리스 빌드에 넣지 않는다")
 #[cfg(feature = "fake")]
 mod fake;
 mod memory;
+// 전송(파이프를 열고 제한 시간을 재는 일)이 들어오기 전에는 시험만 이 모듈을 쓴다. 전송을 넣으면 이 줄을 지운다.
+#[cfg(test)]
+mod pipe;
 mod registry;
 // 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
 #[cfg_attr(not(feature = "fake"), allow(dead_code))]
