@@ -164,6 +164,20 @@ try {
     fake(['state off']); await watch(6);
     fake(['pending long']); await watch(17);
     await click('연결 취소'); await watch(6, 500);
+    // 맡긴 취소가 끝났는데 조회가 해제하는 중을 한 번도 보지 못한 경우. 꺼짐의 연결 버튼이 살아 있어야 한다.
+    fake(['leave instant', 'pending long']); await watch(17);
+    await click('연결 취소'); await watch(6, 500);
+    await click('집으로 연결'); await watch(6, 500);
+    // 답 없이 끊긴 해제 뒤 서비스가 죽었다 돌아와 그대로 연결됨이면, 돌아온 때 상자가 뜬다(명세 15.12절 797행).
+    fake(['leave fast', 'lose disconnect']); await watch(6);
+    await click('연결 해제'); await sleep(250);
+    fake(['service stopped']); await watch(8);
+    fake(['service ok']); await watch(6);
+    // 보내지 못한 해제도 같다.
+    await click('닫기'); await watch(1);
+    fake(['service stopped']); await sleep(100);
+    await click('연결 해제'); await watch(8);
+    fake(['service ok']); await watch(6);
     throw 'done';
   }
   await watch(2);

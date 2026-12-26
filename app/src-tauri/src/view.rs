@@ -576,6 +576,8 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         .busy
         .as_ref()
         .filter(|_| !matches!(screen, Screen::Leaving))
+        // 닿지 않는 동안 남겨 둔 연결·해제의 기억으로 "서비스 시작"과 "다시 확인"을 막지 않는다.
+        .filter(|busy| !matches!(screen, Screen::Unknown(_)) || busy.act == "start")
         .map(|busy| BusyView {
             act: busy.act.clone(),
             argument: busy.argument.clone(),
@@ -2697,6 +2699,20 @@ mod tests {
             view(&Observed::Off, &memory, NOW + 40).title,
             "VPN이 꺼져 있습니다"
         );
+    }
+
+    #[test]
+    fn 닿지_않는_동안_남은_해제의_기억이_서비스_시작을_막지_않는다() {
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        let mut memory = memory();
+        memory.pressed_disconnect(&connected, NOW);
+        memory.observe(Some(&connected), &stopped, NOW + 1);
+        assert!(memory.busy.is_some());
+        let made = view(&stopped, &memory, NOW + 20);
+        assert_eq!(made.actions[0].act, "start");
+        assert!(!made.actions[0].disabled);
+        assert!(made.busy.is_none());
     }
 
     #[test]

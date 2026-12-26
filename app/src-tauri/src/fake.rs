@@ -11,6 +11,7 @@
 //!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
 //!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
+//!   leave fast|never|instant               (instant는 해제하는 중을 보이지 않고 바로 꺼진다)
 //!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
 //!   pending connect|long|off               다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안, long은 30초. 상태는 그대로 둔다)
 //!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
@@ -387,6 +388,8 @@ pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refu
         fake.off_rules = false;
         fake.leaving_until = Some(match (fake.leave.as_str(), cloud_cancel) {
             ("never", _) => None,
+            // 조회가 해제하는 중을 한 번도 보지 못한다.
+            ("instant", _) => Some(Instant::now()),
             (_, true) => Some(Instant::now() + CLOUD_CANCEL_TIME),
             _ => Some(Instant::now() + LEAVE_TIME),
         });
