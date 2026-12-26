@@ -93,8 +93,10 @@ function Send-Agent([string]$Name, [string]$Script) {
 }
 function Receive-Agent([string]$Name, [int]$Seconds = 60) {
     $file = "C:\Users\Public\hvsvc-$Name\answer.txt"
-    for ($i = 0; $i -lt $Seconds * 20 -and -not (Test-Path $file); $i++) { Start-Sleep -Milliseconds 50 }
-    $script:answer = if (Test-Path $file) { [IO.File]::ReadAllText($file) } else { '답 없음' }
+    $script:answer = '답 없음'
+    for ($i = 0; $i -lt $Seconds * 20; $i++) { # 막 생긴 파일은 다른 프로그램이 잠깐 열고 있을 수 있다
+        try { $script:answer = [IO.File]::ReadAllText($file); break } catch [IO.IOException] { Start-Sleep -Milliseconds 50 }
+    }
     Write-Host (Note (Hide "    ${Name}: $answer"))
     $answer
 }
