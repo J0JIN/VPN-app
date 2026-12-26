@@ -107,6 +107,8 @@ pub struct Memory {
     pub autostart_failed: Option<bool>,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
+    /// 서비스가 설정 파일을 읽지 못했을 때 알린 문장. 막힌 꺼짐 화면의 "자세히"에 쓴다.
+    pub config_error: Option<String>,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
     pub connect_timeout_seconds: Option<u64>,
     /// 서비스가 답하지 않기 시작한 때와 그때의 서비스 상태. 상태가 바뀌면(멈춤에서 시작됨 등) 다시 센다.

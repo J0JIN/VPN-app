@@ -34,8 +34,8 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
-/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(45초)보다 조금 길다.
-const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 50;
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(55초)보다 조금 길다.
+const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 60;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
@@ -64,15 +64,29 @@ struct Asked {
     health: Option<Health>,
 }
 
-fn ask(fresh: bool, already_unprotected: bool, exits_unknown: bool) -> Asked {
+/// 서비스가 차단표가 없다고 답했다. 진행 중(pending)의 답에는 이 값이 없다.
+fn without_rules(reply: &Reply) -> bool {
+    match reply {
+        Reply::Off { killswitch_active }
+        | Reply::BlockedUnknown { killswitch_active }
+        | Reply::Unconfigured {
+            killswitch_active, ..
+        } => !killswitch_active,
+        Reply::Active(active) => !active.killswitch_active,
+        Reply::Starting | Reply::Pending => false,
+    }
+}
+
+fn ask(fresh: bool, already_without_rules: bool, exits_unknown: bool) -> Asked {
     if fresh {
         sleep(FRESH_ANSWER_WAIT);
     }
     let mut status = service::status();
-    // 관리자 창의 해제나 서비스가 다시 뜨는 순간과 겹치면 차단만 먼저 지워진 때를 볼 수 있다.
-    // 처음 보면 바로 한 번 더 물어 같을 때 보호되지 않음으로 보인다.
-    let unprotected = matches!(&status, Ok(Reply::Active(active)) if !active.killswitch_active);
-    if unprotected && !already_unprotected {
+    // 관리자 창의 해제나 서비스가 다시 뜨는 순간과 겹치면 차단만 먼저 지워진 때를 볼 수 있고,
+    // 서비스가 방화벽 엔진을 열지 못해도 "없음"으로 온다. 어느 상태든 차단 없음을 처음 보면
+    // 바로 한 번 더 물어 같을 때 그렇게 그린다.
+    let unprotected = status.as_ref().is_ok_and(without_rules);
+    if unprotected && !already_without_rules {
         sleep(FRESH_ANSWER_WAIT);
         status = service::status();
     }
@@ -219,15 +233,20 @@ impl Worker {
             return;
         }
         self.asking = true;
-        let already_unprotected = matches!(
-            &self.observed,
-            Some(Observed::Active(seen)) if !seen.killswitch_active
-        );
+        let already_without_rules = match &self.observed {
+            Some(Observed::Active(seen)) => !seen.killswitch_active,
+            Some(Observed::Unconfigured {
+                killswitch_active, ..
+            }) => !killswitch_active,
+            Some(Observed::Off | Observed::NoConfig { .. } | Observed::Exposed) => true,
+            Some(Observed::OffBlocked(..) | Observed::Pending | Observed::Unreachable(_))
+            | None => false,
+        };
         let exits_unknown =
             self.memory.exits.is_empty() || self.memory.connect_timeout_seconds.is_none();
         let messages = self.messages.clone();
         std::thread::spawn(move || {
-            let asked = ask(fresh, already_unprotected, exits_unknown);
+            let asked = ask(fresh, already_without_rules, exits_unknown);
             let _ = messages.send(Message::Asked(asked));
         });
     }
@@ -407,6 +426,8 @@ impl Worker {
                 connection_process,
             }) => {
                 self.memory.exits.clear();
+                self.memory.config_error =
+                    unreadable.clone().filter(|sentence| !sentence.is_empty());
                 match (killswitch_active, connection_process) {
                     (_, true) => Observed::Unconfigured {
                         unreadable,
@@ -496,7 +517,8 @@ impl Worker {
         self.memory.failure = None;
         self.then_connect = None;
         match name {
-            // 출구를 모르는 채 보호되지 않는 화면의 "해제 후 다시 연결"은 해제까지만 한다. 빈 출구가 그 표시다.
+            // 출구를 모르는 채 보호되지 않는 화면의 "해제 후 다시 연결"은 해제까지만 한다. 빈 출구가 그 표시다
+            // (서비스는 이름이 빈 출구가 든 설정을 받지 않으므로 진짜 출구와 겹치지 않는다).
             "reconnect" if self.observed == Some(Observed::Exposed) => {
                 self.disconnect();
                 self.then_connect = Some(String::new());

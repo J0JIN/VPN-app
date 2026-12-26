@@ -65,7 +65,7 @@ const CONNECTING_BLOCKS: bool = true;
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
 const LATE_MARGIN_SECONDS: u64 = 15;
 /// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
-/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(50초)보다 길게 둔다.
+/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(55초)보다 길게 둔다.
 const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 65;
 /// Windows 방화벽 알림 안내 둘. 서비스로 연결할 때 그 알림이 뜨는지 확인되지 않았다. 뜨지 않으면 끈다.
 const SHOW_FIREWALL_NOTES: bool = true;
@@ -730,6 +730,11 @@ fn main(
                         "연결하려면 설정 파일이 필요합니다. 사용 설명서의 설치 절차를 따라 {} 뒤 \"다시 확인\"을 누르세요. 그 전에 인터넷을 쓰려면 차단을 풀어야 합니다.",
                         if matches!(screen, Screen::OffBlocked(Config::Missing, _)) { "만든" } else { "고친" }
                     ),
+                    detail: memory
+                        .config_error
+                        .as_ref()
+                        .filter(|_| matches!(screen, Screen::OffBlocked(Config::Unreadable, _)))
+                        .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
                     ..Notice::default()
                 })
             } else { unsupported.then(|| Notice {
@@ -1273,7 +1278,7 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
             Screen::On(_) | Screen::Recovering(_) | Screen::Rechecking(_) => "연결과 차단은 그대로 유지됩니다. 앱을 끝내면 연결이 끊기거나 인터넷이 막혀도 알림이 오지 않습니다.",
             // 차단이 아직 걸리지 않았을 수 있어 "유지"를 말하지 않는다.
             Screen::Connecting(_) => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
-            Screen::Off if memory.starting => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
+            Screen::Off | Screen::Unknown(_) if memory.starting => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
             Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 앱을 끝내도 차단은 풀리지 않습니다. 풀려면 \"계속 켜 두기\"를 누른 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.",
             Screen::Unprotected(_) => "지금 보호되지 않고 있습니다. 앱을 끝내도 달라지지 않고, 그 뒤의 변화는 알림이 오지 않습니다.",
             Screen::Leaving => "해제는 서비스가 계속 진행합니다. 앱을 끝내면 해제가 끝났는지, 인터넷이 막힌 채 남았는지 알림이 오지 않습니다.",
@@ -1292,8 +1297,9 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
 /// 끝내기 전에 한 번 묻는 상태: 서비스가 연결을 쥐고 있다(명세 15.14절).
 fn quit_asks(screen: &Screen, memory: &Memory) -> bool {
     match screen {
-        Screen::Off => memory.starting,
-        Screen::NoConfig(_) | Screen::Unknown(_) | Screen::Unconfigured(..) => false,
+        // 화면이 무엇이든 서비스가 연결을 시도하고 있다.
+        _ if memory.starting => true,
+        Screen::Off | Screen::NoConfig(_) | Screen::Unknown(_) | Screen::Unconfigured(..) => false,
         _ => true,
     }
 }
@@ -1312,7 +1318,9 @@ fn tray(
     let (icon, first) = match screen {
         Screen::NoConfig(None) => ("off", "설정 파일 없음 · VPN 꺼짐".into()),
         Screen::NoConfig(Some(_)) => ("off", "설정 파일을 읽지 못함 · VPN 꺼짐".into()),
-        Screen::Off if memory.starting => ("working", "연결을 시작하는 중".into()),
+        Screen::Off | Screen::Unknown(Reach::Checking) if memory.starting => {
+            ("working", "연결을 시작하는 중".into())
+        }
         Screen::Off => ("off", "VPN 꺼짐".into()),
         Screen::OffBlocked(_, Vpn::Off) => ("blocked", "인터넷 막음 · VPN 꺼짐".into()),
         Screen::OffBlocked(_, Vpn::Unknown) => ("blocked", "인터넷 막음 · 출구 알 수 없음".into()),
@@ -2513,6 +2521,34 @@ mod tests {
         let sheet = view(&off, &memory(), NOW).sheets.release.unwrap();
         assert!(text(&sheet.text).ends_with("설정 파일을 되돌린 뒤 연결해야 합니다."));
         assert_eq!(sheet.actions[1].label, "계속 막아 두기");
+
+        // 깨진 설정이면 그 화면의 안내 상자에도 서비스의 문장이 있다. 없는 설정에는 없다(명세 15.10절의 1).
+        let told = Memory {
+            config_error: Some("해석 실패".into()),
+            ..memory()
+        };
+        let broken = Observed::OffBlocked(Config::Unreadable, Vpn::Off);
+        let note = view(&broken, &told, NOW).todo.unwrap();
+        assert_eq!(
+            note.detail.as_deref(),
+            Some("서비스가 알린 내용: 해석 실패")
+        );
+        assert_eq!(view(&off, &told, NOW).todo.unwrap().detail, None);
+    }
+
+    #[test]
+    fn 본_것_없이_연결이_시작되는_중이면_끝내기_전에_묻는다() {
+        let starting = Memory {
+            starting: true,
+            ..memory()
+        };
+        let checking = Observed::Unreachable(Reach::Checking);
+        let made = view(&checking, &starting, NOW);
+        assert_eq!(made.title, "상태를 확인하는 중");
+        assert_eq!(made.tray.first, "연결을 시작하는 중");
+        assert_eq!(made.tray.quit.act, "askQuit");
+        assert!(text(&made.sheets.quit.text).starts_with("연결은 서비스가 계속 시도합니다."));
+        assert_eq!(view(&checking, &memory(), NOW).tray.quit.act, "quit");
     }
 
     #[test]

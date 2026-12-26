@@ -152,9 +152,9 @@ mod piped {
     const BUSY_RETRY: Duration = Duration::from_millis(200);
     const QUERY_BUSY_WAIT: Duration = Duration::from_secs(2);
     const COMMAND_BUSY_WAIT: Duration = Duration::from_secs(6);
-    /// 규격이 제안한 기다리는 시간. 서비스의 제한(조회 10초, 연결의 답 45초)보다 조금 길다.
+    /// 기다리는 시간. 서비스의 제한(조회 10초, 연결의 답 55초)보다 조금 길다.
     const QUERY_WAIT: Duration = Duration::from_secs(12);
-    const CONNECT_WAIT: Duration = Duration::from_secs(50);
+    const CONNECT_WAIT: Duration = Duration::from_secs(60);
     /// 응답은 보통 1KB 안팎이다. 이보다 길면 서비스가 아닌 것으로 보고 읽기를 그만둔다.
     const READ_LIMIT: u64 = 64 * 1024;
 
