@@ -49,6 +49,8 @@ def frames(data):
             high, low, captured = struct.unpack_from(order + "III", data, offset + 12)
             yield ((high << 32) + low) / 1e6, data[offset + 28 : offset + 28 + captured]
         offset += length
+    if offset != len(data):
+        raise ValueError("파일이 잘렸음")
 
 
 def classify(frame, permitted):

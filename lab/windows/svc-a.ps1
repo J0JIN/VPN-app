@@ -198,6 +198,12 @@ function Stop-Home([string]$Name) { # 연결 프로세스만 죽여 차단만 �
     Start-Sleep 1
     Check "7 ${Name}: 차단만 남음(시험이 유효함)" ((Get-OwnFilterCount) -gt 0 -and -not (Get-ConnectProcess))
 }
+Connect-Home '기록 잠김'
+Stop-Home '기록 잠김'
+$lock = [IO.File]::Open("$Data\state\disconnect.log", 'OpenOrCreate', 'Read', 'None')
+$answer = Invoke-Agent user (Disconnect-Text BLOCKED)
+$lock.Close()
+Check '7 기록 잠김: 기록 파일을 만들지 못해도 해제됨' ($answer -match '"ok":true' -and $answer -match '"seen_checked":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Test-Path "$Data\state\state.json")) $answer
 Connect-Home '권한'
 Stop-Home '권한'
 Set-Loose
@@ -241,6 +247,10 @@ $deleted = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
 $state = (Get-PipeStatus).status
 Check '7 일부만 남음: 상태가 있으면 보호되지 않음으로 알림' ($deleted -eq 0 -and $state.state -eq 'BLOCKED' -and -not $state.killswitch_active) "삭제 $deleted, $($state.state)/$($state.killswitch_active)"
 Remove-Item "$Data\state\state.json"
+Set-Loose
+$answer = Invoke-Agent user (Request '{"command":"status"}')
+Check '7 일부만 남음: 설정 오류에서도 풀 것이 있음을 알림' ($answer -match '"kind":"bad_config"' -and $answer -match '"killswitch_active":true') $answer
+Remove-Item $loose
 Start-Sleep 1   # 서비스는 0.5초 안에 다시 물으면 앞의 답을 준다
 $state = (Get-PipeStatus).status
 Check '7 일부만 남음: 꺼짐이어도 풀 것이 있음을 알림' ($state.state -eq 'DISCONNECTED' -and $state.killswitch_active) "$($state.state)/$($state.killswitch_active)"

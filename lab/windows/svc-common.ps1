@@ -1,7 +1,7 @@
 ﻿# 서비스 시험(svc-*.ps1)이 함께 쓰는 함수. 시험용 가상 머신 안에서만 쓴다.
 . '\\vboxsvr\hvshare\home-common.ps1'
 # 설치가 실패한 채 돌면 옛 빌드의 결과를 새 빌드의 것으로 적게 된다
-if ((Get-FileHash $Exe).Hash -ne (Get-FileHash "$Share\bin\homevpn.exe").Hash) { '설치된 실행 파일이 공유 폴더의 빌드와 다름. 시험할 수 없어 멈춤'; exit 99 }
+if ((Get-FileHash $Exe).Hash -ne (Get-FileHash "$Share\bin\homevpn.exe").Hash) { throw '설치된 실행 파일이 공유 폴더의 빌드와 다름. 시험할 수 없어 멈춤' }   # 여기서 exit하면 이 파일만 끝나고 시험은 이어진다
 $Pipe = 'HomeVPN'
 $ServiceConfig = "$Data\config.json"   # 서비스는 기본 위치의 설정만 읽는다
 $HomeConfig = $ServiceConfig

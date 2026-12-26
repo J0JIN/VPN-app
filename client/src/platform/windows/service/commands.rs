@@ -29,7 +29,7 @@ const STATUS_FRESH: Duration = Duration::from_millis(500);
 const START_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 
-type Report = Result<(Observed, Value), String>;
+type Report = Result<(Observed, Value), Failure>;
 
 #[derive(Default)]
 pub struct Commands {
@@ -126,7 +126,7 @@ impl Commands {
 
     /// 조회하고, 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
     fn observe(&self) -> Report {
-        let config = super::trusted_config()?;
+        let config = load_config()?;
         let (mut observed, mut status) = run_status()?;
         let unresponsive = observed.state == State::Blocked && recovers_by_itself(&config);
         let waiting = requests::awaiting_recovery(
@@ -189,7 +189,9 @@ impl Commands {
                 };
             }
             if let Ok((observed, _)) = self.refresh() {
-                let waited = if observed.killswitch_active {
+                // 상태를 쓰기 전에는 차단이 없는 것이 당연하므로 쓴 뒤부터 센다.
+                let waited = if observed.killswitch_active || observed.state == State::Disconnected
+                {
                     unprotected_since = None;
                     Duration::ZERO
                 } else {
@@ -224,7 +226,12 @@ impl Commands {
             return Ok(json!({"seen_checked": seen_checked}));
         };
         let log = log_path(&config, "disconnect");
-        let status = homevpn(&["disconnect"], &log)?
+        let Ok(mut child) = homevpn(&["disconnect"], &log) else {
+            // 다른 프로그램이 기록 파일을 열어 두어도 풀 수 있어야 한다.
+            run(&["disconnect"])?;
+            return Ok(json!({"seen_checked": seen_checked}));
+        };
+        let status = child
             .wait()
             .map_err(|error| format!("해제 프로세스 확인 실패: {error}"))?;
         if !status.success() {
@@ -235,17 +242,30 @@ impl Commands {
 }
 
 fn load_config() -> Result<Config, Failure> {
+    let bad = |error| Failure::new(Kind::BadConfig, error);
     let path = crate::config_path();
-    if !Path::new(&path).exists() {
+    let file = Path::new(&path);
+    // 파일이 있는지도 폴더를 확인한 뒤에 본다. 폴더가 링크면 다른 곳에 있는 파일의 유무를 알려 주게 된다.
+    if file
+        .parent()
+        .is_some_and(|directory| std::fs::symlink_metadata(directory).is_ok())
+    {
+        super::check_files().map_err(bad)?;
+    }
+    if !file.exists() {
         let error = format!("설정 파일 {path} 없음");
         return Err(Failure::new(Kind::NoConfig, error));
     }
-    super::trusted_config().map_err(|error| Failure::new(Kind::BadConfig, error))
+    crate::load_config().map_err(bad)
 }
 
 /// 설정과 상태 파일을 읽거나 쓰지 않고 연결과 차단만 푼다. 소유권은 프로세스가 끝나야 놓이므로 서비스 안에서 하지 않는다.
 fn release() -> Result<(), String> {
-    let output = command(&["service", "release"])?
+    run(&["service", "release"])
+}
+
+fn run(arguments: &[&str]) -> Result<(), String> {
+    let output = command(arguments)?
         .output()
         .map_err(|error| format!("해제 프로세스 실행 실패: {error}"))?;
     if !output.status.success() {
@@ -336,7 +356,7 @@ fn run_status() -> Report {
     {
         if Instant::now() >= deadline {
             let _ = child.kill();
-            return Err("상태 조회 시간 초과".into());
+            return Err("상태 조회 시간 초과".to_string().into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -344,7 +364,7 @@ fn run_status() -> Report {
         .wait_with_output()
         .map_err(|error| format!("상태 조회 읽기 실패: {error}"))?;
     if !output.status.success() {
-        return Err(reason(&output.stderr));
+        return Err(reason(&output.stderr).into());
     }
     let failed = |error| format!("상태 해석 실패: {error}");
     let status: Value = serde_json::from_slice(&output.stdout).map_err(failed)?;
