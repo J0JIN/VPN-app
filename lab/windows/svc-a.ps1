@@ -131,6 +131,12 @@ $status = (Get-PipeStatus).status
 Check '5 BLOCKED, 차단 유지, 이유는 터널 응답 없음' ($status.state -eq 'BLOCKED' -and $status.killswitch_active -and $status.error -match '터널 응답 없음') $status.error
 $answer = Invoke-Agent user (Connect-Text seoul)
 Check '5 다른 출구로는 끝내지 않음' ($answer -match '먼저 해제' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+$waiting = (Get-PipeStatus).status.awaiting_recovery
+$answer = Invoke-Agent user (Connect-Text home)
+Check '5 스스로 복구하기를 기다리는 동안은 busy이고 끝내지 않음' ($waiting -and $answer -match '"kind":"busy"' -and (Get-ConnectProcess).ProcessId -eq $connected[0].ProcessId)
+Wait-Recovery
+$status = (Get-PipeStatus).status
+Check '5 기다림이 15초 안에 끝나고 차단은 유지' ($recovery -le 16 -and $status.awaiting_recovery -eq $false -and $status.state -eq 'BLOCKED' -and $status.killswitch_active) "${recovery}초"
 Start-Capture sa-replace
 Start-Flood
 Send-Agent user (Connect-Text home)
@@ -149,6 +155,7 @@ Start-Connect
 Wait-Connect
 [void][N.P]::NtSuspendProcess($holder.Handle)
 Wait-PipeState BLOCKED
+Wait-Recovery
 $answer = Invoke-Agent user (Connect-Text home)
 Check '6 관리자가 직접 띄운 연결은 끝내지 않음' ($answer -match '이 서비스가 띄우지 않아' -and -not $holder.HasExited -and (Get-OwnFilterCount) -eq $FiltersHomeConnected)
 Stop-Process -Id $holder.Id -Force
@@ -220,7 +227,8 @@ function Test-Cancel([string]$Name, [string]$Exit) { # 취소가 끝날 때까�
     $answer = Receive-Agent user
     Check "8 ${Name}: 취소됨" ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0 -and -not (Get-ConnectProcess))
     "    연결 프로세스가 사는 동안의 필터 수: $($counts -join ' ') (시작 $filters), 해제 중으로 답한 횟수 $pending"
-    Check "8 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" ($counts.Count -gt 0 -and @($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
+    if (-not $counts.Count) { "판정 불가  8 ${Name}: 취소가 표본보다 빨리 끝남. svc-c의 cancel로 잰다"; return }
+    Check "8 ${Name}: 연결 프로세스가 끝날 때까지 차단이 있음" (@($counts | Where-Object { $_ -lt $FiltersHomeBlocked }).Count -eq 0) "표본 $($counts.Count)"
 }
 $mixed = [IO.File]::ReadAllText($ServiceConfig) | ConvertFrom-Json
 $mixed.exits.seoul.public_key = [Convert]::ToBase64String([byte[]](1..32))
@@ -241,3 +249,4 @@ Stop-Agent other
 "합계: 실패 $failed. 재부팅"
 "exit=$failed" | Out-File "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).done" -Encoding ascii
 Restart-Computer -Force
+Start-Sleep 600   # 끝나면 실행기가 재부팅되기 전에 다음 시험을 시작한다

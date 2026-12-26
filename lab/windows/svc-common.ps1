@@ -105,6 +105,11 @@ function Disconnect-Text([string]$Seen) { Request "{`"command`":`"disconnect`",`
 function Get-PipeStatus { $text = Ask '{"command":"status"}'; if ($text -like '예외*') { [pscustomobject]@{ error = $text } } else { $text | ConvertFrom-Json } }
 function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='HomeVPN'").ProcessId }
 function Get-ConnectProcess { @(Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" | Where-Object CommandLine -Match ' connect ') }
+function Wait-Recovery { # 응답이 끊긴 집 연결은 15초 동안 스스로 복구하기를 기다린다. 그동안의 다시 연결은 busy다
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ((Get-PipeStatus).status.awaiting_recovery -and $watch.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 200 }
+    $script:recovery = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+}
 function Wait-PipeState([string]$State, [int]$Seconds = 40) { # 그동안 본 것을 $script:seen에 모은다
     $script:seen = New-Object Collections.Generic.List[string]
     $watch = [Diagnostics.Stopwatch]::StartNew()
