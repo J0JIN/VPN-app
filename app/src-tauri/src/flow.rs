@@ -341,3 +341,45 @@ fn 거부된_다시_연결의_꺼짐_알림은_다른_시작이_진행_중이면
         assert_eq!(flow.toasts.contains(&"VPN이 꺼졌습니다".to_string()), told);
     }
 }
+
+const TURNED_OFF: &str = "VPN이 꺼졌습니다";
+
+#[test]
+fn 답_없는_취소를_상자_없이_끝낸_뒤_다른_곳에서_꺼지면_알린다() {
+    // 좁은 확인의 지적. 해제의 답만 끊기고 연결은 그대로 남았다. 이 앱의 해제는 끝난 것으로 본다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.act("connect", Some("home"));
+    flow.poll(Svc::Starting);
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::Starting);
+    flow.worker
+        .done(Sent::Connect, Err(Refused::Failed(String::new())));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert!(!flow.worker.memory.told.own_release);
+    flow.wait(60);
+    flow.poll(Svc::Off);
+    assert!(
+        flow.toasts.iter().any(|title| title == TURNED_OFF),
+        "{:?}",
+        flow.toasts
+    );
+}
+
+#[test]
+fn 답만_끊긴_해제로_꺼졌으면_알리지_않는다() {
+    // 자기 해제다. 꺼짐을 본 때에는 이 앱의 해제로 남긴다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::Off);
+    flow.wait(2);
+    assert!(flow.failure().is_none());
+    assert!(
+        flow.toasts.iter().all(|title| title != TURNED_OFF),
+        "{:?}",
+        flow.toasts
+    );
+}

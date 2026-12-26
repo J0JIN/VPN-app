@@ -458,6 +458,15 @@ impl Worker {
             // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
             self.forget(sent);
         }
+        // 답 없는 해제를 상자 없이 끝냈는데 연결이 남아 있다. 이 앱의 해제로 두면 뒤에 다른 곳에서 꺼진 것을
+        // 알리지 못한다. 꺼짐이나 해제하는 중을 본 때에는 이 앱의 해제가 된 것이라 둔다.
+        if !tell
+            && refused == Refused::Unknown
+            && sent == Sent::Disconnect
+            && matches!(&self.observed, Some(Observed::Active(_)))
+        {
+            self.memory.told.own_release = false;
+        }
         let lost = match refused {
             Refused::Unknown => Some(Lost::Unanswered),
             Refused::Unreachable => Some(Lost::Unsent),
