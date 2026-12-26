@@ -7,7 +7,8 @@
 # 그 뒤:
 #   watch.ps1 -Seconds 30                 화면이 바뀔 때마다 한 줄
 #   watch.ps1 -Press '집으로 연결' -Seconds 90    버튼을 누르고 본다(aria-label이 있으면 그것, 없으면 글이 같은 버튼)
-param([int]$Seconds = 30, [string]$Press, [int]$Port = 9333, [int]$StepMilliseconds = 250)
+#   watch.ps1 -Press '연결 취소' -WaitForButton -Seconds 30   그 버튼이 나올 때까지 보다가 나오면 누른다
+param([int]$Seconds = 30, [string]$Press, [switch]$WaitForButton, [int]$Port = 9333, [int]$StepMilliseconds = 250)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
@@ -41,14 +42,20 @@ $state = @'
 
 function Write-Line([string]$Text) { "$(Get-Date -Format 'HH:mm:ss.fff')  $Text" }
 
-if ($Press) {
+function Invoke-Press {
     $label = $Press | ConvertTo-Json
     $found = Invoke-Page "(() => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === $label); if (!b) return 'not found'; if (b.getAttribute('aria-disabled')) return 'disabled'; b.click(); return 'clicked'; })()"
-    Write-Line ">> 누름 `"$Press`": $found"
+    # -WaitForButton이면 눌릴 때까지 말없이 되풀이한다.
+    if ($found -eq 'clicked' -or -not $WaitForButton) { Write-Line ">> 누름 `"$Press`": $found" }
+    $found -ne 'clicked' -and $WaitForButton
 }
+
+$pressing = [bool]$Press
+if ($pressing) { $pressing = Invoke-Press }
 $last = $null
 $end = (Get-Date).AddSeconds($Seconds)
 while ((Get-Date) -lt $end) {
+    if ($pressing) { $pressing = Invoke-Press }
     $now = Invoke-Page $state
     if ($now -ne $last) { Write-Line $now }
     $last = $now
