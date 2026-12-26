@@ -3,12 +3,16 @@
 #[cfg(all(feature = "fake", not(debug_assertions)))]
 compile_error!("가짜 서비스(fake)는 릴리스 빌드에 넣지 않는다");
 
+// 가짜 파이프에 붙는 길(파이프 이름 바꾸기)도 릴리스 빌드에는 없다.
+#[cfg(all(feature = "dev-pipe", not(debug_assertions)))]
+compile_error!("개발용 파이프(dev-pipe)는 릴리스 빌드에 넣지 않는다");
+
 #[cfg(feature = "fake")]
 mod fake;
 mod memory;
+#[cfg(any(test, not(feature = "fake")))]
+mod pipe;
 mod registry;
-// 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
-#[cfg_attr(not(feature = "fake"), allow(dead_code))]
 mod service;
 mod shell;
 mod view;
@@ -16,12 +20,12 @@ mod view;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use memory::{Failure, FailureKind, Memory};
-use service::{ActiveState, Exits, Refused, Reply};
+use memory::{Failure, FailureKind, Lost, Memory};
+use service::{ActiveState, Exits, Health, Refused, Reply, Unreachable};
 use view::{Config, Observed, Reach, View, Vpn};
 
 /// 연결·복구·해제 중과 서비스가 답하지 않을 때의 조회 주기. 지난 시간 표시도 이 주기로 다시 계산한다.
@@ -30,8 +34,10 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(55초)보다 조금 길다.
+const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 60;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Sent {
     Connect,
     Disconnect,
@@ -43,8 +49,105 @@ enum Message {
         name: String,
         argument: Option<String>,
     },
-    /// 보낸 명령에 서비스가 답했다.
+    /// 보낸 명령에 서비스가 답했거나, 답을 기다리기를 그만뒀다.
     Done(Sent, Result<(), Refused>),
+    Asked(Asked),
+}
+
+/// 조회 한 번에 서비스에서 받아 온 것. 받아 오는 일은 따로 돌아(느린 서비스가 조작과 화면을 막지 않는다)
+/// 답만 작업 스레드로 보낸다.
+struct Asked {
+    status: Result<Reply, Unreachable>,
+    /// 출구 목록이 필요할 때만 묻는다.
+    exits: Option<Result<Exits, Unreachable>>,
+    /// 닿지 못했을 때만 본다.
+    health: Option<Health>,
+}
+
+/// 서비스가 차단표가 없다고 답했다. 진행 중(pending)의 답에는 이 값이 없다.
+fn without_rules(reply: &Reply) -> bool {
+    match reply {
+        Reply::Off { killswitch_active }
+        | Reply::BlockedUnknown { killswitch_active }
+        | Reply::Unconfigured {
+            killswitch_active, ..
+        } => !killswitch_active,
+        Reply::Active(active) => !active.killswitch_active,
+        Reply::Starting | Reply::Pending | Reply::Unstated(_) => false,
+    }
+}
+
+/// 조회한 상태가 명령을 보낼 때 보던 것과 같다. 진행 표시(busy)를 보지 않으므로
+/// 그 사이 누른 "서비스 시작"이 판정을 바꾸지 못한다.
+fn unchanged(observed: Option<&Observed>, pressed_on: &str) -> bool {
+    observed.map(view::key).as_deref() == Some(pressed_on)
+}
+
+/// 끝난 명령의 실패를 상자로 알릴지. 알리는 것이 기본이고 알리지 않는 경우만 적는다
+/// (화면이 조용히 돌아가지 않는다, 명세 15.4절). observed는 명령 뒤에 다시 조회한 상태다.
+/// reached: 그 조회에 서비스가 답했다. pressed: 답을 받지 못한 명령에서, 상태가 누른 때와 같다.
+fn tells(
+    observed: Option<&Observed>,
+    reached: bool,
+    sent: Sent,
+    refused: &Refused,
+    pressed: bool,
+    starting: bool,
+    connect_exit: &str,
+) -> bool {
+    match (observed, sent) {
+        // 시작을 청한 서비스가 닿으면 바라던 결과다.
+        (_, Sent::Start) => !reached,
+        // 닿지 않으면 확인 불가 화면이, 해제하는 중이면 그 화면이 스스로 말한다.
+        _ if !reached => false,
+        (Some(Observed::Pending), _) => false,
+        // 이미 꺼져 있으면 해제·취소는 바라던 결과다. 연결을 시작하는 중의 꺼짐은 보던 화면일 뿐이다.
+        (Some(Observed::Off | Observed::NoConfig { .. }), Sent::Disconnect) if !starting => false,
+        // 이미 그 출구로 연결돼 있거나 연결하는 중이면 연결은 바라던 결과다.
+        (Some(Observed::Active(active)), Sent::Connect)
+            if active.exit == connect_exit
+                && matches!(
+                    active.state,
+                    ActiveState::Connecting | ActiveState::Connected
+                ) =>
+        {
+            false
+        }
+        // 답을 받지 못한 명령은 상태가 누른 때와 같을 때만 알린다(명세 15.12절).
+        _ => *refused != Refused::Unknown || (pressed && !starting),
+    }
+}
+
+fn ask(fresh: bool, already_without_rules: bool, exits_unknown: bool) -> Asked {
+    if fresh {
+        sleep(FRESH_ANSWER_WAIT);
+    }
+    let mut status = service::status();
+    // 관리자 창의 해제나 서비스가 다시 뜨는 순간과 겹치면 차단만 먼저 지워진 때를 볼 수 있고,
+    // 서비스가 방화벽 엔진을 열지 못해도 "없음"으로 온다. 어느 상태든 차단 없음을 처음 보면
+    // 바로 한 번 더 물어 같을 때 그렇게 그린다.
+    let unprotected = status.as_ref().is_ok_and(without_rules);
+    if unprotected && !already_without_rules {
+        sleep(FRESH_ANSWER_WAIT);
+        status = service::status();
+    }
+    let exits = match &status {
+        Ok(Reply::Off { .. } | Reply::BlockedUnknown { .. }) => true,
+        // 설정 파일을 읽지 못하면 출구 목록도 오지 않는다.
+        Ok(Reply::Unconfigured { .. }) => false,
+        // 상태를 주지 못하는 동안의 화면에는 출구가 없다.
+        Ok(Reply::Unstated(_)) => false,
+        // exits는 어느 상태에서나 답한다. "최대 N초"의 N을 모르면 연결된 채로도 묻는다.
+        Ok(_) => exits_unknown,
+        Err(_) => false,
+    }
+    .then(service::exits);
+    let unreachable = status.is_err() || matches!(exits, Some(Err(_)));
+    Asked {
+        status,
+        exits,
+        health: unreachable.then(service::health),
+    }
 }
 
 struct Shared {
@@ -52,22 +155,61 @@ struct Shared {
     latest: Arc<Mutex<View>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 시험의 시계. Worker의 흐름을 스레드 없이 돌릴 때 쓴다.
+    static CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+}
+
+#[cfg(test)]
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    CLOCK.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
 
-/// 상태 조회는 이 스레드 하나만 한다. 그래서 앞의 조회가 끝나기 전에 다음 조회가 나가지 않는다.
-/// 명령은 답이 늦게 오므로(해제는 끝난 뒤에 답한다) 따로 보내고, 그동안에도 조회를 계속한다.
+/// 답 없는 명령을 알릴지의 증거. 보낼 때 정해 두고 판정 때의 기억(진행 표시, 해제하는 중)에 기대지 않는다.
+/// 그 기억은 그 사이 누른 "서비스 시작"이 바꿀 수 있다.
+#[derive(Clone, Default)]
+struct Pressed {
+    /// 보던 상태(view::key).
+    on: String,
+    /// 연결을 시작하는 중에 누른 취소다. 서비스가 시작을 마친 뒤의 상태는 누른 때와 다르다.
+    waited_start: bool,
+}
+
+/// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
-    app: AppHandle,
     latest: Arc<Mutex<View>>,
     messages: Sender<Message>,
     memory: Memory,
     observed: Option<Observed>,
-    /// 보낸 명령의 답을 기다리는 중이다. 그동안에는 다른 명령을 보내지 않는다.
-    in_flight: bool,
+    /// 조회의 답을 기다리는 중이다. 앞의 조회가 끝나기 전에 다음 조회를 보내지 않는다.
+    asking: bool,
+    /// 기다리는 조회는 명령이 끝나기 전에 나간 것이다. 답이 오면 버리고 다시 묻는다.
+    stale: bool,
+    /// 연결이나 서비스 시작을 보냈고 그 결과를 아직 반영하지 않았다.
+    commanding: bool,
+    /// 해제를 보냈고 그 결과를 아직 반영하지 않았다. 연결의 답을 기다리는 중에도 해제는 보낸다.
+    releasing: bool,
+    /// 보낸 해제가 연결의 취소였다. 답이 오기 전에 상태가 바뀌어도 상자의 말("취소하지 못했습니다")이 바뀌지 않게 보낼 때 정한다.
+    release_is_cancel: bool,
+    /// 보낸 연결의 출구. 거부됐는데 이미 그 출구로 연결돼 있으면 알리지 않는다.
+    connect_exit: String,
+    /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
+    reconnecting: bool,
+    /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
+    deferred: Vec<(Sent, Refused, bool, Pressed)>,
+    /// 명령을 보낼 때의 증거. 명령의 결과와 함께 간다.
+    command_pressed: Pressed,
+    release_pressed: Pressed,
+    /// 끝난 명령. 그 뒤의 조회를 보고 반영한다(실패 상자는 다시 조회한 상태로 고른다).
+    settling: Vec<(Sent, Result<(), Refused>, Pressed)>,
     /// "해제 후 다시 연결": 해제가 끝나 꺼짐을 보면 이 출구로 연결을 보낸다.
     then_connect: Option<String>,
     /// 그 예약을 누른 때. 해제가 "끝나지 않음"이 되는 시간을 넘기면 예약을 버린다.
@@ -75,30 +217,61 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, messages: Receiver<Message>) {
+    fn new(messages: Sender<Message>, latest: Arc<Mutex<View>>) -> Worker {
+        Worker {
+            latest,
+            messages,
+            memory: Memory {
+                autostart: registry::autostart(),
+                ..Memory::default()
+            },
+            observed: None,
+            asking: false,
+            stale: false,
+            commanding: false,
+            releasing: false,
+            release_is_cancel: false,
+            connect_exit: String::new(),
+            reconnecting: false,
+            deferred: Vec::new(),
+            command_pressed: Pressed::default(),
+            release_pressed: Pressed::default(),
+            settling: Vec::new(),
+            then_connect: None,
+            then_connect_since: 0,
+        }
+    }
+
+    fn run(mut self, app: AppHandle, messages: Receiver<Message>) {
         let mut ticks_since_poll = 0;
-        self.poll();
-        self.publish(true);
+        self.ask(false);
         loop {
             match messages.recv_timeout(TICK) {
                 Ok(message) => {
-                    match message {
-                        Message::Act { name, argument } => self.act(&name, argument),
-                        Message::Done(sent, result) => self.done(sent, result),
-                    }
-                    self.publish(true);
+                    let always = match message {
+                        Message::Act { name, argument } => {
+                            self.act(&name, argument);
+                            true
+                        }
+                        Message::Done(sent, result) => {
+                            self.done(sent, result);
+                            false
+                        }
+                        Message::Asked(asked) => self.answered(asked),
+                    };
+                    self.publish(&app, always);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     #[cfg(feature = "fake")]
                     if let Some(label) = fake::take_tray() {
-                        shell::press(&self.app, &label);
+                        shell::press(&app, &label);
                     }
                     ticks_since_poll += 1;
                     if self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
-                        self.poll();
+                        self.ask(false);
                         ticks_since_poll = 0;
                     }
-                    self.publish(false);
+                    self.publish(&app, false);
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -106,7 +279,7 @@ impl Worker {
     }
 
     fn fast(&self) -> bool {
-        if self.in_flight || self.memory.busy.is_some() || self.memory.starting {
+        if self.commanding || self.releasing || self.memory.busy.is_some() || self.memory.starting {
             return true;
         }
         match &self.observed {
@@ -118,78 +291,277 @@ impl Worker {
                     )
             }
             Some(Observed::Pending | Observed::Unreachable(_)) | None => true,
-            Some(Observed::Off | Observed::OffBlocked(..) | Observed::NoConfig { .. }) => false,
+            Some(
+                Observed::Off
+                | Observed::OffBlocked(..)
+                | Observed::NoConfig { .. }
+                | Observed::Exposed
+                | Observed::Unconfigured { .. }
+                | Observed::Unstated(_),
+            ) => false,
         }
     }
 
     /// 명령 뒤에는 화면이 같아도 보낸다.
-    fn publish(&mut self, always: bool) {
+    fn publish(&mut self, app: &AppHandle, always: bool) {
         let Some(observed) = &self.observed else {
             return;
         };
         let now = now();
         let made = view::view(observed, &self.memory, now);
         // 창이 숨어 있어도 트레이는 따라간다. 알림보다 먼저 바꾼다.
-        shell::update(&self.app, &made.tray, registry::light_taskbar());
+        shell::update(app, &made.tray, registry::light_taskbar());
         {
             let mut latest = self.latest.lock().unwrap();
             if always || *latest != made {
                 *latest = made;
-                let _ = self.app.emit("view", &*latest);
+                let _ = app.emit("view", &*latest);
             }
         }
-        let foreground = shell::foreground(&self.app);
+        let foreground = shell::foreground(app);
         if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
-            shell::notify(&self.app, &toast);
+            shell::notify(app, &toast);
         }
     }
 
-    fn poll(&mut self) {
-        let now = now();
-        let next = self.ask(now, false);
-        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다. 바뀌었으면 실패 줄은 옛말이다.
-        let autostart = registry::autostart();
-        if autostart != self.memory.autostart {
-            self.memory.autostart_failed = None;
-        }
-        self.memory.autostart = autostart;
-        self.memory.observe(self.observed.as_ref(), &next, now);
-        // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
-        let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
-        let (fire, dropped) = match next {
-            // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
-            Observed::Off if !self.in_flight && !late => (self.then_connect.take(), false),
-            Observed::Off | Observed::Active(_) | Observed::Pending => {
-                (None, late && self.then_connect.take().is_some())
-            }
-            Observed::Unreachable(_) | Observed::NoConfig { .. } | Observed::OffBlocked(..) => {
-                (None, self.then_connect.take().is_some())
-            }
+    /// 명령이 끝났다. 그 뒤의 상태를 조회해 함께 반영한다.
+    fn done(&mut self, sent: Sent, result: Result<(), Refused>) {
+        let pressed = match sent {
+            Sent::Disconnect => self.release_pressed.clone(),
+            Sent::Connect | Sent::Start => self.command_pressed.clone(),
         };
-        self.observed = Some(next);
-        if let Some(exit) = fire {
-            self.connect(exit);
+        self.settling.push((sent, result, pressed));
+        self.ask(true);
+    }
+
+    /// fresh: 명령이 끝난 뒤의 상태를 본다. 서비스가 앞의 답을 되풀이하지 않게 쉬었다 묻는다.
+    fn ask(&mut self, fresh: bool) {
+        if self.asking {
+            self.stale |= fresh;
+            return;
         }
-        if dropped {
-            // 예약한 연결을 조용히 버리지 않는다. 뒤늦게 다시 보내지도 않는다.
-            self.fail(FailureKind::Reconnect);
+        self.asking = true;
+        let already_without_rules = match &self.observed {
+            Some(Observed::Active(seen)) => !seen.killswitch_active,
+            Some(Observed::Unconfigured {
+                killswitch_active, ..
+            }) => !killswitch_active,
+            Some(Observed::Off | Observed::NoConfig { .. } | Observed::Exposed) => true,
+            Some(
+                Observed::OffBlocked(..)
+                | Observed::Pending
+                | Observed::Unreachable(_)
+                | Observed::Unstated(_),
+            )
+            | None => false,
+        };
+        let exits_unknown =
+            self.memory.exits.is_empty() || self.memory.connect_timeout_seconds.is_none();
+        // 시험은 서비스에 묻지 않는다. 답을 answered에 직접 넣는다.
+        if cfg!(test) {
+            return;
         }
+        let messages = self.messages.clone();
+        std::thread::spawn(move || {
+            let asked = ask(fresh, already_without_rules, exits_unknown);
+            let _ = messages.send(Message::Asked(asked));
+        });
+    }
+
+    /// 끝난 명령을 반영했으면 참이다.
+    fn answered(&mut self, asked: Asked) -> bool {
+        self.asking = false;
+        if std::mem::take(&mut self.stale) {
+            self.ask(true);
+            return false;
+        }
+        let mut refusals = Vec::new();
+        for (sent, result, pressed) in std::mem::take(&mut self.settling) {
+            match sent {
+                Sent::Disconnect => self.releasing = false,
+                Sent::Connect | Sent::Start => self.commanding = false,
+            }
+            // 연결의 답을 기다리다 누른 해제가 아직 진행 중이면 화면의 기억은 그 해제의 것이다.
+            if sent != Sent::Disconnect && self.releasing {
+                continue;
+            }
+            let cancel = sent == Sent::Disconnect && self.release_is_cancel;
+            match &result {
+                // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
+                // (끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다).
+                Ok(()) if sent == Sent::Disconnect => {
+                    // 맡긴 취소가 받아들여졌다. 이제부터는 여느 해제처럼 다른 상태를 보면 거둔다.
+                    if let Some(leaving) = &mut self.memory.leaving {
+                        leaving.waited_start = false;
+                    }
+                }
+                // 답을 받지 못했다. 누른 때의 기억을 두고 조회한 상태가 그때와 같은지 본다.
+                Err(Refused::Unknown) => {}
+                // 다시 조회한 상태가 그대로면 버튼이 되살아난다
+                // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
+                Ok(()) => self.memory.busy = None,
+                Err(_) => {
+                    self.memory.busy = None;
+                    self.forget(sent);
+                }
+            }
+            if let Err(refused) = result {
+                refusals.push((sent, refused, cancel, pressed));
+            }
+        }
+        self.seen(asked);
+        // 서비스에 닿지 않는 동안에는 가르지 않는다. 처음 닿은 조회의 상태로 가른다
+        // (서비스가 죽었다 다시 떠 그대로이면 명령이 되지 않은 것을 알려야 한다).
+        let mut waiting = std::mem::take(&mut self.deferred);
+        waiting.extend(refusals);
+        for (sent, refused, cancel, pressed) in waiting {
+            if !self.memory.unanswered || sent == Sent::Start {
+                self.refused(sent, refused, cancel, &pressed);
+            } else {
+                self.deferred.push((sent, refused, cancel, pressed));
+            }
+        }
+        true
+    }
+
+    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed: &Pressed) {
+        let kind = match (&refused, sent) {
+            (Refused::Busy, _) => FailureKind::Busy,
+            // "해제 후 다시 연결"의 연결이 거부됐다. 해제는 끝났으니 "상태는 그대로"가 아니다. 버려진 다시 연결처럼 말한다(명세 15.12절).
+            (Refused::Failed(_) | Refused::NoConfig(_) | Refused::Stale(_), Sent::Connect)
+                if self.reconnecting =>
+            {
+                FailureKind::ReconnectRefused
+            }
+            (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
+            (_, Sent::Connect) => FailureKind::Connect,
+            (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
+            (_, Sent::Disconnect) => FailureKind::Release,
+            (_, Sent::Start) => FailureKind::Start,
+        };
+        // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다.
+        // 시작을 기다린 늦은 취소는 상태가 달라져도 알린다.
+        let pressed = refused != Refused::Unknown
+            || unchanged(self.observed.as_ref(), &pressed.on)
+            || pressed.waited_start;
+        // 답 없이 끝난 명령의 진행 표시를 거둔다. 다른 명령의 것은 두고.
+        if refused == Refused::Unknown
+            && matches!(&self.memory.busy, Some(busy) if busy.release == (sent == Sent::Disconnect))
+        {
+            self.memory.busy = None;
+        }
+        let tell = tells(
+            self.observed.as_ref(),
+            !self.memory.unanswered,
+            sent,
+            &refused,
+            pressed,
+            self.memory.starting,
+            &self.connect_exit,
+        );
+        if tell && refused == Refused::Unknown {
+            // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
+            // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
+            self.forget(sent);
+        }
+        // 답 없는 해제를 상자 없이 끝냈는데 연결이 남아 있다. 이 앱의 해제로 두면 뒤에 다른 곳에서 꺼진 것을
+        // 알리지 못한다. 꺼짐이나 해제하는 중을 본 때에는 이 앱의 해제가 된 것이라 둔다.
+        if !tell
+            && refused == Refused::Unknown
+            && sent == Sent::Disconnect
+            && matches!(&self.observed, Some(Observed::Active(_)))
+        {
+            self.memory.told.own_release = false;
+        }
+        let lost = match refused {
+            Refused::Unknown => Some(Lost::Unanswered),
+            Refused::Unreachable => Some(Lost::Unsent),
+            _ => None,
+        };
+        if tell {
+            self.memory.told.reconnect_refused = sent == Sent::Connect
+                && self.reconnecting
+                && !self.memory.starting
+                && matches!(
+                    &self.observed,
+                    Some(Observed::Off | Observed::NoConfig { .. })
+                );
+            self.memory.failure = Some(Failure {
+                kind,
+                detail: match refused {
+                    Refused::Failed(detail)
+                    | Refused::Stale(detail)
+                    | Refused::NoConfig(detail) => detail,
+                    // 서비스의 문장이 없다.
+                    Refused::Busy | Refused::Unreachable | Refused::Unknown => String::new(),
+                },
+                lost,
+            });
+        }
+    }
+
+    /// 되지 않은 명령을 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
+    /// "서비스 시작"의 실패는 해제의 기억에 닿지 않는다.
+    fn forget(&mut self, sent: Sent) {
+        if sent == Sent::Disconnect {
+            self.memory.told.own_release = false;
+            self.memory.leaving = None;
+        }
+        // 예약은 무엇을 누르든 그때 버려진다(act). "서비스 시작" 뒤에는 남아 있지 않다.
+        self.then_connect = None;
     }
 
     fn fail(&mut self, kind: FailureKind) {
         self.memory.failure = Some(Failure {
             kind,
             detail: String::new(),
-            unreached: false,
+            lost: None,
         });
     }
 
-    fn ask(&mut self, now: u64, asked_twice: bool) -> Observed {
-        let unreachable =
-            |memory: &mut Memory| Observed::Unreachable(memory.reach(service::health(), now));
-        let status = service::status();
+    fn seen(&mut self, asked: Asked) {
+        let now = now();
+        let Asked {
+            status,
+            exits,
+            health,
+        } = asked;
+        match &exits {
+            Some(Ok(Exits::List {
+                exits,
+                connect_timeout_seconds,
+            })) => {
+                self.memory.exits = exits.clone();
+                self.memory.connect_timeout_seconds = Some(*connect_timeout_seconds);
+            }
+            // 읽지 못한 설정의 옛 출구로 연결 칸을 그리지 않는다.
+            Some(Ok(Exits::Missing | Exits::Unreadable(_))) => self.memory.exits.clear(),
+            Some(Err(_)) | None => {}
+        }
         self.memory.starting = status == Ok(Reply::Starting);
-        match status {
+        self.memory.starting_since = match self.memory.starting_since {
+            // 잠깐 닿지 않은 것으로 세던 것을 버리지 않는다.
+            since if status.is_err() => since,
+            _ if !self.memory.starting => None,
+            since => since.or(Some(now)),
+        };
+        let unreachable = |memory: &mut Memory| {
+            Observed::Unreachable(
+                health.map_or(Reach::Checking, |health| memory.reach(health, now)),
+            )
+        };
+        // 막혀 있는데 서비스가 출구를 모른다. 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
+        let blocked = |memory: &mut Memory, vpn| {
+            let config = match &exits {
+                Some(Ok(Exits::Missing)) => Config::Missing,
+                Some(Ok(Exits::Unreadable(_))) => Config::Unreadable,
+                Some(Ok(Exits::List { exits, .. })) if exits.is_empty() => Config::Unreadable,
+                Some(Ok(Exits::List { .. })) => Config::Listed,
+                Some(Err(_)) | None => return unreachable(memory),
+            };
+            Observed::OffBlocked(config, vpn)
+        };
+        let next = match status {
             Err(_) => unreachable(&mut self.memory),
             Ok(Reply::Pending) => Observed::Pending,
             // 차단이 걸렸는지 서비스가 아직 확인하지 못했다. 보던 화면을 그대로 두고(누른 버튼은 진행 표시),
@@ -202,67 +574,89 @@ impl Worker {
                 }
                 _ => Observed::Unreachable(Reach::Checking),
             },
-            Ok(Reply::Active(active)) => {
-                // 관리자 창의 해제나 서비스가 다시 뜨는 순간과 겹치면 차단만 먼저 지워진 때를 볼 수 있다.
-                // 처음 보면 바로 한 번 더 물어 같을 때 보호되지 않음으로 보인다.
-                let already_unprotected = matches!(
-                    &self.observed,
-                    Some(Observed::Active(seen)) if !seen.killswitch_active
-                );
-                if !active.killswitch_active && !asked_twice && !already_unprotected {
-                    sleep(FRESH_ANSWER_WAIT);
-                    return self.ask(now, true);
+            // 연결됐거나 막힌 동안에는 설정이 깨져도 그 상태의 화면을 그대로 둔다.
+            Ok(Reply::Active(active)) => Observed::Active(active),
+            Ok(Reply::BlockedUnknown {
+                killswitch_active: false,
+            }) => Observed::Exposed,
+            Ok(Reply::BlockedUnknown { .. }) => blocked(&mut self.memory, Vpn::Unknown),
+            Ok(Reply::Unstated(sentence)) => Observed::Unstated(sentence),
+            // 네 조합 가운데 연결 프로세스가 없는 둘은 있던 화면이다(명세 15.15절).
+            Ok(Reply::Unconfigured {
+                unreadable,
+                killswitch_active,
+                connection_process,
+            }) => {
+                self.memory.exits.clear();
+                self.memory.config_error =
+                    unreadable.clone().filter(|sentence| !sentence.is_empty());
+                match (killswitch_active, connection_process) {
+                    (_, true) => Observed::Unconfigured {
+                        unreadable,
+                        killswitch_active,
+                    },
+                    (true, false) => Observed::OffBlocked(
+                        if unreadable.is_some() {
+                            Config::Unreadable
+                        } else {
+                            Config::Missing
+                        },
+                        Vpn::Off,
+                    ),
+                    (false, false) => Observed::NoConfig { unreadable },
                 }
-                // 연결됐거나 막힌 동안에는 설정이 깨져도 그 상태의 화면을 그대로 둔다.
-                if self.memory.exits.is_empty() {
-                    let _ = self.exits();
-                }
-                Observed::Active(active)
             }
-            Ok(Reply::BlockedUnknown) => self.blocked(Vpn::Unknown, now),
             Ok(Reply::Off {
                 killswitch_active: true,
-            }) => self.blocked(Vpn::Off, now),
-            Ok(Reply::Off { .. }) => match self.exits() {
-                Err(_) => unreachable(&mut self.memory),
-                Ok(Exits::Missing) => Observed::NoConfig { unreadable: None },
-                Ok(Exits::Unreadable(sentence)) => Observed::NoConfig {
-                    unreadable: Some(sentence),
+            }) => blocked(&mut self.memory, Vpn::Off),
+            Ok(Reply::Off { .. }) => match &exits {
+                Some(Ok(Exits::Missing)) => Observed::NoConfig { unreadable: None },
+                Some(Ok(Exits::Unreadable(sentence))) => Observed::NoConfig {
+                    unreadable: Some(sentence.clone()),
                 },
-                Ok(Exits::List { exits, .. }) if exits.is_empty() => Observed::NoConfig {
+                Some(Ok(Exits::List { exits, .. })) if exits.is_empty() => Observed::NoConfig {
                     unreadable: Some(String::new()),
                 },
-                Ok(Exits::List { .. }) => Observed::Off,
+                Some(Ok(Exits::List { .. })) => Observed::Off,
+                Some(Err(_)) | None => unreachable(&mut self.memory),
             },
-        }
-    }
-
-    /// 막혀 있는데 서비스가 출구를 모른다. 설정이 없거나 깨져 있어도 막혀 있다고 알리고 해제할 수 있게 한다.
-    fn blocked(&mut self, vpn: Vpn, now: u64) -> Observed {
-        let config = match self.exits() {
-            Err(_) => return Observed::Unreachable(self.memory.reach(service::health(), now)),
-            Ok(Exits::Missing) => Config::Missing,
-            Ok(Exits::Unreadable(_)) => Config::Unreadable,
-            Ok(Exits::List { exits, .. }) if exits.is_empty() => Config::Unreadable,
-            Ok(Exits::List { .. }) => Config::Listed,
         };
-        Observed::OffBlocked(config, vpn)
-    }
-
-    fn exits(&mut self) -> Result<Exits, service::Unreachable> {
-        let answer = service::exits()?;
-        match &answer {
-            Exits::List {
-                exits,
-                connect_timeout_seconds,
-            } => {
-                self.memory.exits = exits.clone();
-                self.memory.connect_timeout_seconds = Some(*connect_timeout_seconds);
-            }
-            // 읽지 못한 설정의 옛 출구로 연결 칸을 그리지 않는다.
-            Exits::Missing | Exits::Unreadable(_) => self.memory.exits.clear(),
+        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다. 바뀌었으면 실패 줄은 옛말이다.
+        let autostart = registry::autostart();
+        if autostart != self.memory.autostart {
+            self.memory.autostart_failed = None;
         }
-        Ok(answer)
+        self.memory.autostart = autostart;
+        self.memory.observe(self.observed.as_ref(), &next, now);
+        // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
+        let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
+        let idle = !self.commanding && !self.releasing;
+        let (fire, dropped) = match next {
+            // 해제의 답을 받은 뒤에 보낸다. 명령 둘이 함께 나가지 않게 한다.
+            // 출구를 모르는 채 누른 "해제 후 다시 연결"은 해제까지만 된다(명세 15.13절).
+            Observed::Off if idle && !late => match self.then_connect.take() {
+                Some(exit) if exit.is_empty() => (None, true),
+                fire => (fire, false),
+            },
+            Observed::Off | Observed::Active(_) | Observed::Pending => {
+                (None, late && self.then_connect.take().is_some())
+            }
+            Observed::Unreachable(_)
+            | Observed::NoConfig { .. }
+            | Observed::OffBlocked(..)
+            | Observed::Unstated(_)
+            | Observed::Unconfigured { .. } => (None, self.then_connect.take().is_some()),
+            Observed::Exposed => (None, late && self.then_connect.take().is_some()),
+        };
+        self.observed = Some(next);
+        if let Some(exit) = fire {
+            self.connect(exit);
+            self.reconnecting = true;
+        }
+        if dropped {
+            // 예약한 연결을 조용히 버리지 않는다. 뒤늦게 다시 보내지도 않는다.
+            self.fail(FailureKind::Reconnect);
+        }
     }
 
     fn act(&mut self, name: &str, argument: Option<String>) {
@@ -274,9 +668,9 @@ impl Worker {
             self.memory.autostart = registry::autostart();
             return;
         }
-        // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다. 실제 서비스에서는 연결의 답이 늦으면
-        // 그동안 해제가 먹지 않는다. 파이프를 넣을 때 고친다. 그때까지는 버려진 해제를 상자로 알린다.
-        if self.in_flight {
+        // 명령의 답을 기다리는 동안 누른 것은 버린다. 해제만은 연결의 답을 기다리는 중에도 보낸다
+        // (어떤 대기도 막힌 사람이 차단을 풀 길을 닫지 않는다. 명세 15.4절).
+        if self.releasing || (self.commanding && name != "disconnect") {
             let releasing = matches!(&self.memory.busy, Some(busy) if busy.release);
             if matches!(name, "disconnect" | "reconnect") && !releasing {
                 self.fail(FailureKind::Busy);
@@ -287,13 +681,20 @@ impl Worker {
         self.memory.failure = None;
         self.then_connect = None;
         match name {
-            // 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
+            // 출구를 모르는 채 보호되지 않는 화면의 "해제 후 다시 연결"은 해제까지만 한다. 빈 출구가 그 표시다
+            // (서비스는 이름이 빈 출구가 든 설정을 받지 않으므로 진짜 출구와 겹치지 않는다).
+            "reconnect" if self.observed == Some(Observed::Exposed) => {
+                self.disconnect();
+                self.then_connect = Some(String::new());
+                self.then_connect_since = now();
+            }
+            // 그 밖의 출구 없는 연결은 화면 쪽의 잘못이다. 조용히 버리지 않고, 해제도 보내지 않는다.
             "connect" | "reconnect" if argument.is_none() => self.fail(FailureKind::ConnectNoExit),
             "connect" => self.connect(argument.unwrap_or_default()),
             "disconnect" => self.disconnect(),
             "reconnect" => {
                 self.disconnect();
-                if self.in_flight {
+                if self.releasing {
                     self.then_connect = argument;
                     self.then_connect_since = now();
                 }
@@ -305,12 +706,35 @@ impl Worker {
             }
             "dismissNote" => self.memory.firewall_note = false,
             // recheck와 화면 안의 조작(touch)은 다시 조회만 한다.
-            _ => self.poll(),
+            _ => self.ask(false),
         }
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
-        self.in_flight = true;
+        let on = self.observed.as_ref().map(view::key).unwrap_or_default();
+        match sent {
+            Sent::Disconnect => {
+                self.releasing = true;
+                let waited_start =
+                    matches!(&self.memory.leaving, Some(leaving) if leaving.waited_start);
+                self.release_pressed = Pressed { on, waited_start };
+            }
+            Sent::Connect | Sent::Start => {
+                self.commanding = true;
+                self.command_pressed = Pressed {
+                    on,
+                    waited_start: false,
+                };
+            }
+        }
+        // 새로 보낸 연결·해제는 미뤄 둔 판정을 버린다. "서비스 시작"은 버리지 않는다(명세 15.12절).
+        if sent != Sent::Start {
+            self.deferred.clear();
+        }
+        // 시험은 명령을 보내지 않는다. 결과를 done에 직접 넣는다.
+        if cfg!(test) {
+            return;
+        }
         let messages = self.messages.clone();
         std::thread::spawn(move || {
             let _ = messages.send(Message::Done(sent, run()));
@@ -320,81 +744,37 @@ impl Worker {
     fn connect(&mut self, exit: String) {
         self.memory
             .pressed("connect", Some(exit.clone()), self.observed.as_ref(), now());
+        self.connect_exit.clone_from(&exit);
+        self.reconnecting = false;
         self.send(Sent::Connect, move || service::connect(&exit));
     }
 
     fn disconnect(&mut self) {
         let (current, seen) = match &self.observed {
+            // 서비스가 연결을 막 받은 동안에는 그 연결을 해제한다(명세 15.4절). 화면은 꺼짐을 보고 있을 수 있다.
+            Some(current) if self.memory.starting => (current, Some(ActiveState::Connecting)),
             Some(current @ Observed::Active(active)) => (current, Some(active.state)),
+            // 서비스가 상태를 주지 못했다. 본 상태가 없으면 BLOCKED를 싣는다(서비스 규격).
+            Some(
+                current @ (Observed::Exposed
+                | Observed::Unstated(_)
+                | Observed::Unconfigured { .. }
+                | Observed::OffBlocked(Config::Missing | Config::Unreadable, _)),
+            ) => (current, Some(ActiveState::Blocked)),
             Some(current @ Observed::OffBlocked(_, Vpn::Off)) => (current, None),
             Some(current @ Observed::OffBlocked(_, Vpn::Unknown)) => {
                 (current, Some(ActiveState::Blocked))
             }
             _ => return,
         };
-        // 서비스가 연결을 막 받은 동안에는 그 연결을 해제한다(명세 15.4절).
-        let seen = if self.memory.starting {
-            Some(ActiveState::Connecting)
-        } else {
-            seen
-        };
         self.memory.pressed_disconnect(current, now());
-        self.send(Sent::Disconnect, move || service::disconnect(seen));
-    }
-
-    fn done(&mut self, sent: Sent, result: Result<(), Refused>) {
-        self.in_flight = false;
-        let cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
-        // 답이 왔다. 결과는 조회로 보고, 다시 조회한 상태가 그대로면 버튼이 되살아난다
-        // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
-        // 서비스는 0.5초 안에 다시 물으면 앞의 답을 준다. 받아들여진 해제는 다른 상태를 볼 때까지
-        // "해제하는 중"으로 둔다(끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다). 그 밖에는 기다렸다 조회한다.
-        let leaving = matches!(sent, Sent::Disconnect) && result.is_ok();
-        if !leaving {
-            if result.is_ok() {
-                std::thread::sleep(FRESH_ANSWER_WAIT);
-            }
-            self.memory.busy = None;
-        }
-        if result.is_err() {
-            // 거부된 명령은 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
-            self.memory.told.own_release = false;
-            self.memory.leaving = None;
-            self.then_connect = None;
-        }
-        self.poll();
-        // 다시 조회한 것이 해제하는 중이거나 응답 없음이면 그 화면만 보인다.
-        // 해제의 실패는 꺼짐에서도 알리지 않는다(이미 해제돼 있어서 거부된 것이면 바라던 결과다).
-        let tell = matches!(
-            (&self.observed, sent),
-            (_, Sent::Start)
-                | (Some(Observed::Active(_) | Observed::OffBlocked(..)), _)
-                | (Some(Observed::Off), Sent::Connect)
+        self.release_is_cancel = matches!(&self.memory.leaving, Some(leaving) if leaving.cancel);
+        // 연결을 시작하는 중에 누른 취소는 그 시작이 끝난 뒤에야 해제가 시작된다. 화면이 "끝나지 않음"으로
+        // 넘어간 뒤에도 얼마간 답을 기다린다.
+        let wait = Duration::from_secs(
+            view::late_seconds(&self.memory).saturating_add(RELEASE_ANSWER_MARGIN_SECONDS),
         );
-        let Err(refused) = result else {
-            return;
-        };
-        let kind = match (&refused, sent) {
-            (Refused::Busy, _) => FailureKind::Busy,
-            (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
-            (_, Sent::Connect) => FailureKind::Connect,
-            (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
-            (_, Sent::Disconnect) => FailureKind::Release,
-            (_, Sent::Start) => FailureKind::Start,
-        };
-        let unreached = matches!(refused, Refused::Unreachable);
-        let detail = match refused {
-            Refused::Failed(detail) | Refused::Stale(detail) | Refused::NoConfig(detail) => detail,
-            // 서비스에 닿지 못했으면 서비스의 문장이 없다.
-            Refused::Busy | Refused::Unreachable => String::new(),
-        };
-        if tell {
-            self.memory.failure = Some(Failure {
-                kind,
-                detail,
-                unreached,
-            });
-        }
+        self.send(Sent::Disconnect, move || service::disconnect(seen, wait));
     }
 }
 
@@ -458,23 +838,204 @@ fn main() {
             if !std::env::args().any(|argument| argument == "--hidden") {
                 shell::show(app.app_handle());
             }
-            let worker = Worker {
-                app: app.app_handle().clone(),
-                latest,
-                messages,
-                // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다.
-                memory: Memory {
-                    autostart: registry::autostart(),
-                    ..Memory::default()
-                },
-                observed: None,
-                in_flight: false,
-                then_connect: None,
-                then_connect_since: 0,
-            };
-            std::thread::spawn(move || worker.run(received));
+            // 진짜 서비스에 붙은 줄 착각하지 않게 창에 드러낸다.
+            #[cfg(all(not(feature = "fake"), feature = "dev-pipe"))]
+            if let (Some(name), Some(window)) =
+                (service::dev_pipe(), app.get_webview_window("main"))
+            {
+                let _ = window.set_title(&format!("HomeVPN [개발] {name}"));
+            }
+            // 서비스의 첫 답이 늦어도 설정의 스위치는 맞게 보인다(Worker::new가 읽는다).
+            let worker = Worker::new(messages, latest);
+            let handle = app.app_handle().clone();
+            std::thread::spawn(move || worker.run(handle, received));
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("HomeVPN 화면을 시작하지 못함");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use service::Active;
+
+    fn active(state: ActiveState) -> Observed {
+        Observed::Active(Active {
+            exit: "home".into(),
+            state,
+            path: None,
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: None,
+            error: None,
+            relay_bytes: None,
+        })
+    }
+
+    /// 닿았는지를 화면에서 읽는 여느 경우.
+    fn told(
+        observed: Option<&Observed>,
+        sent: Sent,
+        refused: &Refused,
+        pressed: bool,
+        starting: bool,
+        connect_exit: &str,
+    ) -> bool {
+        let reached = !matches!(observed, None | Some(Observed::Unreachable(_)));
+        tells(
+            observed,
+            reached,
+            sent,
+            refused,
+            pressed,
+            starting,
+            connect_exit,
+        )
+    }
+
+    #[test]
+    fn 답_없는_명령의_증거는_그_사이_누른_서비스_시작에_덮이지_않는다() {
+        // 연결됨에서 해제 → 서비스 멈춤 → 답 없음 → "서비스 시작" → 다시 연결됨. 명령과 함께 온 상태만 본다.
+        let connected = active(ActiveState::Connected);
+        let pressed_on = view::key(&connected);
+        let pressed = unchanged(Some(&connected), &pressed_on);
+        assert!(told(
+            Some(&connected),
+            Sent::Disconnect,
+            &Refused::Unknown,
+            pressed,
+            false,
+            ""
+        ));
+        // 꺼짐에서 누른 연결도 같다. 상태가 달라졌으면 알리지 않는다.
+        let off_key = view::key(&Observed::Off);
+        assert!(told(
+            Some(&Observed::Off),
+            Sent::Connect,
+            &Refused::Unknown,
+            unchanged(Some(&Observed::Off), &off_key),
+            false,
+            "home"
+        ));
+        assert!(!unchanged(Some(&connected), &off_key));
+    }
+
+    #[test]
+    fn 본_것_없이_시작하는_중에_못_나간_취소는_바로_알린다() {
+        // 화면은 "상태를 확인하는 중"이지만 서비스는 답하고 있다. 미루지 않는다.
+        let unseen = Observed::Unreachable(Reach::Checking);
+        let unsent = Refused::Unreachable;
+        assert!(tells(
+            Some(&unseen),
+            true,
+            Sent::Disconnect,
+            &unsent,
+            true,
+            true,
+            ""
+        ));
+        assert!(!tells(
+            Some(&unseen),
+            false,
+            Sent::Disconnect,
+            &unsent,
+            true,
+            true,
+            ""
+        ));
+    }
+
+    #[test]
+    fn 실패는_알리는_것이_기본이다() {
+        let failed = Refused::Failed("거부".into());
+        let tells_failed =
+            |observed: &Observed, sent| told(Some(observed), sent, &failed, true, false, "home");
+        // 풀 버튼이 있는 화면은 모두 해제의 실패를 알린다. 새 화면이 생기면 여기에 더한다.
+        for observed in [
+            active(ActiveState::Connected),
+            active(ActiveState::Blocked),
+            Observed::OffBlocked(Config::Listed, Vpn::Off),
+            Observed::Unstated(String::new()),
+            Observed::Exposed,
+            Observed::Unconfigured {
+                unreadable: None,
+                killswitch_active: true,
+            },
+            Observed::Unconfigured {
+                unreadable: None,
+                killswitch_active: false,
+            },
+        ] {
+            assert!(tells_failed(&observed, Sent::Disconnect), "{observed:?}");
+        }
+        assert!(tells_failed(&Observed::Off, Sent::Connect));
+        assert!(tells_failed(&active(ActiveState::Blocked), Sent::Connect));
+
+        // 알리지 않는 경우.
+        let checking = Observed::Unreachable(Reach::Checking);
+        assert!(!tells_failed(&Observed::Off, Sent::Disconnect));
+        assert!(!tells_failed(&Observed::Pending, Sent::Disconnect));
+        assert!(!tells_failed(&checking, Sent::Disconnect));
+        assert!(!tells_failed(&checking, Sent::Connect));
+        assert!(!tells_failed(
+            &active(ActiveState::Connected),
+            Sent::Connect
+        ));
+        assert!(told(
+            Some(&active(ActiveState::Connected)),
+            Sent::Connect,
+            &failed,
+            true,
+            false,
+            "seoul"
+        ));
+        assert!(tells_failed(&checking, Sent::Start));
+        assert!(!tells_failed(&Observed::Off, Sent::Start));
+        assert!(!told(None, Sent::Connect, &failed, true, false, "home"));
+
+        // 답을 받지 못한 명령은 상태가 누른 때와 같을 때만.
+        let connected = active(ActiveState::Connected);
+        let unknown = |pressed, starting| {
+            told(
+                Some(&connected),
+                Sent::Disconnect,
+                &Refused::Unknown,
+                pressed,
+                starting,
+                "",
+            )
+        };
+        assert!(unknown(true, false));
+        assert!(!unknown(false, false));
+        assert!(!unknown(true, true));
+        // 연결을 시작하는 중에 못 나간 취소는 알린다.
+        assert!(told(
+            Some(&Observed::Off),
+            Sent::Disconnect,
+            &failed,
+            true,
+            true,
+            ""
+        ));
+        assert!(!told(
+            Some(&Observed::Off),
+            Sent::Disconnect,
+            &Refused::Unknown,
+            true,
+            false,
+            ""
+        ));
+        assert!(told(
+            Some(&connected),
+            Sent::Disconnect,
+            &Refused::Unreachable,
+            true,
+            false,
+            ""
+        ));
+    }
+}
+
+#[cfg(test)]
+mod flow;

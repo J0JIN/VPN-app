@@ -7,6 +7,10 @@
 //   cd src-tauri && cargo build --features fake
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> lost     답을 받지 못한 명령의 상자와 알림
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> unseen   앱을 켰을 때 서비스가 연결을 시작하는 중이면 나오는 늦은 취소
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> noconfig 서비스가 설정 파일을 읽지 못할 때의 화면
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> pipe     가짜 파이프에 붙여 전송과 줄 해석을 본다(cargo build --features dev-pipe로 빌드한 것)
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
 //                                                            <exe> --forget(켜 둔 시작 시 실행도 지운다), 앱 데이터 폴더의
@@ -20,12 +24,17 @@ const [exe, mode] = process.argv.slice(2);
 const fakeFile = join(process.env.TEMP, 'homevpn-fake.txt');
 const toastLog = join(process.env.TEMP, 'homevpn-toasts.log');
 rmSync(toastLog, { force: true });
+if (mode === 'unseen') writeFileSync(fakeFile, 'pending long');
 // 개발 빌드의 시작 시 실행을 켜 둔 PC에서는 끝에 --forget을 부르지 않는다(그 등록까지 지운다).
 let hadRun = true;
 try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN.Dev', { stdio: 'ignore' }); } catch { hadRun = false; }
 let exited = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
+// pipe: 가짜 파이프(tools/fake-pipe.mjs)를 띄우고 --features dev-pipe로 빌드한 앱을 거기에 붙인다.
+const pipeName = `HomeVPN-dev-${process.pid}`;
+const server = mode === 'pipe' ? spawn(process.execPath, [join(import.meta.dirname, 'fake-pipe.mjs'), pipeName], { stdio: ['pipe', 'inherit', 'inherit'] }) : null;
+const pipe = async world => { server.stdin.write(JSON.stringify(world) + '\n'); await sleep(100); };
+const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(server ? { HOMEVPN_DEV_PIPE: pipeName } : {}), ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
 app.on('exit', () => { exited = true; });
 let pages;
 for (let tries = 0; tries < 30 && !pages?.length; tries++) {
@@ -82,6 +91,96 @@ try {
     console.log('  같은 이름의 프로세스: ' + shell('tasklist /FI "IMAGENAME eq homevpn-app.exe" /NH').split('\n').length);
     throw 'done';
   }
+  if (mode === 'pipe') {
+    console.log('창 제목: ' + pages[0].title + ' (창 틀의 제목은 화면에서 본다)');
+    await watch(3);
+    await click('집으로 연결'); await watch(7, 250);
+    await pipe({ strange: true }); await watch(6);
+    await pipe({ strange: false, mute: 'disconnect', leave: 4000 });
+    await click('연결 해제'); await watch(9, 250);
+    await pipe({ leave: 1000, drop: 'connect' });
+    await click('집으로 연결'); await watch(4, 250);
+    await pipe({ slow: { status: 15000 } }); await watch(30, 1000);
+    await pipe({ slow: {}, garbage: 'status' }); await watch(8);
+    await pipe({ config: 'bad_config', state: 'CONNECTED', exit: 'home', killswitch: true }); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(5, 250);
+    await pipe({ config: null, next: 'BLOCKED', start: 6000 }); await watch(6);
+    await click('집으로 연결'); await watch(3, 250);
+    // 서비스가 답하지만 상태를 주지 못함(명세 15.16절): 종류 없는 status 실패.
+    await watch(8);
+    await pipe({ unstated: '차단을 확인하지 못함', mute: 'disconnect' }); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(6, 250);
+    throw 'done';
+  }
+  if (mode === 'noconfig') {
+    // 서비스가 설정 파일을 읽지 못할 때의 네 조합과, 출구를 모르는 채 보호되지 않음(명세 15.15절, 15.13절).
+    await watch(2);
+    fake(['config missing']); await watch(6);
+    fake(['rules on']); await watch(6);
+    fake(['config ok', 'state connected']); await watch(6);
+    fake(['config unreadable']); await watch(6);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('그대로 두기'); await watch(1);
+    fake(['rules off']); await watch(6);
+    await click('연결 해제'); await watch(5, 250);
+    fake(['config ok', 'state lost', 'rules off']); await watch(6);
+    await click('해제 후 다시 연결'); await watch(6, 250);
+    // 서비스가 답하지만 상태를 주지 못함(명세 15.16절). 해제가 실패하면 상자, 되면 꺼짐.
+    fake(['state connected']); await watch(6);
+    fake(['config unstated', 'fail disconnect']); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(4, 250);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(2, 250);
+    fake(['config ok']); await watch(4);
+    throw 'done';
+  }
+  if (mode === 'unseen') {
+    // 앱을 켰더니 서비스가 연결을 시작하는 중(본 것 없는 pending: connect, 명세 15.10절의 4).
+    await watch(13);
+    await click('연결 취소…'); await watch(1);
+    console.log('  확인 창의 글: ' + await evaluate(`document.querySelector('[role=dialog]')?.textContent`));
+    await click((await evaluate(`[...document.querySelectorAll('[role=dialog] button')].map(b => b.textContent).join('|')`)).split('|')[0]); await watch(5, 250);
+    throw 'done';
+  }
+  if (mode === 'lost') {
+    // 답을 받지 못한 명령(명세 15.12절): 상태가 누르기 전과 같으면 상자, 뒤늦게 꺼지면 알림.
+    await watch(2);
+    fake(['lose connect']); await watch(1);
+    await click('집으로 연결'); await watch(4, 250);
+    await click('집으로 연결'); await watch(6);
+    fake(['lose disconnect']); await watch(1);
+    await click('연결 해제'); await watch(4, 250);
+    fake(['state off']); await watch(7);
+    // 서비스가 연결을 시작하는 중(pending: connect)에도 해제를 보낼 수 있다.
+    fake(['state blocked']); await watch(7);
+    // 차단됨의 조회는 5초마다다. 앱이 pending: connect를 본 뒤에 누른다(그 전에 누르면 seen이 BLOCKED라 거부된다).
+    fake(['pending connect']); await watch(6);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(5, 250);
+    // 연결의 시작이 10초 넘게 이어지면 꺼짐 화면에 늦은 취소 버튼이 나온다(명세 15.10절의 4).
+    fake(['state off']); await watch(6);
+    fake(['pending long']); await watch(17);
+    await click('연결 취소'); await watch(6, 500);
+    // 맡긴 취소가 끝났는데 조회가 해제하는 중을 한 번도 보지 못한 경우. 꺼짐의 연결 버튼이 살아 있어야 한다.
+    fake(['leave instant', 'pending long']); await watch(17);
+    await click('연결 취소'); await watch(6, 500);
+    await click('집으로 연결'); await watch(6, 500);
+    // 답 없이 끊긴 해제 뒤 서비스가 죽었다 돌아와 그대로 연결됨이면, 돌아온 때 상자가 뜬다(명세 15.12절 797행).
+    fake(['leave fast', 'lose disconnect']); await watch(6);
+    await click('연결 해제'); await sleep(250);
+    fake(['service stopped']); await watch(8);
+    // 돌아오게 하는 "서비스 시작"을 눌러도 미뤄 둔 판정이 버려지지 않는다.
+    await click('서비스 시작'); await watch(6);
+    // 보내지 못한 해제도 같다.
+    await click('닫기'); await watch(1);
+    fake(['service stopped']); await sleep(100);
+    await click('연결 해제'); await watch(8);
+    fake(['service ok']); await watch(6);
+    throw 'done';
+  }
   await watch(2);
   await evaluate(`[...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === '집으로 연결').focus()`);
   await click('집으로 연결'); await watch(6);
@@ -95,6 +194,9 @@ try {
   fake(['fail connect']); await watch(6);
   await click('집으로 연결'); await watch(3);
   fake(['next direct', 'state connected', 'rules off']); await watch(7);
+  await click('해제 후 다시 연결'); await watch(9, 250);
+  // 해제는 되고 이어 보낸 연결이 거부된다. 상자는 해제가 끝났다고 말한다.
+  fake(['state connected', 'rules off', 'fail connect']); await watch(7);
   await click('해제 후 다시 연결'); await watch(9, 250);
   fake(['state connected', 'rules off', 'leave never']); await watch(7);
   await click('해제 후 다시 연결'); await watch(3);
@@ -115,7 +217,7 @@ try {
 } catch (stop) {
   if (stop !== 'done') throw stop;
 } finally {
-  app.kill(); socket.close();
+  app.kill(); socket.close(); server?.kill();
   // 앱은 켜질 때 알림에 보일 이름을 사용자 레지스트리에 적는다. 이 PC에 손대지 않는 방식에서는 도로 지운다.
   if (mode !== 'real' && !hadRun) execSync(`"${exe}" --forget`);
   // 디버그 빌드가 남긴 알림 기록(시각, 종류, 제목). 실제 알림은 HOMEVPN_QUIET_TOASTS로 띄우지 않았다.

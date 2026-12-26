@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::memory::{Failure, FailureKind, Memory, Unresolved};
+use crate::memory::{Failure, FailureKind, Lost, Memory, Unresolved};
 use crate::service::{Active, ActiveState, Kind, Path};
 
 /// 서비스가 답하지 않을 때의 네 모습.
@@ -42,6 +42,15 @@ pub enum Observed {
     /// 막혀 있는데 서비스가 출구를 모른다.
     OffBlocked(Config, Vpn),
     Active(Active),
+    /// 차단됨인데 출구를 모르고 차단도 없다. 보호되지 않음으로 그린다(명세 15.13절).
+    Exposed,
+    /// 서비스가 답했지만 상태를 주지 못했다(명세 15.16절). 서비스의 문장.
+    Unstated(String),
+    /// 서비스가 설정 파일을 읽지 못하는데 연결 프로세스가 있다. 상태와 출구는 모른다(명세 15.15절).
+    Unconfigured {
+        unreadable: Option<String>,
+        killswitch_active: bool,
+    },
     Pending,
     Unreachable(Reach),
 }
@@ -57,13 +66,19 @@ const CONNECTING_BLOCKS: bool = true;
 
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
 const LATE_MARGIN_SECONDS: u64 = 15;
-/// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값.
-const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 45;
+/// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
+/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(55초)보다 길게 둔다.
+const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 65;
 /// Windows 방화벽 알림 안내 둘. 서비스로 연결할 때 그 알림이 뜨는지 확인되지 않았다. 뜨지 않으면 끈다.
 const SHOW_FIREWALL_NOTES: bool = true;
 /// 취소·해제를 누르면 서비스가 알리기 전에도 곧바로 "하는 중"을 보일지(누른 뒤 "보호 중", "막힘"을 말하지 않게).
 /// 끄면 연결 계열처럼 누른 버튼의 진행 표시만 한다. 정해지는 중이다(명세 15.4절).
 const RELEASE_SHOWS_LEAVING_AT_ONCE: bool = true;
+
+/// 서비스가 연결을 시작하는 중(pending: connect)이 이만큼 이어지면 취소 버튼을 보인다(명세 15.10절의 4).
+/// 평소의 몇 초 동안 떴다가 연결 중 화면의 같은 버튼으로 바뀌는 것을 피한다.
+const START_CANCEL_AFTER_SECONDS: u64 = 10;
+const START_CANCEL_HINT: &str = "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분쯤 걸립니다.";
 
 const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니다";
 const BLOCKED_BAND: &str = "인터넷 막힘 · 아래에서 풀 방법을 고르세요";
@@ -344,7 +359,7 @@ fn known_words(memory: &Memory, configured: &str) -> Words {
     let same_kind = memory
         .exits
         .iter()
-        .filter(|known| known.kind == kind)
+        .filter(|known| known.kind == Some(kind))
         .count();
     let mut words = words(kind);
     if same_kind > 1 {
@@ -390,7 +405,11 @@ enum Screen<'a> {
     /// 차단됨인데 서비스가 스스로 복구를 기다리는 구간(명세 15.9절).
     Rechecking(&'a Active),
     Blocked(&'a Active),
-    Unprotected(&'a Active),
+    /// 출구를 모르는 채 보호되지 않는 경우에는 안이 비어 있다.
+    Unprotected(Option<&'a Active>),
+    /// 설정 파일을 읽지 못하고 연결 프로세스가 있다: (서비스의 문장, 차단표가 있는지).
+    Unconfigured(Option<&'a str>, bool),
+    Unstated(&'a str),
     Leaving,
     Unknown(Reach),
 }
@@ -400,8 +419,18 @@ impl<'a> Screen<'a> {
     fn of(observed: &'a Observed, memory: &Memory) -> Self {
         let released = memory.busy.as_ref().is_some_and(|busy| busy.release);
         match observed {
-            Observed::Active(_) | Observed::OffBlocked(..)
+            Observed::Active(_)
+            | Observed::OffBlocked(..)
+            | Observed::Exposed
+            | Observed::Unstated(_)
+            | Observed::Unconfigured { .. }
                 if released && RELEASE_SHOWS_LEAVING_AT_ONCE =>
+            {
+                Screen::Leaving
+            }
+            // 연결을 시작하는 중에 누른 늦은 취소.
+            Observed::Off | Observed::Unreachable(_)
+                if released && memory.starting && RELEASE_SHOWS_LEAVING_AT_ONCE =>
             {
                 Screen::Leaving
             }
@@ -417,7 +446,15 @@ impl<'a> Screen<'a> {
             Observed::OffBlocked(config, vpn) => Screen::OffBlocked(*config, *vpn),
             Observed::Pending => Screen::Leaving,
             Observed::Unreachable(reach) => Screen::Unknown(*reach),
-            Observed::Active(active) if !active.killswitch_active => Screen::Unprotected(active),
+            Observed::Exposed => Screen::Unprotected(None),
+            Observed::Unstated(sentence) => Screen::Unstated(sentence),
+            Observed::Unconfigured {
+                unreadable,
+                killswitch_active,
+            } => Screen::Unconfigured(unreadable.as_deref(), *killswitch_active),
+            Observed::Active(active) if !active.killswitch_active => {
+                Screen::Unprotected(Some(active))
+            }
             Observed::Active(active) => match active.state {
                 ActiveState::Connecting => Screen::Connecting(active),
                 ActiveState::Connected => Screen::On(active),
@@ -440,6 +477,9 @@ impl<'a> Screen<'a> {
             Screen::Recovering(_) => "recovering",
             Screen::Blocked(_) => "blocked",
             Screen::Unprotected(_) => "unprotected",
+            Screen::Unconfigured(_, true) => "unconfigured-blocked",
+            Screen::Unconfigured(_, false) => "unconfigured-open",
+            Screen::Unstated(_) => "unstated",
             Screen::Leaving => "leaving",
             Screen::Unknown(Reach::Checking) => "unknown-checking",
             Screen::Unknown(Reach::Stopped) => "unknown-stopped",
@@ -454,8 +494,8 @@ impl<'a> Screen<'a> {
             | Screen::On(active)
             | Screen::Recovering(active)
             | Screen::Rechecking(active)
-            | Screen::Blocked(active)
-            | Screen::Unprotected(active) => Some(active),
+            | Screen::Blocked(active) => Some(active),
+            Screen::Unprotected(active) => *active,
             _ => None,
         }
     }
@@ -512,7 +552,15 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         .map(|active| active.exit.as_str())
         .or(memory.last_exit.as_deref())
         // 꺼짐인데 막혀 있을 때는 서비스가 출구를 모른다. 전에 본 출구를 지금의 출구처럼 보이지 않는다.
-        .filter(|_| !matches!(screen, Screen::OffBlocked(..)));
+        .filter(|_| {
+            !matches!(
+                screen,
+                Screen::OffBlocked(..)
+                    | Screen::Unprotected(None)
+                    | Screen::Unconfigured(..)
+                    | Screen::Unstated(_)
+            )
+        });
     let exit = exit_name.map(|name| known_words(memory, name));
     let failure = memory
         .failure
@@ -528,13 +576,16 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         .busy
         .as_ref()
         .filter(|_| !matches!(screen, Screen::Leaving))
+        // 닿지 않는 동안 남겨 둔 연결·해제의 기억으로 "서비스 시작"과 "다시 확인"을 막지 않는다.
+        .filter(|busy| !matches!(screen, Screen::Unknown(_)) || busy.act == "start")
         .map(|busy| BusyView {
             act: busy.act.clone(),
             argument: busy.argument.clone(),
             waiting: now.saturating_sub(busy.since) >= 1,
         });
     view.band_short = match screen {
-        Screen::Unprotected(_) => "보호 없이 나갈 수 있음".into(),
+        Screen::Unprotected(_) | Screen::Unconfigured(_, false) => "보호 없이 나갈 수 있음".into(),
+        Screen::Unknown(Reach::Checking) if memory.starting => "연결을 시작하는 중".into(),
         _ => view.band.split(" · ").next().unwrap_or_default().into(),
     };
     // 출구가 하나뿐이면 바꿀 곳이 없어 바꾸기를 두지 않는다.
@@ -562,8 +613,8 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
             action.disabled = true;
             waiting = true;
         }
-        // 막을 연결 버튼이 없는 화면의 안내는 덮지 않는다.
-        if waiting {
+        // 막을 연결 버튼이 없는 화면의 안내와 늦은 취소 버튼의 안내는 덮지 않는다.
+        if waiting && view.hint.as_deref() != Some(START_CANCEL_HINT) {
             view.hint = Some(WAITING.into());
         }
     }
@@ -612,6 +663,10 @@ fn main(
         " 다른 출구로 넘어가지 않습니다."
     };
     let exit_argument = exit_name.map(String::from);
+    let late_start = memory.starting
+        && memory
+            .starting_since
+            .is_some_and(|since| now.saturating_sub(since) >= START_CANCEL_AFTER_SECONDS);
     let release = action("보호 없이 인터넷 쓰기…", "askRelease", "txt");
     match screen {
         Screen::NoConfig(unreadable) => View {
@@ -664,7 +719,7 @@ fn main(
             let single = memory.exits.len() == 1;
             // 같은 종류의 출구가 둘 이상인 설정은 다루지 않는다. 종류의 첫 출구로 조용히 연결하지 않는다.
             let unsupported = [Kind::Home, Kind::Cloud].into_iter().any(|kind| {
-                memory.exits.iter().filter(|known| known.kind == kind).count() > 1
+                memory.exits.iter().filter(|known| known.kind == Some(kind)).count() > 1
             });
             View {
             tone: if blocked { "warn" } else { "off" },
@@ -693,8 +748,10 @@ fn main(
             actions: match (blocked, no_config) {
                 (true, Some(_)) => vec![action("다시 확인", "recheck", ""), release],
                 (true, None) => vec![release],
+                (false, _) if late_start => vec![action("연결 취소", "disconnect", "txt")],
                 (false, _) => Vec::new(),
             },
+            hint: (!blocked && late_start).then(|| START_CANCEL_HINT.into()),
             todo: if let Some(title) = no_config {
                 Some(Notice {
                     title: Some(title.into()),
@@ -702,6 +759,11 @@ fn main(
                         "연결하려면 설정 파일이 필요합니다. 사용 설명서의 설치 절차를 따라 {} 뒤 \"다시 확인\"을 누르세요. 그 전에 인터넷을 쓰려면 차단을 풀어야 합니다.",
                         if matches!(screen, Screen::OffBlocked(Config::Missing, _)) { "만든" } else { "고친" }
                     ),
+                    detail: memory
+                        .config_error
+                        .as_ref()
+                        .filter(|_| matches!(screen, Screen::OffBlocked(Config::Unreadable, _)))
+                        .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
                     ..Notice::default()
                 })
             } else { unsupported.then(|| Notice {
@@ -879,6 +941,66 @@ fn main(
             hint: Some("다시 연결도 먼저 해제하므로, 차단을 새로 걸 때까지 잠깐 VPN 없이 나갑니다.".into()),
             ..View::default()
         },
+        // 막혔다고도 보호 중이라고도 하지 않는다. 차단표가 걸려 있다는 것만 사실로 말한다(명세 15.15절).
+        Screen::Unconfigured(unreadable, killswitch_active) => View {
+            tone: "bad",
+            icon: if *killswitch_active { "ask" } else { "warn" },
+            title: "연결 상태를 확인할 수 없습니다".into(),
+            sub: vec![bold(if *killswitch_active {
+                "VPN으로 나가고 있는지, 인터넷이 막혀 있는지 알 수 없습니다."
+            } else {
+                "VPN 연결이 남아 있는데 차단이 없습니다. 인터넷이 VPN 밖으로 나갈 수 있습니다."
+            })],
+            band: if *killswitch_active {
+                "인터넷이 되는지 알 수 없음 · 차단은 걸려 있음"
+            } else {
+                LEAKING_BAND
+            }
+            .into(),
+            band_icon: if *killswitch_active { "ask" } else { "warn" },
+            todo: Some(Notice {
+                title: Some(match unreadable {
+                    Some(_) => "설정 파일을 읽지 못했습니다".into(),
+                    None => "설정 파일이 없습니다".into(),
+                }),
+                text: format!(
+                    "{} 어느 출구에 어떻게 연결돼 있는지 확인할 수 없습니다. 설정 파일을 되돌린 뒤 \"다시 확인\"을 누르세요. 그 전에 연결과 차단을 풀 수도 있습니다.",
+                    if unreadable.is_some() { "설정 파일을 읽지 못해" } else { "설정 파일이 없어" }
+                ),
+                detail: unreadable
+                    .filter(|sentence| !sentence.is_empty())
+                    .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
+                action: None,
+            }),
+            actions: vec![
+                action("다시 확인", "recheck", ""),
+                if *killswitch_active {
+                    release
+                } else {
+                    action("연결 해제", "disconnect", "")
+                },
+            ],
+            ..View::default()
+        },
+        // 서비스가 스스로 모른다고 답했다. 닿지 못한 것이 아니라 "응답하지 않습니다"를 쓰지 않는다(명세 15.16절).
+        Screen::Unstated(sentence) => View {
+            tone: "bad",
+            icon: "ask",
+            title: "연결 상태를 확인할 수 없습니다".into(),
+            sub: vec![bold("보호되고 있는지, 인터넷이 막혀 있는지 알 수 없습니다.")],
+            band: "보호 여부 알 수 없음".into(),
+            band_icon: "ask",
+            todo: Some(Notice {
+                title: Some("서비스가 상태를 확인하지 못했습니다".into()),
+                text: "잠시 뒤 \"다시 확인\"을 누르세요. 되풀이되면 PC를 다시 시작하세요. 인터넷이 막힌 채 풀리지 않으면 아래에서 연결과 차단을 풀 수 있습니다.".into(),
+                detail: Some(*sentence)
+                    .filter(|sentence| !sentence.is_empty())
+                    .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
+                action: None,
+            }),
+            actions: vec![action("다시 확인", "recheck", ""), release],
+            ..View::default()
+        },
         Screen::Leaving => leaving(exit, memory, now),
         // 멈춤인지 응답 없음인지 판정하기 전과 앱을 켠 뒤 첫 답을 받기 전. "PC를 다시 시작하세요"가 잠깐 떴다 사라지지 않게 한다.
         Screen::Unknown(Reach::Checking) => View {
@@ -888,6 +1010,13 @@ fn main(
             sub: vec![plain("HomeVPN 서비스의 응답을 기다리고 있습니다.")],
             band: "보호 여부 확인 중".into(),
             band_icon: "ask",
+            // 막힌 데서 시작한 연결일 수 있어 한 번 더 묻는다.
+            actions: if late_start {
+                vec![action("연결 취소…", "askCancel", "txt")]
+            } else {
+                Vec::new()
+            },
+            hint: late_start.then(|| START_CANCEL_HINT.into()),
             ..View::default()
         },
         Screen::Unknown(Reach::NotInstalled) => View {
@@ -941,12 +1070,14 @@ pub fn late_seconds(memory: &Memory) -> u64 {
     memory
         .connect_timeout_seconds
         .unwrap_or(UNKNOWN_CONNECT_TIMEOUT_SECONDS)
-        + LATE_MARGIN_SECONDS
+        .saturating_add(LATE_MARGIN_SECONDS)
 }
 
 fn late(memory: &Memory, now: u64) -> bool {
-    let since = memory.leaving.as_ref().map_or(now, |leaving| leaving.since);
-    now.saturating_sub(since) > late_seconds(memory)
+    // 연결을 시작하는 중에 누른 취소는 서비스가 해제를 시작한 것을 볼 때까지 세지 않는다(명세 15.4절).
+    memory.leaving.as_ref().is_some_and(|leaving| {
+        !leaving.waited_start && now.saturating_sub(leaving.since) > late_seconds(memory)
+    })
 }
 
 /// 취소하거나 해제하는 중. 차단이 이미 풀렸을 수 있으므로 "막힘"이라고 말하지 않는다.
@@ -994,6 +1125,13 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
             "해제하는 중".into()
         },
         sub: vec![plain(match (slow, memory.connect_timeout_seconds) {
+            _ if memory
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| leaving.waited_start) =>
+            {
+                "서비스가 연결 시작을 마치는 대로 취소합니다.".into()
+            }
             (true, Some(seconds)) => {
                 format!("진행 중인 확인이 끝나야 취소됩니다. 최대 {seconds}초 걸립니다.")
             }
@@ -1009,7 +1147,11 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
 fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<ExitRow> {
     let exit = exit?;
     match screen {
-        Screen::NoConfig(_) | Screen::Off | Screen::OffBlocked(..) => None,
+        Screen::NoConfig(_)
+        | Screen::Off
+        | Screen::OffBlocked(..)
+        | Screen::Unconfigured(..)
+        | Screen::Unstated(_) => None,
         // 마지막으로 본 값이다. 앱을 막 켜서 모르면 exit가 없어 이 줄이 나오지 않는다.
         Screen::Unknown(_) => Some(ExitRow {
             icon: exit.icon,
@@ -1027,30 +1169,39 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
 }
 
 fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
-    let unreached = "서비스가 응답하지 않았습니다.";
+    let shown = "지금 상태는 이 화면에 보이는 대로입니다.";
+    let by_hand = "인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
     let (title, text) = match failure.kind {
-        FailureKind::Connect => (
-            "연결을 시작하지 못했습니다",
-            if failure.unreached {
-                format!("{unreached} 연결 명령이 전해졌는지 알 수 없습니다.")
-            } else {
-                "상태는 그대로입니다. 다시 해 보세요.".into()
-            },
-        ),
+        FailureKind::Connect => match failure.lost {
+            Some(Lost::Unanswered) => (
+                "연결 명령의 답을 받지 못했습니다".to_string(),
+                format!("연결이 시작됐는지 알 수 없습니다. {shown} 조금 뒤에도 바뀌지 않으면 다시 연결하세요."),
+            ),
+            Some(Lost::Unsent) => (
+                "연결을 시작하지 못했습니다".into(),
+                format!("서비스에 닿지 못해 연결 명령을 보내지 못했습니다. {shown}"),
+            ),
+            None => (
+                "연결을 시작하지 못했습니다".into(),
+                "상태는 그대로입니다. 다시 해 보세요.".into(),
+            ),
+        },
         FailureKind::ConnectConfig => (
-            "연결을 시작하지 못했습니다",
+            "연결을 시작하지 못했습니다".into(),
             "상태는 그대로입니다. 설정 파일을 확인한 뒤 다시 해 보세요.".to_string(),
         ),
         FailureKind::ConnectNoExit => (
-            "연결을 시작하지 못했습니다",
+            "연결을 시작하지 못했습니다".into(),
             "어느 출구로 연결할지 알 수 없습니다. 상태는 그대로입니다.".to_string(),
         ),
         // 본문은 다시 조회한 화면으로 고른다(명세 15.12절).
-        FailureKind::Reconnect => (
-            "다시 연결하지 못했습니다",
+        FailureKind::Reconnect | FailureKind::ReconnectRefused => (
+            "다시 연결하지 못했습니다".into(),
             match screen {
                 Screen::Off => "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요.",
                 Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
+                // 거부된 연결은 보낸 것이다. "보내지 않았습니다"는 버려진 예약에만 쓴다.
+                _ if failure.kind == FailureKind::ReconnectRefused => "연결을 시작하지 못했습니다.",
                 Screen::OffBlocked(_, Vpn::Off) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
                 Screen::OffBlocked(_, Vpn::Unknown) => "연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 푼 뒤 다시 연결하세요.",
                 Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
@@ -1061,36 +1212,46 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             .to_string(),
         ),
         // 둘째 문장은 실패 뒤 다시 조회한 상태로 고른다(명세 15.8절).
-        FailureKind::Release | FailureKind::Cancel => (
-            if failure.kind == FailureKind::Cancel {
-                "취소하지 못했습니다"
-            } else {
-                "해제하지 못했습니다"
-            },
-            match screen {
-                _ if failure.unreached => return Notice {
-                    title: Some(if failure.kind == FailureKind::Cancel { "취소하지 못했습니다" } else { "해제하지 못했습니다" }.into()),
-                    text: format!("{unreached} 해제 명령이 전해졌는지 알 수 없습니다. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."),
-                    ..Notice::default()
-                },
+        FailureKind::Release | FailureKind::Cancel => {
+            let verb = if failure.kind == FailureKind::Cancel { "취소" } else { "해제" };
+            match (failure.lost, screen) {
+                (Some(Lost::Unanswered), _) => (
+                    format!("{verb} 명령의 답을 받지 못했습니다"),
+                    format!("{verb}되지 않았을 수 있습니다. {shown} 조금 뒤에도 바뀌지 않으면 다시 {verb}하세요. {by_hand}"),
+                ),
+                (Some(Lost::Unsent), _) => (
+                    format!("{verb}하지 못했습니다"),
+                    format!("서비스에 닿지 못해 {verb} 명령을 보내지 못했습니다. {shown} {by_hand}"),
+                ),
+                (None, screen) => (format!("{verb}하지 못했습니다"), match screen {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 다시 해 보고, 되풀이되면 사용 설명서의 손 복구 절차를 따르세요.",
+                // 막혔다고도 보호되지 않는다고도 하지 않는다. 다시 조회해 아는 것만 말한다(명세 15.15절).
+                Screen::Unconfigured(_, true) => "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::Unstated(_) => "지금 상태는 여전히 알 수 없습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
                 Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
                 Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
                 _ => "보호되지 않는 상태 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
             }
-            .to_string(),
-        ),
+            .to_string()),
+            }
+        }
         FailureKind::Busy => (
-            "지금은 할 수 없습니다",
+            "지금은 할 수 없습니다".into(),
             "서비스가 다른 일을 하는 중입니다. 잠시 뒤 다시 해 보세요.".to_string(),
         ),
-        FailureKind::Start => (
-            "서비스를 시작하지 못했습니다",
-            "PC를 다시 시작하세요.".to_string(),
-        ),
+        FailureKind::Start => match failure.lost {
+            Some(Lost::Unanswered) => (
+                "서비스가 아직 시작되지 않았습니다".into(),
+                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 \"서비스 시작\"을 다시 누르세요. 그래도 켜지지 않으면 PC를 다시 시작하세요.".to_string(),
+            ),
+            _ => (
+                "서비스를 시작하지 못했습니다".into(),
+                "PC를 다시 시작하세요.".to_string(),
+            ),
+        },
     };
     Notice {
-        title: Some(title.into()),
+        title: Some(title),
         text,
         detail: (!failure.detail.is_empty()).then(|| format!("{SERVICE_SAID}{}", failure.detail)),
         action: None,
@@ -1134,27 +1295,47 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
             actions: vec![close("닫기")],
         }
     });
+    // 설정 파일을 읽지 못하는 동안에는 연결을 누를 곳이 없다.
+    let no_config = matches!(
+        screen,
+        Screen::Unconfigured(..) | Screen::OffBlocked(Config::Missing | Config::Unreadable, _)
+    );
     let release = match screen {
         Screen::On(_)
         | Screen::Recovering(_)
         | Screen::Rechecking(_)
         | Screen::Blocked(_)
-        | Screen::OffBlocked(..) => Some(Sheet {
+        | Screen::OffBlocked(..)
+        | Screen::Unstated(_)
+        | Screen::Unconfigured(_, true) => Some(Sheet {
             label: "해제 확인".into(),
             title: "보호를 풀고 인터넷을 쓸까요?".into(),
-            text: vec![plain("해제하면 VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나갑니다. 바깥에는 지금 회선의 주소가 보입니다. 다시 보호하려면 직접 연결을 눌러야 합니다.")],
+            text: vec![plain(format!(
+                "해제하면 VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나갑니다. 바깥에는 지금 회선의 주소가 보입니다. {}",
+                if no_config {
+                    "다시 보호하려면 설정 파일을 되돌린 뒤 연결해야 합니다."
+                } else {
+                    "다시 보호하려면 직접 연결을 눌러야 합니다."
+                }
+            ))],
             actions: vec![
                 action("해제하고 쓰기", "disconnect", ""),
-                close(if matches!(screen, Screen::On(_)) {
-                    "계속 연결"
-                } else {
-                    "계속 막아 두기"
+                close(match screen {
+                    Screen::On(_) => "계속 연결",
+                    // 막혀 있다고 단정하지 않는다.
+                    Screen::Unconfigured(..) | Screen::Unstated(_) => "그대로 두기",
+                    _ => "계속 막아 두기",
                 }),
             ],
         }),
         _ => None,
     };
-    let cancel = (matches!(screen, Screen::Connecting(_)) && !from_off).then(|| Sheet {
+    let asks_cancel = match screen {
+        Screen::Connecting(_) => !from_off,
+        Screen::Unknown(Reach::Checking) => memory.starting,
+        _ => false,
+    };
+    let cancel = asks_cancel.then(|| Sheet {
         label: "연결 취소 확인".into(),
         title: "연결을 취소할까요?".into(),
         text: vec![plain("지금은 취소하면 차단도 함께 풀립니다. VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나가게 됩니다.")],
@@ -1170,11 +1351,11 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
             Screen::On(_) | Screen::Recovering(_) | Screen::Rechecking(_) => "연결과 차단은 그대로 유지됩니다. 앱을 끝내면 연결이 끊기거나 인터넷이 막혀도 알림이 오지 않습니다.",
             // 차단이 아직 걸리지 않았을 수 있어 "유지"를 말하지 않는다.
             Screen::Connecting(_) => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
-            Screen::Off if memory.starting => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
+            Screen::Off | Screen::Unknown(_) if memory.starting => "연결은 서비스가 계속 시도합니다. 앱을 끝내면 연결이 됐는지, 실패해 인터넷이 막혔는지 알림이 오지 않습니다.",
             Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 앱을 끝내도 차단은 풀리지 않습니다. 풀려면 \"계속 켜 두기\"를 누른 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.",
             Screen::Unprotected(_) => "지금 보호되지 않고 있습니다. 앱을 끝내도 달라지지 않고, 그 뒤의 변화는 알림이 오지 않습니다.",
             Screen::Leaving => "해제는 서비스가 계속 진행합니다. 앱을 끝내면 해제가 끝났는지, 인터넷이 막힌 채 남았는지 알림이 오지 않습니다.",
-            Screen::Off | Screen::NoConfig(_) | Screen::Unknown(_) => "앱을 끝냅니다.",
+            Screen::Off | Screen::NoConfig(_) | Screen::Unknown(_) | Screen::Unconfigured(..) | Screen::Unstated(_) => "앱을 끝냅니다.",
         })],
         actions: vec![action("끝내기", "quit", ""), close("계속 켜 두기")],
     };
@@ -1189,8 +1370,13 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
 /// 끝내기 전에 한 번 묻는 상태: 서비스가 연결을 쥐고 있다(명세 15.14절).
 fn quit_asks(screen: &Screen, memory: &Memory) -> bool {
     match screen {
-        Screen::Off => memory.starting,
-        Screen::NoConfig(_) | Screen::Unknown(_) => false,
+        // 화면이 무엇이든 서비스가 연결을 시도하고 있다.
+        _ if memory.starting => true,
+        Screen::Off
+        | Screen::NoConfig(_)
+        | Screen::Unknown(_)
+        | Screen::Unconfigured(..)
+        | Screen::Unstated(_) => false,
         _ => true,
     }
 }
@@ -1209,7 +1395,9 @@ fn tray(
     let (icon, first) = match screen {
         Screen::NoConfig(None) => ("off", "설정 파일 없음 · VPN 꺼짐".into()),
         Screen::NoConfig(Some(_)) => ("off", "설정 파일을 읽지 못함 · VPN 꺼짐".into()),
-        Screen::Off if memory.starting => ("working", "연결을 시작하는 중".into()),
+        Screen::Off | Screen::Unknown(Reach::Checking) if memory.starting => {
+            ("working", "연결을 시작하는 중".into())
+        }
         Screen::Off => ("off", "VPN 꺼짐".into()),
         Screen::OffBlocked(_, Vpn::Off) => ("blocked", "인터넷 막음 · VPN 꺼짐".into()),
         Screen::OffBlocked(_, Vpn::Unknown) => ("blocked", "인터넷 막음 · 출구 알 수 없음".into()),
@@ -1236,6 +1424,9 @@ fn tray(
         Screen::Rechecking(_) => ("working", format!("응답 없음 · 인터넷 막힘{out}")),
         Screen::Blocked(_) => ("blocked", format!("인터넷 막음{out}")),
         Screen::Unprotected(_) => ("unprotected", format!("보호되지 않음{out}")),
+        Screen::Unconfigured(_, true) => ("unknown", "연결 상태 확인 불가 · 차단 걸림".into()),
+        Screen::Unconfigured(_, false) => ("unprotected", "연결 상태 확인 불가 · 차단 없음".into()),
+        Screen::Unstated(_) => ("unknown", "연결 상태 확인 불가".into()),
         Screen::Leaving if late(memory, now) => ("unknown", format!("{leave}가 끝나지 않음{out}")),
         Screen::Leaving => ("working", format!("{leave}하는 중{out}")),
         Screen::Unknown(Reach::Checking) => ("unknown", "상태 확인 중".into()),
@@ -1277,7 +1468,10 @@ fn tray(
         _ => {}
     }
     // 앱을 창 없이 켠 첫 조회에서 보게 되는 상태라 메뉴에도 둔다(명세 15.9절, 15.13절).
-    if matches!(screen, Screen::OffBlocked(..)) {
+    if matches!(
+        screen,
+        Screen::OffBlocked(..) | Screen::Unconfigured(_, true) | Screen::Unstated(_)
+    ) {
         items.push(action("보호 없이 인터넷 쓰기…", "askRelease", ""));
     }
 
@@ -1344,8 +1538,27 @@ pub fn toast(
     Some(found)
 }
 
+fn off_toast(screen: &Screen) -> Option<Toast> {
+    Some(Toast {
+        kind: "off",
+        title: "VPN이 꺼졌습니다".into(),
+        text: if matches!(screen, Screen::NoConfig(_)) {
+            "지금 회선 그대로 인터넷에 나갑니다. 설정 파일에 문제가 있어 다시 연결할 수 없습니다. HomeVPN을 열어 확인하세요."
+        } else {
+            "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
+        }
+        .into(),
+    })
+}
+
 fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toast> {
     let screen = Screen::raw(observed);
+    // 다시 연결을 누른 사람은 보호가 돌아올 것으로 여긴다. 꺼짐의 알림은 해제 때 삼켰으므로 여기서 낸다.
+    if std::mem::take(&mut memory.told.reconnect_refused)
+        && matches!(screen, Screen::Off | Screen::NoConfig(_))
+    {
+        return off_toast(&screen);
+    }
     let made = |kind, title: &str, text: String| {
         Some(Toast {
             kind,
@@ -1373,6 +1586,27 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             format!("{first} 지금 보호되고 있는지 알 수 없습니다."),
         );
     }
+    // 설정 파일을 읽지 못하고 차단만 확인된 동안과 서비스가 상태를 주지 못하는 동안은
+    // 확인 불가처럼 다룬다(명세 15.15절, 15.16절).
+    if !matches!(screen, Screen::Unconfigured(_, true) | Screen::Unstated(_)) {
+        memory.told.unconfigured_since = None;
+    } else {
+        let since = *memory.told.unconfigured_since.get_or_insert(now);
+        if now.saturating_sub(since) < UNKNOWN_TOAST_SECONDS || memory.told.unknown {
+            return None;
+        }
+        memory.told.unknown = true;
+        return made(
+            "unknown",
+            "HomeVPN의 상태를 확인할 수 없습니다",
+            if matches!(screen, Screen::Unstated(_)) {
+                "서비스가 상태를 확인하지 못했습니다. 지금 보호되고 있는지 알 수 없습니다."
+            } else {
+                "설정 파일을 읽지 못했습니다. 지금 보호되고 있는지 알 수 없습니다."
+            }
+            .into(),
+        );
+    }
     let stage = if matches!(screen, Screen::Leaving) && late(memory, now) {
         "leaving-late"
     } else {
@@ -1384,6 +1618,8 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
     let cancel = matches!(&memory.leaving, Some(leaving) if leaving.cancel);
     let dropped =
         matches!(&memory.failure, Some(failure) if failure.kind == FailureKind::Reconnect);
+    // 맡긴 취소를 기다리는 동안에는 단계가 바뀌어도(연결 중이 보여도) 이 앱의 해제다.
+    let releasing = memory.busy.as_ref().is_some_and(|busy| busy.release);
     let told = &mut memory.told;
     told.unknown = false;
     let before = told.stage.replace(stage);
@@ -1401,7 +1637,7 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
     let leaving = |stage| matches!(stage, Some("leaving" | "leaving-late"));
     // 같은 상태로 다시 온 것(확인 불가를 거친 연결됨)은 진행 중인 이 앱의 해제를 잊지 않는다.
     if before != Some(stage) {
-        told.own_release &= stage == "leaving";
+        told.own_release &= stage == "leaving" || releasing;
         if !leaving(before) {
             told.before_leaving = before;
         }
@@ -1465,7 +1701,7 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 format!("{full}{path}. 인터넷을 쓸 수 있습니다."),
             )
         }
-        Screen::Unprotected(_) => made(
+        Screen::Unprotected(_) | Screen::Unconfigured(_, false) => made(
             "unprotected",
             "보호되지 않고 있습니다",
             "차단 규칙이 사라졌습니다. 인터넷이 VPN 밖으로 나갈 수 있습니다.".into(),
@@ -1486,18 +1722,7 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             if own_release && before != Some("leaving-late") && !dropped {
                 return None;
             }
-            let off = || {
-                made(
-                    "off",
-                    "VPN이 꺼졌습니다",
-                    if matches!(screen, Screen::NoConfig(_)) {
-                        "지금 회선 그대로 인터넷에 나갑니다. 설정 파일에 문제가 있어 다시 연결할 수 없습니다. HomeVPN을 열어 확인하세요."
-                    } else {
-                        "지금 회선 그대로 인터넷에 나갑니다. 다시 보호하려면 연결하세요."
-                    }
-                    .into(),
-                )
-            };
+            let off = || off_toast(&screen);
             match origin {
                 // VPN은 그 전에도 꺼져 있었다. 달라진 것은 차단이다(명세 15.9절).
                 Some("offblocked") => made(
@@ -1517,6 +1742,8 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 ) => off(),
                 // 앱을 켰을 때 이미 해제하는 중이었다. 무엇이 꺼지는지 모르지만 꺼진 것은 알린다.
                 None if leaving(before) => off(),
+                // "해제 후 다시 연결"은 보호되지 않음에서 누른다. 연결이 버려져 꺼진 채 남은 것은 알린다(명세 15.12절).
+                Some("unprotected" | "unconfigured-open") if dropped => off(),
                 _ => None,
             }
         }
@@ -1542,7 +1769,10 @@ fn detail(screen: &Screen, exit: Option<&Words>, now: u64) -> Detail {
     let (loose_mark, loose_address) = match screen {
         Screen::NoConfig(_) | Screen::Off => ("VPN 꺼짐", "지금 회선의 주소(VPN 꺼짐)"),
         Screen::Unprotected(_) => ("보호 안 됨", "VPN 밖으로 나갈 수 있음"),
-        Screen::Unknown(_) => ("알 수 없음", "알 수 없음"),
+        Screen::Unknown(_) | Screen::Unconfigured(_, true) | Screen::Unstated(_) => {
+            ("알 수 없음", "알 수 없음")
+        }
+        Screen::Unconfigured(_, false) => ("알 수 없음", "VPN 밖으로 나갈 수 있음"),
         Screen::Leaving => ("해제하는 중", "해제하는 중"),
         Screen::OffBlocked(_, Vpn::Off) => ("인터넷 막음 · VPN 꺼짐", ""),
         Screen::OffBlocked(_, Vpn::Unknown) => ("인터넷 막음 · 출구 알 수 없음", ""),
@@ -1821,18 +2051,18 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     /// 명세 0.2절의 표. 표가 새로 나오면 이 파일만 바꾼다.
-    const MATRIX: &str = include_str!("../tests/matrix8-first-r6.md");
+    const MATRIX: &str = include_str!("../tests/matrix8-first-r8.md");
 
     fn memory() -> Memory {
         Memory {
             exits: vec![
                 Exit {
                     name: "home".into(),
-                    kind: Kind::Home,
+                    kind: Some(Kind::Home),
                 },
                 Exit {
                     name: "seoul".into(),
-                    kind: Kind::Cloud,
+                    kind: Some(Kind::Cloud),
                 },
             ],
             // 표는 출구를 아는 앱을 가정한다(프로토타입의 처음 출구가 집이다).
@@ -1861,6 +2091,7 @@ mod tests {
                 cancel,
                 open,
                 since,
+                waited_start: false,
             }),
             ..memory()
         };
@@ -1872,6 +2103,9 @@ mod tests {
         let from = |active: Active| (Observed::Active(active), memory());
         match name {
             "설정 파일 없음" => (Observed::NoConfig { unreadable: None }, memory()),
+            "서비스가 답하지만 상태를 주지 못함(status 실패, kind 없음)" => {
+                (Observed::Unstated("차단을 확인하지 못함".into()), memory())
+            }
             "꺼짐" => (Observed::Off, memory()),
             "연결 중(꺼짐에서 시작)" => (
                 Observed::Active(active("home", ActiveState::Connecting)),
@@ -1929,7 +2163,20 @@ mod tests {
                     ..memory()
                 },
             ),
+            "설정 파일을 읽지 못함(차단 있음, 연결 프로세스 있음)" => {
+                (unconfigured(true), memory())
+            }
+            "설정 파일을 읽지 못함(차단 없음, 연결 프로세스 있음)" => {
+                (unconfigured(false), memory())
+            }
             other => panic!("표에 입력을 정하지 않은 행이 있다: {other}"),
+        }
+    }
+
+    fn unconfigured(killswitch_active: bool) -> Observed {
+        Observed::Unconfigured {
+            unreadable: None,
+            killswitch_active,
         }
     }
 
@@ -1987,6 +2234,8 @@ mod tests {
                 .unwrap_or_default()
         };
         let mark = match &view.detail.route {
+            // 그림 자리에 "알 수 없음"만 적는 화면(명세 15.15절).
+            None if view.detail.route_note == Some("알 수 없음") => "알 수 없음",
             None => "그리지 않음(출구를 모름)",
             Some(route) => match route.links[0].mark {
                 "" => "(글자 없음)",
@@ -2093,7 +2342,7 @@ mod tests {
         let rows: Vec<Vec<&str>> = matrix_rows()
             .map(|line| line.trim_matches('|').split(" | ").map(str::trim).collect())
             .collect();
-        assert_eq!(rows.len(), 23, "표의 행 수");
+        assert_eq!(rows.len(), 26, "표의 행 수");
         let mut checked = 0;
         for cells in rows {
             assert_eq!(cells.len(), 5, "칸 수: {}", cells[0]);
@@ -2117,7 +2366,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 92);
+        assert_eq!(checked, 104);
     }
 
     #[test]
@@ -2179,7 +2428,7 @@ mod tests {
         let failed = Memory {
             failure: Some(Failure {
                 kind: FailureKind::Release,
-                unreached: false,
+                lost: None,
                 detail: "차단표 삭제 실패".into(),
             }),
             ..memory()
@@ -2200,7 +2449,7 @@ mod tests {
         let failed = Memory {
             failure: Some(Failure {
                 kind: FailureKind::Cancel,
-                unreached: false,
+                lost: None,
                 detail: String::new(),
             }),
             ..memory()
@@ -2266,39 +2515,315 @@ mod tests {
 
     #[test]
     fn 실패_상자의_문장은_경우마다_다르다() {
-        let text = |kind, unreached, observed: &Observed| {
+        let text = |kind, lost, observed: &Observed| {
             let mut memory = memory();
             memory.failure = Some(Failure {
                 kind,
                 detail: String::new(),
-                unreached,
+                lost,
             });
             let notice = view(observed, &memory, NOW).failure.unwrap();
             (notice.title.unwrap(), notice.text)
         };
         let blocked = Observed::Active(active("home", ActiveState::Blocked));
-        assert!(text(FailureKind::ConnectConfig, false, &Observed::Off)
+        let (unsent, unanswered) = (Some(Lost::Unsent), Some(Lost::Unanswered));
+        assert!(text(FailureKind::ConnectConfig, None, &Observed::Off)
             .1
             .contains("설정 파일"));
-        assert!(!text(FailureKind::Connect, false, &Observed::Off)
+        assert!(!text(FailureKind::Connect, None, &Observed::Off)
             .1
             .contains("설정 파일"));
-        assert!(text(FailureKind::Connect, true, &Observed::Off)
-            .1
-            .contains("전해졌는지"));
-        assert!(text(FailureKind::ConnectNoExit, false, &blocked)
+        // 보내지 못한 것과 답을 받지 못한 것은 다른 말이다(명세 15.12절).
+        let (title, body) = text(FailureKind::Connect, unsent, &Observed::Off);
+        assert_eq!(title, "연결을 시작하지 못했습니다");
+        assert_eq!(body, "서비스에 닿지 못해 연결 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다.");
+        let (title, body) = text(FailureKind::Connect, unanswered, &Observed::Off);
+        assert_eq!(title, "연결 명령의 답을 받지 못했습니다");
+        assert_eq!(body, "연결이 시작됐는지 알 수 없습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 다시 연결하세요.");
+        assert!(text(FailureKind::ConnectNoExit, None, &blocked)
             .1
             .contains("어느 출구"));
-        let (title, body) = text(FailureKind::Cancel, true, &blocked);
+        let (title, body) = text(FailureKind::Cancel, unsent, &blocked);
         assert_eq!(title, "취소하지 못했습니다");
-        assert!(body.contains("손 복구"));
-        let (title, body) = text(FailureKind::Reconnect, false, &Observed::Off);
+        assert_eq!(body, "서비스에 닿지 못해 취소 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        let (title, body) = text(FailureKind::Release, unanswered, &blocked);
+        assert_eq!(title, "해제 명령의 답을 받지 못했습니다");
+        assert_eq!(body, "해제되지 않았을 수 있습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 다시 해제하세요. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(
+            text(FailureKind::Cancel, unanswered, &blocked).0,
+            "취소 명령의 답을 받지 못했습니다"
+        );
+        assert_eq!(
+            text(FailureKind::Release, None, &blocked).0,
+            "해제하지 못했습니다"
+        );
+        assert_eq!(
+            text(FailureKind::Release, None, &unconfigured(true)).1,
+            "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
+        );
+        assert!(text(FailureKind::Release, None, &unconfigured(false))
+            .1
+            .starts_with("보호되지 않는 상태 그대로입니다."));
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        let (title, _) = text(FailureKind::Start, None, &stopped);
+        assert_eq!(title, "서비스를 시작하지 못했습니다");
+        let (title, body) = text(FailureKind::Start, unanswered, &stopped);
+        assert_eq!(title, "서비스가 아직 시작되지 않았습니다");
+        assert!(body.starts_with("시작을 요청했지만 서비스가 아직 실행 중이 아닙니다."));
+        let (title, body) = text(FailureKind::Reconnect, None, &Observed::Off);
         assert_eq!(title, "다시 연결하지 못했습니다");
         assert!(body.contains("지금은 VPN 없이 나갑니다"));
         let unknown = Observed::Unreachable(Reach::Stopped);
-        assert!(text(FailureKind::Reconnect, false, &unknown)
+        assert!(text(FailureKind::Reconnect, None, &unknown)
             .1
             .contains("알 수 없습니다"));
+        // 거부된 다시 연결은 꺼짐에서 같은 줄, 그 밖의 화면에서는 "보내지 않았습니다"를 쓰지 않는다.
+        assert_eq!(
+            text(FailureKind::ReconnectRefused, None, &Observed::Off),
+            (title, body)
+        );
+        assert_eq!(
+            text(FailureKind::ReconnectRefused, None, &unknown).1,
+            "연결을 시작하지 못했습니다."
+        );
+    }
+
+    #[test]
+    fn 설정_파일을_읽지_못하는_동안의_화면() {
+        let blocked = view(&unconfigured(true), &memory(), NOW);
+        assert_eq!(blocked.title, "연결 상태를 확인할 수 없습니다");
+        assert_eq!(blocked.icon, "ask");
+        // 막혔다고도 쓸 수 있다고도 하지 않는다.
+        assert_eq!(
+            blocked.band,
+            "인터넷이 되는지 알 수 없음 · 차단은 걸려 있음"
+        );
+        assert!(blocked.exit_row.is_none() && blocked.cards.is_none());
+        let sheet = blocked.sheets.release.unwrap();
+        assert!(
+            text(&sheet.text).ends_with("다시 보호하려면 설정 파일을 되돌린 뒤 연결해야 합니다.")
+        );
+        assert_eq!(sheet.actions[1].label, "그대로 두기");
+
+        let broken = Observed::Unconfigured {
+            unreadable: Some("해석 실패".into()),
+            killswitch_active: false,
+        };
+        let open = view(&broken, &memory(), NOW);
+        assert_eq!(open.icon, "warn");
+        assert_eq!(open.band, LEAKING_BAND);
+        assert_eq!(open.band_short, "보호 없이 나갈 수 있음");
+        let note = open.todo.unwrap();
+        assert_eq!(note.title.as_deref(), Some("설정 파일을 읽지 못했습니다"));
+        assert!(note.text.starts_with("설정 파일을 읽지 못해 어느 출구에"));
+        assert_eq!(
+            note.detail.as_deref(),
+            Some("서비스가 알린 내용: 해석 실패")
+        );
+        // 풀 차단이 없어 확인 창 없이 해제한다.
+        assert_eq!(open.actions[1].act, "disconnect");
+        assert!(open.sheets.release.is_none());
+
+        // 있던 "꺼짐인데 막혀 있음(설정 없음)"의 확인 창도 같은 문장을 쓰고, 버튼은 그대로다.
+        let off = Observed::OffBlocked(Config::Missing, Vpn::Off);
+        let sheet = view(&off, &memory(), NOW).sheets.release.unwrap();
+        assert!(text(&sheet.text).ends_with("설정 파일을 되돌린 뒤 연결해야 합니다."));
+        assert_eq!(sheet.actions[1].label, "계속 막아 두기");
+
+        // 깨진 설정이면 그 화면의 안내 상자에도 서비스의 문장이 있다. 없는 설정에는 없다(명세 15.10절의 1).
+        let told = Memory {
+            config_error: Some("해석 실패".into()),
+            ..memory()
+        };
+        let broken = Observed::OffBlocked(Config::Unreadable, Vpn::Off);
+        let note = view(&broken, &told, NOW).todo.unwrap();
+        assert_eq!(
+            note.detail.as_deref(),
+            Some("서비스가 알린 내용: 해석 실패")
+        );
+        assert_eq!(view(&off, &told, NOW).todo.unwrap().detail, None);
+    }
+
+    #[test]
+    fn 연결_시작이_오래_이어지면_취소_버튼이_나온다() {
+        let starting = |seconds| Memory {
+            starting: true,
+            starting_since: Some(NOW - seconds),
+            ..memory()
+        };
+        let checking = Observed::Unreachable(Reach::Checking);
+        assert!(view(&Observed::Off, &starting(9), NOW).actions.is_empty());
+        assert!(view(&checking, &starting(9), NOW).actions.is_empty());
+
+        let off = view(&Observed::Off, &starting(10), NOW);
+        assert_eq!(off.actions[0].label, "연결 취소");
+        assert_eq!(off.actions[0].act, "disconnect");
+        assert!(!off.actions[0].disabled);
+        assert_eq!(off.hint.as_deref(), Some(START_CANCEL_HINT));
+        let unseen = view(&checking, &starting(10), NOW);
+        assert_eq!(unseen.actions[0].label, "연결 취소…");
+        assert_eq!(unseen.actions[0].act, "askCancel");
+        assert!(unseen.sheets.cancel.is_some());
+        assert_eq!(unseen.band_short, "연결을 시작하는 중");
+
+        // 누르면 서비스가 시작을 마칠 때까지 "취소하는 중"이다. 그 사이 연결 중이 보여도 거두지 않는다.
+        for seen in [Observed::Off, checking] {
+            let mut memory = starting(10);
+            memory.pressed_disconnect(&seen, NOW);
+            let made = view(&seen, &memory, NOW);
+            assert_eq!(made.title, "연결을 취소하는 중");
+            assert_eq!(
+                text(&made.sub),
+                "서비스가 연결 시작을 마치는 대로 취소합니다."
+            );
+            let connecting = Observed::Active(active("home", ActiveState::Connecting));
+            memory.starting = false;
+            memory.observe(Some(&seen), &connecting, NOW + 30);
+            assert_eq!(
+                view(&connecting, &memory, NOW + 30).title,
+                "연결을 취소하는 중"
+            );
+            // 한참 걸려도 해제가 시작된 때부터 센다.
+            memory.observe(Some(&connecting), &Observed::Pending, NOW + 50);
+            assert_eq!(
+                view(&Observed::Pending, &memory, NOW + 60).title,
+                "연결을 취소하는 중"
+            );
+        }
+
+        // 조회가 해제하는 중을 놓치고 꺼짐만 봐도 기억이 남지 않는다. 자기 취소라 알림도 없다.
+        let mut memory = starting(10);
+        toast(&Observed::Off, &mut memory, false, NOW);
+        memory.pressed_disconnect(&Observed::Off, NOW);
+        let connecting = Observed::Active(active("home", ActiveState::Connecting));
+        memory.starting = false;
+        memory.observe(Some(&Observed::Off), &connecting, NOW + 30);
+        assert_eq!(toast(&connecting, &mut memory, false, NOW + 30), None);
+        assert_eq!(
+            view(&connecting, &memory, NOW + 30).title,
+            "연결을 취소하는 중"
+        );
+        memory.observe(Some(&connecting), &Observed::Off, NOW + 40);
+        assert!(memory.busy.is_none() && memory.leaving.is_none());
+        assert_eq!(toast(&Observed::Off, &mut memory, false, NOW + 40), None);
+        assert_eq!(
+            view(&Observed::Off, &memory, NOW + 40).title,
+            "VPN이 꺼져 있습니다"
+        );
+    }
+
+    #[test]
+    fn 닿지_않는_동안_남은_해제의_기억이_서비스_시작을_막지_않는다() {
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        let mut memory = memory();
+        memory.pressed_disconnect(&connected, NOW);
+        memory.observe(Some(&connected), &stopped, NOW + 1);
+        // 서비스가 끝내 돌아오지 않아도 남은 기억(busy, leaving)이 버튼을 막지 않는다.
+        memory.observe(Some(&stopped), &stopped, NOW + 600);
+        assert!(memory.busy.is_some() && memory.leaving.is_some());
+        let made = view(&stopped, &memory, NOW + 20);
+        assert_eq!(made.actions[0].act, "start");
+        assert!(!made.actions[0].disabled);
+        assert!(made.busy.is_none());
+    }
+
+    #[test]
+    fn 본_것_없이_연결이_시작되는_중이면_끝내기_전에_묻는다() {
+        let starting = Memory {
+            starting: true,
+            ..memory()
+        };
+        let checking = Observed::Unreachable(Reach::Checking);
+        let made = view(&checking, &starting, NOW);
+        assert_eq!(made.title, "상태를 확인하는 중");
+        assert_eq!(made.tray.first, "연결을 시작하는 중");
+        assert_eq!(made.tray.quit.act, "askQuit");
+        assert!(text(&made.sheets.quit.text).starts_with("연결은 서비스가 계속 시도합니다."));
+        assert_eq!(view(&checking, &memory(), NOW).tray.quit.act, "quit");
+    }
+
+    #[test]
+    fn 출구를_모르는_채_보호되지_않으면_출구_없이_그린다() {
+        let made = view(&Observed::Exposed, &memory(), NOW);
+        assert_eq!(made.title, "보호되지 않고 있습니다");
+        assert!(made.exit_row.is_none());
+        assert_eq!(made.tray.first, "보호되지 않음");
+        assert_eq!(made.actions[0].argument, None);
+    }
+
+    #[test]
+    fn 서비스가_답하지만_상태를_주지_못하면_풀_길을_남긴다() {
+        let unstated = Observed::Unstated("차단을 확인하지 못함".into());
+        let made = view(&unstated, &memory(), NOW);
+        assert_eq!(made.band, "보호 여부 알 수 없음");
+        let note = made.todo.as_ref().unwrap();
+        assert_eq!(
+            note.title.as_deref(),
+            Some("서비스가 상태를 확인하지 못했습니다")
+        );
+        assert_eq!(
+            note.detail.as_deref(),
+            Some("서비스가 알린 내용: 차단을 확인하지 못함")
+        );
+        assert_eq!(made.actions[1].act, "askRelease");
+        let sheet = made.sheets.release.as_ref().unwrap();
+        assert!(text(&sheet.text).ends_with("직접 연결을 눌러야 합니다."));
+        assert_eq!(sheet.actions[1].label, "그대로 두기");
+        assert_eq!(made.tray.first, "연결 상태 확인 불가");
+        assert_eq!(made.tray.icon, "unknown");
+        assert!(made.tray.items.iter().any(|item| item.act == "askRelease"));
+        assert_eq!(made.tray.quit.act, "quit");
+
+        // 누르면 해제하는 중, 실패하면 아는 것만 말한다.
+        let mut pressed = memory();
+        pressed.pressed_disconnect(&unstated, NOW);
+        assert_eq!(view(&unstated, &pressed, NOW).title, "해제하는 중");
+        let failed = Memory {
+            failure: Some(Failure {
+                kind: FailureKind::Release,
+                detail: String::new(),
+                lost: None,
+            }),
+            ..memory()
+        };
+        let notice = view(&unstated, &failed, NOW).failure.unwrap();
+        assert!(notice
+            .text
+            .starts_with("지금 상태는 여전히 알 수 없습니다."));
+
+        // 알림은 확인 불가와 같은 종류다. 10초 뒤 한 번, 닿지 않는 확인 불가를 오가도 다시 내지 않는다.
+        let mut memory = self::memory();
+        assert!(toasts(&mut memory, &[(&unstated, NOW), (&unstated, NOW + 9)]).is_empty());
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        assert_eq!(
+            toasts(
+                &mut memory,
+                &[
+                    (&unstated, NOW + 10),
+                    (&stopped, NOW + 30),
+                    (&unstated, NOW + 31)
+                ]
+            ),
+            ["HomeVPN의 상태를 확인할 수 없습니다"]
+        );
+    }
+
+    #[test]
+    fn 설정_파일을_읽지_못하고_차단만_확인되면_확인_불가처럼_알린다() {
+        let mut memory = memory();
+        let observed = unconfigured(true);
+        assert_eq!(toast(&observed, &mut memory, false, NOW), None);
+        let told = toast(&observed, &mut memory, false, NOW + 10).unwrap();
+        assert_eq!(told.title, "HomeVPN의 상태를 확인할 수 없습니다");
+        assert_eq!(
+            told.text,
+            "설정 파일을 읽지 못했습니다. 지금 보호되고 있는지 알 수 없습니다."
+        );
+        assert_eq!(toast(&observed, &mut memory, false, NOW + 20), None);
+        // 차단이 없으면 보호되지 않음의 알림 그대로다.
+        let leaking = toast(&unconfigured(false), &mut memory, false, NOW + 30).unwrap();
+        assert_eq!(leaking.title, "보호되지 않고 있습니다");
     }
 
     #[test]
@@ -2307,10 +2832,11 @@ mod tests {
         let failure = |kind| Failure {
             kind,
             detail: String::new(),
-            unreached: false,
+            lost: None,
         };
         let checking = Observed::Unreachable(Reach::Checking);
         let stopped = Observed::Unreachable(Reach::Stopped);
+        memory.observe(None, &checking, NOW);
         memory.failure = Some(failure(FailureKind::Connect));
         memory.observe(Some(&checking), &stopped, NOW);
         assert!(memory.failure.is_some());
@@ -2327,7 +2853,7 @@ mod tests {
         assert!(memory.failure.is_none());
     }
 
-    /// 명세 15.6절의 두 표, 8장, 15.9절, 15.13절, 15.14절에서 옮겨 적었다(표 r6에는 트레이 칸이 없다).
+    /// 명세 15.6절의 두 표, 8장, 15.9절, 15.13절, 15.14절에서 옮겨 적었다(표 r7에는 트레이 칸이 없다).
     /// 행마다: 아이콘, 첫 항목, 열기와 끝내기 사이의 항목, 끝내기.
     #[test]
     fn 트레이는_상태마다_명세와_같다() {
@@ -2490,6 +3016,27 @@ mod tests {
                 "인터넷 막음 · 출구 알 수 없음",
                 "보호 없이 인터넷 쓰기…",
                 kept,
+            ),
+            (
+                "설정 파일을 읽지 못함(차단 있음, 연결 프로세스 있음)",
+                "unknown",
+                "연결 상태 확인 불가 · 차단 걸림",
+                "보호 없이 인터넷 쓰기…",
+                quit,
+            ),
+            (
+                "설정 파일을 읽지 못함(차단 없음, 연결 프로세스 있음)",
+                "unprotected",
+                "연결 상태 확인 불가 · 차단 없음",
+                "",
+                quit,
+            ),
+            (
+                "서비스가 답하지만 상태를 주지 못함(status 실패, kind 없음)",
+                "unknown",
+                "연결 상태 확인 불가",
+                "보호 없이 인터넷 쓰기…",
+                quit,
             ),
         ];
         assert_eq!(
@@ -2829,7 +3376,35 @@ mod tests {
         memory.failure = Some(Failure {
             kind: FailureKind::Reconnect,
             detail: String::new(),
-            unreached: false,
+            lost: None,
+        });
+        assert_eq!(
+            toasts(&mut memory, &[(&off, NOW + 2)]),
+            ["VPN이 꺼졌습니다"]
+        );
+
+        // 해제 뒤에 보낸 연결이 거부돼 꺼진 채 남아도 알린다. 한 번만.
+        let mut memory = self::memory();
+        toast(&off, &mut memory, false, NOW);
+        memory.told.reconnect_refused = true;
+        assert_eq!(
+            toasts(&mut memory, &[(&off, NOW + 1), (&off, NOW + 2)]),
+            ["VPN이 꺼졌습니다"]
+        );
+
+        // 그 버튼이 실제로 있는 화면(보호되지 않음)에서도 같다.
+        let leaking = Observed::Active(Active {
+            killswitch_active: false,
+            ..active("home", ActiveState::Connected)
+        });
+        let mut memory = self::memory();
+        toast(&leaking, &mut memory, false, NOW);
+        memory.pressed_disconnect(&leaking, NOW);
+        toast(&Observed::Pending, &mut memory, false, NOW + 1);
+        memory.failure = Some(Failure {
+            kind: FailureKind::Reconnect,
+            detail: String::new(),
+            lost: None,
         });
         assert_eq!(
             toasts(&mut memory, &[(&off, NOW + 2)]),
@@ -2943,7 +3518,7 @@ mod tests {
         let single = Memory {
             exits: vec![Exit {
                 name: "home".into(),
-                kind: Kind::Home,
+                kind: Some(Kind::Home),
             }],
             ..Memory::default()
         };
@@ -2964,7 +3539,7 @@ mod tests {
         let mut memory = memory();
         memory.exits.push(Exit {
             name: "home-2".into(),
-            kind: Kind::Home,
+            kind: Some(Kind::Home),
         });
         let off = view(&Observed::Off, &memory, NOW);
         assert_eq!(off.cards, None);

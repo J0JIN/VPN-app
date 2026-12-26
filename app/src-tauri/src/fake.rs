@@ -2,7 +2,8 @@
 //! 실제 파이프, 권한, 상대 검증, 줄 형식, 실제로 걸리는 시간은 흉내 내지 않는다.
 //!
 //! 조작: 임시 폴더의 `homevpn-fake.txt`에 한 줄에 하나씩 적으면 다음 요청 때 읽고 파일을 지운다.
-//!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일
+//!   config ok|missing|unreadable|empty|onlyhome|twohomes   설정 파일(missing과 unreadable이면 상태 조회도 실패하고,
+//!                                          차단표와 연결 프로세스가 있는지만 준다. 연결된 상태면 프로세스가 있다)
 //!   service ok|stopped|hung|missing        서비스
 //!   state off|connecting|connected|recovering|blocked|lost   (lost는 차단됨인데 출구를 모름)
 //!   exit home|seoul                        지금 상태의 출구
@@ -10,12 +11,14 @@
 //!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
 //!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
-//!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
-//!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
+//!   leave fast|never|instant               해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다.
+//!                                          instant는 해제하는 중을 보이지 않고 바로 꺼진다)
+//!   pending connect|long|off               다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안, long은 30초. 상태는 그대로 둔다)
 //!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
+//!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +39,7 @@ struct Fake {
     next: String,
     leave: String,
     fail: Option<String>,
+    lose: Option<String>,
     active: Option<Active>,
     /// 꺼짐인데 차단이 남았다.
     off_rules: bool,
@@ -57,8 +61,9 @@ static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
 fn with<T>(run: impl FnOnce(&mut Fake) -> T) -> T {
     let mut guard = FAKE.lock().unwrap();
     let fake = guard.get_or_insert_with(Fake::default);
+    // 시험은 조작 파일을 읽지 않는다(창을 눌러 보는 스크립트와 같은 파일이라 겹치면 흔들린다).
     let file = std::env::temp_dir().join("homevpn-fake.txt");
-    if let Ok(text) = std::fs::read_to_string(&file) {
+    if let Some(text) = std::fs::read_to_string(&file).ok().filter(|_| !cfg!(test)) {
         let _ = std::fs::remove_file(&file);
         text.lines().for_each(|line| fake.command(line));
     }
@@ -93,6 +98,7 @@ impl Fake {
             "next" => self.next = value.into(),
             "leave" => self.leave = value.into(),
             "fail" => self.fail = Some(value.into()),
+            "lose" => self.lose = Some(value.into()),
             "stale" => self.stale = value == "on",
             // 항목의 글에는 빈칸이 있다. 줄의 나머지를 통째로 쓴다.
             "tray" => {
@@ -102,14 +108,20 @@ impl Fake {
                     .map(|label| label.trim().into())
             }
             "pending" => {
+                let seconds = match value {
+                    "connect" => Some(10),
+                    "long" => Some(30),
+                    _ => None,
+                };
                 self.starting_until =
-                    (value == "connect").then(|| Instant::now() + Duration::from_secs(10));
+                    seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
             }
             "state" => {
                 self.leaving_until = None;
                 self.connecting_until = None;
                 self.starting_until = None;
                 self.lost = value == "lost";
+                self.off_rules |= self.lost;
                 let exit = self
                     .active
                     .take()
@@ -223,8 +235,28 @@ pub fn status() -> Result<Reply, Unreachable> {
         if fake.starting_until.is_some() {
             return Ok(Reply::Starting);
         }
+        let unreadable = match fake.config.as_str() {
+            "missing" => Some(None),
+            "unreadable" => Some(Some("설정 오류: exits.seoul.endpoint".to_string())),
+            _ => None,
+        };
+        if let Some(unreadable) = unreadable {
+            return Ok(Reply::Unconfigured {
+                unreadable,
+                killswitch_active: match &fake.active {
+                    Some(active) => active.killswitch_active,
+                    None => fake.off_rules,
+                },
+                connection_process: fake.active.is_some(),
+            });
+        }
+        if fake.config == "unstated" {
+            return Ok(Reply::Unstated("차단을 확인하지 못함(가짜)".into()));
+        }
         if fake.lost {
-            return Ok(Reply::BlockedUnknown);
+            return Ok(Reply::BlockedUnknown {
+                killswitch_active: fake.off_rules,
+            });
         }
         let Some(mut active) = fake.active.clone() else {
             return Ok(Reply::Off {
@@ -263,11 +295,11 @@ pub fn exits() -> Result<Exits, Unreachable> {
                 .into_iter()
                 .map(|name| Exit {
                     name: name.into(),
-                    kind: if name == "home-2" {
+                    kind: Some(if name == "home-2" {
                         Kind::Home
                     } else {
                         kind(name)
-                    },
+                    }),
                 })
                 .collect(),
                 connect_timeout_seconds: 15,
@@ -280,6 +312,9 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
     with(|fake| {
         if !fake.reachable() {
             return Err(Refused::Unreachable);
+        }
+        if fake.lose.take_if(|lose| lose == "connect").is_some() {
+            return Err(Refused::Unknown);
         }
         if fake.failing("connect") {
             return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
@@ -308,10 +343,13 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
 }
 
 /// 실제 서비스는 해제가 끝난 뒤에 답한다. 가짜는 바로 답하고 해제는 뒤에서 끝난다.
-pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
+pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refused> {
     with(|fake| {
         if !fake.reachable() {
             return Err(Refused::Unreachable);
+        }
+        if fake.lose.take_if(|lose| lose == "disconnect").is_some() {
+            return Err(Refused::Unknown);
         }
         if fake.failing("disconnect") {
             return Err(Refused::Failed("차단표 삭제 실패".into()));
@@ -331,7 +369,9 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
         } else {
             state
         };
-        if seen != expected || (seen.is_none() && !fake.off_rules) {
+        // 설정 파일을 읽지 못하면 서비스는 본 상태를 대조하지 않고 푼다.
+        let unchecked = matches!(fake.config.as_str(), "missing" | "unreadable" | "unstated");
+        if !unchecked && (seen != expected || (seen.is_none() && !fake.off_rules)) {
             return Err(Refused::Stale("상태가 바뀌어 해제하지 않음".into()));
         }
         fake.lost = false;
@@ -348,6 +388,8 @@ pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
         fake.off_rules = false;
         fake.leaving_until = Some(match (fake.leave.as_str(), cloud_cancel) {
             ("never", _) => None,
+            // 조회가 해제하는 중을 한 번도 보지 못한다.
+            ("instant", _) => Some(Instant::now()),
             (_, true) => Some(Instant::now() + CLOUD_CANCEL_TIME),
             _ => Some(Instant::now() + LEAVE_TIME),
         });
@@ -395,14 +437,14 @@ mod tests {
         };
         assert_eq!(active.state, ActiveState::Connecting);
         assert!(matches!(
-            disconnect(Some(ActiveState::Connected)),
+            disconnect(Some(ActiveState::Connected), Duration::ZERO),
             Err(Refused::Stale(_))
         ));
-        disconnect(Some(ActiveState::Connecting)).unwrap();
+        disconnect(Some(ActiveState::Connecting), Duration::ZERO).unwrap();
         assert_eq!(status(), Ok(Reply::Pending));
         // 해제하는 중에는 해제도 연결도 바로 거부한다.
         assert_eq!(
-            disconnect(Some(ActiveState::Connecting)),
+            disconnect(Some(ActiveState::Connecting), Duration::ZERO),
             Err(Refused::Busy)
         );
         assert_eq!(connect("home"), Err(Refused::Busy));

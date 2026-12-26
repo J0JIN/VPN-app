@@ -1,0 +1,414 @@
+//! Worker의 흐름을 스레드 없이 돌리는 시험. 조회의 답과 명령의 결과를 직접 넣는다.
+//! 화면·상자·알림은 view의 순수 함수로 읽는다.
+
+use super::*;
+use service::{Active, Exit, Kind};
+
+const STOPPED: Svc = Svc::Down(Health::Stopped);
+const RUNNING: Svc = Svc::Down(Health::Running);
+
+#[derive(Clone, Copy)]
+enum Svc {
+    /// 서비스가 답하지 않는다.
+    Down(Health),
+    Off,
+    Starting,
+    Pending,
+    On(ActiveState),
+}
+
+struct Flow {
+    worker: Worker,
+    toasts: Vec<String>,
+}
+
+fn flow() -> Flow {
+    CLOCK.with(|clock| clock.set(1000));
+    let (messages, _) = channel();
+    Flow {
+        worker: Worker::new(messages, Arc::new(Mutex::new(View::default()))),
+        toasts: Vec::new(),
+    }
+}
+
+impl Flow {
+    fn wait(&mut self, seconds: u64) {
+        for _ in 0..seconds {
+            CLOCK.with(|clock| clock.set(clock.get() + 1));
+            self.toast();
+        }
+    }
+
+    fn toast(&mut self) {
+        if let Some(observed) = self.worker.observed.clone() {
+            if let Some(toast) = view::toast(&observed, &mut self.worker.memory, false, now()) {
+                self.toasts.push(toast.title);
+            }
+        }
+    }
+
+    /// 조회 하나의 답. 명령 뒤에 나가 있던 낡은 조회는 버려지므로 한 번 더 답한다.
+    fn poll(&mut self, service: Svc) {
+        if !self.worker.asking {
+            self.worker.ask(false);
+        }
+        while !self.worker.answered(asked(service)) {}
+        self.toast();
+    }
+
+    fn act(&mut self, name: &str, argument: Option<&str>) {
+        self.worker.act(name, argument.map(String::from));
+    }
+
+    fn view(&self) -> View {
+        view::view(
+            self.worker.observed.as_ref().unwrap(),
+            &self.worker.memory,
+            now(),
+        )
+    }
+
+    /// 실패 상자의 제목.
+    fn failure(&self) -> Option<String> {
+        self.view().failure.and_then(|failure| failure.title)
+    }
+
+    fn has(&self, act: &str) -> bool {
+        let made = self.view();
+        let mut actions = made.actions.iter().chain(
+            made.cards
+                .iter()
+                .flat_map(|card| &card.items)
+                .map(|item| &item.action),
+        );
+        actions.any(|action| action.act == act && !action.disabled)
+    }
+}
+
+fn asked(service: Svc) -> Asked {
+    let exits = Exits::List {
+        exits: vec![Exit {
+            name: "home".into(),
+            kind: Some(Kind::Home),
+        }],
+        connect_timeout_seconds: 40,
+    };
+    let status = match service {
+        Svc::Down(_) => Err(Unreachable),
+        Svc::Off => Ok(Reply::Off {
+            killswitch_active: false,
+        }),
+        Svc::Starting => Ok(Reply::Starting),
+        Svc::Pending => Ok(Reply::Pending),
+        Svc::On(state) => Ok(Reply::Active(Active {
+            exit: "home".into(),
+            state,
+            path: None,
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: None,
+            error: None,
+            relay_bytes: None,
+        })),
+    };
+    Asked {
+        exits: status.is_ok().then_some(Ok(exits)),
+        health: match service {
+            Svc::Down(health) => Some(health),
+            _ => None,
+        },
+        status,
+    }
+}
+
+const NO_RELEASE_ANSWER: &str = "해제 명령의 답을 받지 못했습니다";
+
+#[test]
+fn 답_없는_해제_뒤_서비스_시작으로_돌아와_그대로면_알린다() {
+    // 4회 지적 1(T7).
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.poll(STOPPED);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(STOPPED);
+    flow.wait(5);
+    flow.poll(STOPPED);
+    assert!(flow.failure().is_none() && flow.has("start"));
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Ok(()));
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert_eq!(flow.failure().as_deref(), Some(NO_RELEASE_ANSWER));
+    let memory = &flow.worker.memory;
+    assert!(memory.busy.is_none() && memory.leaving.is_none() && !memory.told.own_release);
+    assert!(flow.worker.deferred.is_empty());
+}
+
+#[test]
+fn 답_없는_연결_뒤_서비스_시작으로_돌아와_그대로면_알린다() {
+    // 4회 지적 1(T7b).
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.poll(STOPPED);
+    flow.worker.done(Sent::Connect, Err(Refused::Unknown));
+    flow.poll(STOPPED);
+    flow.wait(5);
+    flow.poll(STOPPED);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Ok(()));
+    flow.poll(Svc::Off);
+    assert_eq!(
+        flow.failure().as_deref(),
+        Some("연결 명령의 답을 받지 못했습니다")
+    );
+}
+
+#[test]
+fn 해제하는_중을_본_뒤_조회_한_번의_실패로_취소가_해제로_바뀌지_않는다() {
+    // 4회 지적 2(T1, T10).
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connecting));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Ok(()));
+    flow.poll(Svc::Pending);
+    let title = flow.view().title;
+    flow.wait(1);
+    flow.poll(RUNNING);
+    flow.wait(1);
+    flow.poll(Svc::Pending);
+    assert_eq!(flow.view().title, title);
+    let leaving = flow.worker.memory.leaving.as_ref().unwrap();
+    assert!(leaving.cancel && leaving.since == 1000);
+}
+
+#[test]
+fn 시작하는_중으로_답한_서비스는_다음_실패에_유예부터_다시_센다() {
+    // 4회 지적 3(T9). 본 것 없이 시작하는 중이어도 같다.
+    for seen_off in [true, false] {
+        let mut flow = flow();
+        if seen_off {
+            flow.poll(Svc::Off);
+        }
+        flow.poll(RUNNING);
+        flow.wait(1);
+        for _ in 0..35 {
+            flow.poll(Svc::Starting);
+            flow.wait(1);
+        }
+        assert!(flow.worker.memory.unreachable_since.is_none());
+        flow.poll(RUNNING);
+        assert_eq!(
+            flow.worker.observed,
+            Some(Observed::Unreachable(Reach::Checking))
+        );
+        assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+    }
+}
+
+#[test]
+fn 본_것_없이_시작하는_중에_보내지_못한_취소는_미루지_않는다() {
+    // 4회 지적 4(T2).
+    let mut flow = flow();
+    for _ in 0..11 {
+        flow.poll(Svc::Starting);
+        flow.wait(1);
+    }
+    assert!(flow.has("askCancel"));
+    flow.act("disconnect", None);
+    flow.worker
+        .done(Sent::Disconnect, Err(Refused::Unreachable));
+    flow.poll(Svc::Starting);
+    assert_eq!(flow.failure().as_deref(), Some("취소하지 못했습니다"));
+    assert!(flow.worker.deferred.is_empty());
+}
+
+#[test]
+fn 받아들여진_늦은_취소가_꺼짐만_보고_끝나도_연결_버튼이_살아_있다() {
+    // 3회 High. 해제하는 중(pending)을 조회가 놓쳤다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    for _ in 0..11 {
+        flow.poll(Svc::Starting);
+        flow.wait(1);
+    }
+    flow.act("disconnect", None);
+    flow.poll(Svc::Starting);
+    flow.worker.done(Sent::Disconnect, Ok(()));
+    flow.poll(Svc::Off);
+    let memory = &flow.worker.memory;
+    assert!(memory.busy.is_none() && memory.leaving.is_none());
+    assert!(flow.has("connect"));
+    assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+}
+
+/// 서비스가 멈춘 것을 화면이 판정할 때까지 둔다("서비스 시작"이 나온다).
+fn stopped(flow: &mut Flow) {
+    flow.poll(STOPPED);
+    flow.wait(5);
+    flow.poll(STOPPED);
+    assert!(flow.has("start"));
+}
+
+#[test]
+fn 답_없는_늦은_취소의_증거는_서비스_시작에_깨지지_않는다() {
+    // 5회 지적 1. 시작을 기다렸다는 것도 명령과 함께 간다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    for _ in 0..11 {
+        flow.poll(Svc::Starting);
+        flow.wait(1);
+    }
+    flow.act("disconnect", None);
+    flow.poll(STOPPED);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Ok(()));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert_eq!(
+        flow.failure().as_deref(),
+        Some("취소 명령의 답을 받지 못했습니다")
+    );
+}
+
+#[test]
+fn 실패한_서비스_시작은_해제의_기억을_지우지_않는다() {
+    // 5회 지적 3. 자기 해제로 꺼졌으면 "VPN이 꺼졌습니다"를 보내지 않는다.
+    for refused in [Refused::Failed(String::new()), Refused::Unknown] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("disconnect", None);
+        flow.poll(STOPPED);
+        flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+        stopped(&mut flow);
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Err(refused));
+        flow.poll(STOPPED);
+        assert!(flow.worker.memory.told.own_release && flow.worker.memory.leaving.is_some());
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Ok(()));
+        flow.poll(Svc::Off);
+        flow.wait(2);
+        assert!(
+            flow.toasts.iter().all(|title| title != "VPN이 꺼졌습니다"),
+            "{:?}",
+            flow.toasts
+        );
+    }
+}
+
+#[test]
+fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
+    // 5회 지적 4. 본 것 없이 시작하는 중이라 화면은 "확인하는 중" 그대로다.
+    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다.
+    for (next, kept) in [(RUNNING, true), (Svc::Starting, false)] {
+        let mut flow = flow();
+        stopped(&mut flow);
+        flow.act("start", None);
+        flow.worker.done(Sent::Start, Err(Refused::Unknown));
+        flow.poll(STOPPED);
+        assert!(flow.failure().is_some());
+        flow.poll(next);
+        assert_eq!(flow.failure().is_some(), kept);
+    }
+}
+
+#[test]
+fn 답_없는_해제_뒤_그대로면_진행_표시를_거두고_버튼을_되살린다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert_eq!(flow.failure().as_deref(), Some(NO_RELEASE_ANSWER));
+    assert!(flow.worker.memory.busy.is_none() && flow.has("disconnect"));
+}
+
+#[test]
+fn 거부된_다시_연결의_꺼짐_알림은_다른_시작이_진행_중이면_보내지_않는다() {
+    // 4회 Low 6. 꺼진 채 남은 때에만 "VPN이 꺼졌습니다"를 보낸다.
+    for (after, told) in [(Svc::Off, true), (Svc::Starting, false)] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("reconnect", Some("home"));
+        flow.worker.done(Sent::Disconnect, Ok(()));
+        flow.poll(Svc::Off);
+        assert!(flow.worker.commanding && flow.worker.reconnecting);
+        flow.worker
+            .done(Sent::Connect, Err(Refused::Failed(String::new())));
+        flow.poll(after);
+        assert_eq!(flow.toasts.contains(&"VPN이 꺼졌습니다".to_string()), told);
+    }
+}
+
+const TURNED_OFF: &str = "VPN이 꺼졌습니다";
+
+#[test]
+fn 답_없는_취소를_상자_없이_끝낸_뒤_다른_곳에서_꺼지면_알린다() {
+    // 좁은 확인의 지적. 해제의 답만 끊기고 연결은 그대로 남았다. 이 앱의 해제는 끝난 것으로 본다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.act("connect", Some("home"));
+    flow.poll(Svc::Starting);
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::Starting);
+    flow.worker
+        .done(Sent::Connect, Err(Refused::Failed(String::new())));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert!(!flow.worker.memory.told.own_release);
+    flow.wait(60);
+    flow.poll(Svc::Off);
+    assert!(
+        flow.toasts.iter().any(|title| title == TURNED_OFF),
+        "{:?}",
+        flow.toasts
+    );
+}
+
+#[test]
+fn 답만_끊긴_해제로_꺼졌으면_알리지_않는다() {
+    // 자기 해제다. 꺼짐을 본 때에는 이 앱의 해제로 남긴다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::Off);
+    flow.wait(2);
+    assert!(flow.failure().is_none());
+    assert!(
+        flow.toasts.iter().all(|title| title != TURNED_OFF),
+        "{:?}",
+        flow.toasts
+    );
+}
+
+#[test]
+fn 거부된_다시_연결의_상자는_해제가_끝났다고_말한다() {
+    // QA PC-01. 누른 때와 상태가 달라졌으니 "상태는 그대로"가 아니다. 까닭은 "자세히"에 둔다.
+    let config = Refused::NoConfig("설정 오류".into());
+    for refused in [Refused::Failed("까닭".into()), config] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("reconnect", Some("home"));
+        flow.worker.done(Sent::Disconnect, Ok(()));
+        flow.poll(Svc::Off);
+        flow.worker.done(Sent::Connect, Err(refused));
+        flow.poll(Svc::Off);
+        let failure = flow.view().failure.unwrap();
+        assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+        assert!(
+            failure.text.starts_with("해제는 끝났지만"),
+            "{}",
+            failure.text
+        );
+        assert!(failure.detail.is_some());
+        // 창을 숨긴 사람도 꺼진 채 남은 것을 안다.
+        assert!(
+            flow.toasts.iter().any(|title| title == TURNED_OFF),
+            "{:?}",
+            flow.toasts
+        );
+    }
+}
