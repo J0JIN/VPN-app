@@ -195,6 +195,9 @@ try {
   await click('집으로 연결'); await watch(3);
   fake(['next direct', 'state connected', 'rules off']); await watch(7);
   await click('해제 후 다시 연결'); await watch(9, 250);
+  // 해제는 되고 이어 보낸 연결이 거부된다. 상자는 해제가 끝났다고 말한다.
+  fake(['state connected', 'rules off', 'fail connect']); await watch(7);
+  await click('해제 후 다시 연결'); await watch(9, 250);
   fake(['state connected', 'rules off', 'leave never']); await watch(7);
   await click('해제 후 다시 연결'); await watch(3);
   fake(['service stopped']); await watch(7);

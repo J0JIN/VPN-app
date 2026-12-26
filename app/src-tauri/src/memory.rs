@@ -39,6 +39,8 @@ pub enum FailureKind {
     ConnectNoExit,
     /// "해제 후 다시 연결"에서 해제 뒤의 연결을 보내지 않고 버렸다.
     Reconnect,
+    /// "해제 후 다시 연결"의 연결을 보냈지만 서비스가 거부했다.
+    ReconnectRefused,
     Release,
     Cancel,
     Start,
@@ -139,7 +141,7 @@ impl Memory {
         let changed = previous.map(key) != Some(key(next));
         // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
         let kept = !matches!(next, Observed::Active(_))
-            && matches!(&self.failure, Some(failure) if failure.kind == FailureKind::Reconnect);
+            && matches!(&self.failure, Some(failure) if matches!(failure.kind, FailureKind::Reconnect | FailureKind::ReconnectRefused));
         if changed && !judging && !kept {
             self.failure = None;
         }

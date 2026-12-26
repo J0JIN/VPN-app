@@ -427,6 +427,12 @@ impl Worker {
     fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed: &Pressed) {
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
+            // "해제 후 다시 연결"의 연결이 거부됐다. 해제는 끝났으니 "상태는 그대로"가 아니다. 버려진 다시 연결처럼 말한다(명세 15.12절).
+            (Refused::Failed(_) | Refused::NoConfig(_) | Refused::Stale(_), Sent::Connect)
+                if self.reconnecting =>
+            {
+                FailureKind::ReconnectRefused
+            }
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
             (_, Sent::Connect) => FailureKind::Connect,
             (_, Sent::Disconnect) if cancel => FailureKind::Cancel,

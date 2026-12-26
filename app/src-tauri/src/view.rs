@@ -1195,11 +1195,13 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             "어느 출구로 연결할지 알 수 없습니다. 상태는 그대로입니다.".to_string(),
         ),
         // 본문은 다시 조회한 화면으로 고른다(명세 15.12절).
-        FailureKind::Reconnect => (
+        FailureKind::Reconnect | FailureKind::ReconnectRefused => (
             "다시 연결하지 못했습니다".into(),
             match screen {
                 Screen::Off => "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요.",
                 Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
+                // 거부된 연결은 보낸 것이다. "보내지 않았습니다"는 버려진 예약에만 쓴다.
+                _ if failure.kind == FailureKind::ReconnectRefused => "연결을 시작하지 못했습니다.",
                 Screen::OffBlocked(_, Vpn::Off) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
                 Screen::OffBlocked(_, Vpn::Unknown) => "연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 푼 뒤 다시 연결하세요.",
                 Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
@@ -2575,6 +2577,15 @@ mod tests {
         assert!(text(FailureKind::Reconnect, None, &unknown)
             .1
             .contains("알 수 없습니다"));
+        // 거부된 다시 연결은 꺼짐에서 같은 줄, 그 밖의 화면에서는 "보내지 않았습니다"를 쓰지 않는다.
+        assert_eq!(
+            text(FailureKind::ReconnectRefused, None, &Observed::Off),
+            (title, body)
+        );
+        assert_eq!(
+            text(FailureKind::ReconnectRefused, None, &unknown).1,
+            "연결을 시작하지 못했습니다."
+        );
     }
 
     #[test]

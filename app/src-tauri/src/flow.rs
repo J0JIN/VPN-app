@@ -383,3 +383,32 @@ fn 답만_끊긴_해제로_꺼졌으면_알리지_않는다() {
         flow.toasts
     );
 }
+
+#[test]
+fn 거부된_다시_연결의_상자는_해제가_끝났다고_말한다() {
+    // QA PC-01. 누른 때와 상태가 달라졌으니 "상태는 그대로"가 아니다. 까닭은 "자세히"에 둔다.
+    let config = Refused::NoConfig("설정 오류".into());
+    for refused in [Refused::Failed("까닭".into()), config] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("reconnect", Some("home"));
+        flow.worker.done(Sent::Disconnect, Ok(()));
+        flow.poll(Svc::Off);
+        flow.worker.done(Sent::Connect, Err(refused));
+        flow.poll(Svc::Off);
+        let failure = flow.view().failure.unwrap();
+        assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+        assert!(
+            failure.text.starts_with("해제는 끝났지만"),
+            "{}",
+            failure.text
+        );
+        assert!(failure.detail.is_some());
+        // 창을 숨긴 사람도 꺼진 채 남은 것을 안다.
+        assert!(
+            flow.toasts.iter().any(|title| title == TURNED_OFF),
+            "{:?}",
+            flow.toasts
+        );
+    }
+}
