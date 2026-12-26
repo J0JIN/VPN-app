@@ -808,7 +808,8 @@ fn main() {
         return;
     }
     registry::register_app_id(shell::APP_ID, shell::APP_NAME);
-    // WebView2는 이 변수로 디버그 포트를 연다. 열리면 이 PC의 다른 계정도 붙어 버튼을 누를 수 있다.
+    // WebView2는 이 변수로 디버그 포트를 연다. 변수가 든 환경에서 앱이 뜨면 이 PC의 다른 계정도 붙어 버튼을 누를 수 있다.
+    // 그 길만 막는다. 이 사용자의 권한으로 도는 프로그램은 어차피 파이프에 직접 명령을 보낼 수 있다.
     // WebView2가 만들어지기 전, 스레드를 띄우기 전에 지운다.
     #[cfg(not(debug_assertions))]
     std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
