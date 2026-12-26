@@ -172,7 +172,8 @@ try {
     fake(['leave fast', 'lose disconnect']); await watch(6);
     await click('연결 해제'); await sleep(250);
     fake(['service stopped']); await watch(8);
-    fake(['service ok']); await watch(6);
+    // 돌아오게 하는 "서비스 시작"을 눌러도 미뤄 둔 판정이 버려지지 않는다.
+    await click('서비스 시작'); await watch(6);
     // 보내지 못한 해제도 같다.
     await click('닫기'); await watch(1);
     fake(['service stopped']); await sleep(100);

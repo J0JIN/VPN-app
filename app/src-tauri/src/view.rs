@@ -2707,8 +2707,11 @@ mod tests {
         let stopped = Observed::Unreachable(Reach::Stopped);
         let mut memory = memory();
         memory.pressed_disconnect(&connected, NOW);
+        memory.unanswered = true;
         memory.observe(Some(&connected), &stopped, NOW + 1);
-        assert!(memory.busy.is_some());
+        // 서비스가 끝내 돌아오지 않아도 남은 기억(busy, leaving)이 버튼을 막지 않는다.
+        memory.observe(Some(&stopped), &stopped, NOW + 600);
+        assert!(memory.busy.is_some() && memory.leaving.is_some());
         let made = view(&stopped, &memory, NOW + 20);
         assert_eq!(made.actions[0].act, "start");
         assert!(!made.actions[0].disabled);

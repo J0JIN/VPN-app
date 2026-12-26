@@ -101,6 +101,8 @@ pub struct Memory {
     /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
+    /// 이번 조회에 서비스가 답하지 않았다. 본 것 없이 연결을 시작하는 중이면 화면은 "확인하는 중"이어도 답한 것이다.
+    pub unanswered: bool,
     /// 그것을 처음 본 때. 오래 이어지면 취소 버튼을 보인다.
     pub starting_since: Option<u64>,
     pub told: Told,
@@ -141,11 +143,11 @@ impl Memory {
         if changed && !judging && !kept {
             self.failure = None;
         }
-        if !matches!(next, Observed::Unreachable(_)) {
+        // 서비스가 답하지 않은 조회에서는 해제의 기억(busy, leaving)을 건드리지 않는다. 상태가 바뀐 것이 아니다.
+        let unreachable = self.unanswered;
+        if !unreachable {
             self.unreachable_since = None;
         }
-        // 잠깐 닿지 않은 것은 상태가 바뀐 것이 아니다. 누른 때의 기억을 지우면 답 없는 명령을 알릴 수 없다(명세 15.12절).
-        let unreachable = matches!(next, Observed::Unreachable(_));
         // 연결을 시작하는 중에 누른 취소는 서비스가 시작을 마친 뒤에야 받는다. 그 사이의 변화(연결 중이 됨)로는
         // "취소하는 중"을 거두지 않는다. 거두는 것은 해제가 시작됐거나 명령의 답이 온 때다.
         let waiting_start = !matches!(next, Observed::Pending)
@@ -221,14 +223,12 @@ impl Memory {
                 }
             }
             Observed::Off | Observed::NoConfig { .. } | Observed::Unreachable(_) => {
-                // 잠깐 닿지 않은 동안에는 해제의 기억(busy)과 함께 남긴다. 한쪽만 남으면 "해제하는 중"이 틀린 띠로 그려진다.
-                let releasing = unreachable && self.busy.as_ref().is_some_and(|busy| busy.release);
                 // 시작도 끝난 꺼짐을 실제로 봤다. 해제하는 중(pending)을 조회가 놓쳤어도 맡긴 취소는 끝난 것이다.
                 let settled = !unreachable && !self.starting;
                 if settled && self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.busy = None;
                 }
-                if settled || (!waiting_start && !releasing) {
+                if !unreachable && (settled || !waiting_start) {
                     self.leaving = None;
                 }
                 self.firewall_note = false;
@@ -387,11 +387,13 @@ mod tests {
         memory.observe(Some(&connected), &connected, 11);
         assert!(memory.told.own_release);
         // 답 없이 끊겼고 서비스도 닿지 않다가, 다시 닿으니 연결이 그대로다.
+        memory.unanswered = true;
         memory.observe(Some(&connected), &unknown, 12);
         assert!(memory.told.own_release);
         // 잠깐 닿지 않은 것으로는 누른 때의 기억을 지우지 않는다.
         assert!(memory.busy.is_some());
         memory.busy = None;
+        memory.unanswered = false;
         memory.observe(Some(&unknown), &connected, 20);
         assert!(!memory.told.own_release);
     }
@@ -439,5 +441,51 @@ mod tests {
         assert_eq!(memory.reach(Health::NotInstalled, 214), Reach::NotInstalled);
         memory.observe(None, &Observed::Off, 215);
         assert_eq!(memory.reach(Health::Stopped, 216), Reach::Checking);
+    }
+
+    #[test]
+    fn 서비스가_답하지_않은_조회는_해제의_기억을_건드리지_않는다() {
+        let connecting = Observed::Active(Active {
+            exit: "home".into(),
+            state: ActiveState::Connecting,
+            path: None,
+            killswitch_active: true,
+            awaiting_recovery: false,
+            last_checked_unix: None,
+            error: None,
+            relay_bytes: None,
+        });
+        let checking = Observed::Unreachable(Reach::Checking);
+        let mut memory = Memory::default();
+        memory.pressed_disconnect(&connecting, 10);
+        memory.observe(Some(&connecting), &Observed::Pending, 11);
+        assert!(memory.busy.is_none());
+        // 해제하는 중을 본 뒤 조회가 한 번 실패해도 취소라는 것과 센 시각이 남는다.
+        memory.unanswered = true;
+        memory.observe(Some(&Observed::Pending), &checking, 12);
+        memory.unanswered = false;
+        memory.observe(Some(&checking), &Observed::Pending, 13);
+        let leaving = memory.leaving.as_ref().unwrap();
+        assert!(leaving.cancel && leaving.since == 10);
+        // 돌아와 꺼짐이면 지운다.
+        memory.observe(Some(&Observed::Pending), &Observed::Off, 14);
+        assert!(memory.leaving.is_none());
+    }
+
+    #[test]
+    fn 답하는_서비스는_닿지_않은_시각을_남기지_않는다() {
+        // 조회가 한 번 실패한 뒤 서비스가 연결을 시작하는 중으로 답한다(본 것이 없어 화면은 확인하는 중).
+        let checking = Observed::Unreachable(Reach::Checking);
+        let mut memory = Memory::default();
+        memory.reach(Health::Running, 10);
+        memory.unanswered = true;
+        memory.observe(None, &checking, 10);
+        assert!(memory.unreachable_since.is_some());
+        memory.unanswered = false;
+        memory.starting = true;
+        memory.observe(Some(&checking), &checking, 11);
+        assert!(memory.unreachable_since.is_none());
+        // 한참 뒤의 실패 한 번은 유예부터 다시 센다.
+        assert_eq!(memory.reach(Health::Running, 60), Reach::Checking);
     }
 }

@@ -77,18 +77,24 @@ fn without_rules(reply: &Reply) -> bool {
     }
 }
 
+/// 조회한 상태가 명령을 보낼 때 보던 것과 같다. 진행 표시(busy)를 보지 않으므로
+/// 그 사이 누른 "서비스 시작"이 판정을 바꾸지 못한다.
+fn unchanged(observed: Option<&Observed>, pressed_on: &str) -> bool {
+    observed.map(view::key).as_deref() == Some(pressed_on)
+}
+
 /// 끝난 명령의 실패를 상자로 알릴지. 알리는 것이 기본이고 알리지 않는 경우만 적는다
 /// (화면이 조용히 돌아가지 않는다, 명세 15.4절). observed는 명령 뒤에 다시 조회한 상태다.
-/// pressed: 답을 받지 못한 명령에서, 누른 때의 기억이 남아 있다(상태가 그때와 같다).
+/// reached: 그 조회에 서비스가 답했다. pressed: 답을 받지 못한 명령에서, 상태가 누른 때와 같다.
 fn tells(
     observed: Option<&Observed>,
+    reached: bool,
     sent: Sent,
     refused: &Refused,
     pressed: bool,
     starting: bool,
     connect_exit: &str,
 ) -> bool {
-    let reached = !matches!(observed, None | Some(Observed::Unreachable(_)));
     match (observed, sent) {
         // 시작을 청한 서비스가 닿으면 바라던 결과다.
         (_, Sent::Start) => !reached,
@@ -177,9 +183,12 @@ struct Worker {
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
     reconnecting: bool,
     /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
-    deferred: Vec<(Sent, Refused, bool)>,
+    deferred: Vec<(Sent, Refused, bool, String)>,
+    /// 명령을 보낼 때 보던 상태(view::key). 답 없는 명령을 알릴지의 증거로 명령의 결과와 함께 간다.
+    command_pressed_on: String,
+    release_pressed_on: String,
     /// 끝난 명령. 그 뒤의 조회를 보고 반영한다(실패 상자는 다시 조회한 상태로 고른다).
-    settling: Vec<(Sent, Result<(), Refused>)>,
+    settling: Vec<(Sent, Result<(), Refused>, String)>,
     /// "해제 후 다시 연결": 해제가 끝나 꺼짐을 보면 이 출구로 연결을 보낸다.
     then_connect: Option<String>,
     /// 그 예약을 누른 때. 해제가 "끝나지 않음"이 되는 시간을 넘기면 예약을 버린다.
@@ -199,7 +208,11 @@ impl Worker {
                             true
                         }
                         Message::Done(sent, result) => {
-                            self.settling.push((sent, result));
+                            let pressed_on = match sent {
+                                Sent::Disconnect => self.release_pressed_on.clone(),
+                                Sent::Connect | Sent::Start => self.command_pressed_on.clone(),
+                            };
+                            self.settling.push((sent, result, pressed_on));
                             self.ask(true);
                             false
                         }
@@ -308,7 +321,7 @@ impl Worker {
             return false;
         }
         let mut refusals = Vec::new();
-        for (sent, result) in std::mem::take(&mut self.settling) {
+        for (sent, result, pressed_on) in std::mem::take(&mut self.settling) {
             match sent {
                 Sent::Disconnect => self.releasing = false,
                 Sent::Connect | Sent::Start => self.commanding = false,
@@ -341,26 +354,25 @@ impl Worker {
                 }
             }
             if let Err(refused) = result {
-                refusals.push((sent, refused, cancel));
+                refusals.push((sent, refused, cancel, pressed_on));
             }
         }
         self.seen(asked);
         // 서비스에 닿지 않는 동안에는 가르지 않는다. 처음 닿은 조회의 상태로 가른다
         // (서비스가 죽었다 다시 떠 그대로이면 명령이 되지 않은 것을 알려야 한다).
-        let reached = !matches!(&self.observed, None | Some(Observed::Unreachable(_)));
         let mut waiting = std::mem::take(&mut self.deferred);
         waiting.extend(refusals);
-        for (sent, refused, cancel) in waiting {
-            if reached || sent == Sent::Start {
-                self.refused(sent, refused, cancel);
+        for (sent, refused, cancel, pressed_on) in waiting {
+            if !self.memory.unanswered || sent == Sent::Start {
+                self.refused(sent, refused, cancel, &pressed_on);
             } else {
-                self.deferred.push((sent, refused, cancel));
+                self.deferred.push((sent, refused, cancel, pressed_on));
             }
         }
         true
     }
 
-    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool) {
+    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed_on: &str) {
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
@@ -369,15 +381,21 @@ impl Worker {
             (_, Sent::Disconnect) => FailureKind::Release,
             (_, Sent::Start) => FailureKind::Start,
         };
-        // 답을 받지 못한 명령은 누른 때의 기억이 남아 있는지(조회한 상태가 그때와 같은지)로 가른다.
-        // 다른 명령의 기억은 꺼내지 않는다.
-        let pressed = refused != Refused::Unknown
-            || {
-                let own = matches!(&self.memory.busy, Some(busy) if busy.release == (sent == Sent::Disconnect));
-                own && self.memory.busy.take().is_some()
-            };
+        // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다. 누른 때의 상태는 명령과 함께 들고 온다
+        // (진행 표시인 busy는 그 사이 다른 버튼이 덮을 수 있다). 시작을 기다리는 늦은 취소는 상태가 달라져도 알린다.
+        let same = unchanged(self.observed.as_ref(), pressed_on);
+        let waited = sent == Sent::Disconnect
+            && matches!(&self.memory.leaving, Some(leaving) if leaving.waited_start);
+        let pressed = refused != Refused::Unknown || same || waited;
+        // 답 없이 끝난 명령의 진행 표시를 거둔다. 다른 명령의 것은 두고.
+        if refused == Refused::Unknown
+            && matches!(&self.memory.busy, Some(busy) if busy.release == (sent == Sent::Disconnect))
+        {
+            self.memory.busy = None;
+        }
         let tell = tells(
             self.observed.as_ref(),
+            !self.memory.unanswered,
             sent,
             &refused,
             pressed,
@@ -399,6 +417,7 @@ impl Worker {
         if tell {
             self.memory.told.reconnect_refused = sent == Sent::Connect
                 && self.reconnecting
+                && !self.memory.starting
                 && matches!(
                     &self.observed,
                     Some(Observed::Off | Observed::NoConfig { .. })
@@ -533,6 +552,7 @@ impl Worker {
             self.memory.autostart_failed = None;
         }
         self.memory.autostart = autostart;
+        self.memory.unanswered = matches!(next, Observed::Unreachable(_)) && !self.memory.starting;
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
@@ -617,9 +637,16 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
+        let pressed_on = self.observed.as_ref().map(view::key).unwrap_or_default();
         match sent {
-            Sent::Disconnect => self.releasing = true,
-            Sent::Connect | Sent::Start => self.commanding = true,
+            Sent::Disconnect => {
+                self.releasing = true;
+                self.release_pressed_on = pressed_on;
+            }
+            Sent::Connect | Sent::Start => {
+                self.commanding = true;
+                self.command_pressed_on = pressed_on;
+            }
         }
         // 새로 보낸 연결·해제는 미뤄 둔 판정을 버린다. "서비스 시작"은 버리지 않는다(명세 15.12절).
         if sent != Sent::Start {
@@ -753,6 +780,8 @@ fn main() {
                 connect_exit: String::new(),
                 reconnecting: false,
                 deferred: Vec::new(),
+                command_pressed_on: String::new(),
+                release_pressed_on: String::new(),
                 settling: Vec::new(),
                 then_connect: None,
                 then_connect_since: 0,
@@ -782,11 +811,84 @@ mod tests {
         })
     }
 
+    /// 닿았는지를 화면에서 읽는 여느 경우.
+    fn told(
+        observed: Option<&Observed>,
+        sent: Sent,
+        refused: &Refused,
+        pressed: bool,
+        starting: bool,
+        connect_exit: &str,
+    ) -> bool {
+        let reached = !matches!(observed, None | Some(Observed::Unreachable(_)));
+        tells(
+            observed,
+            reached,
+            sent,
+            refused,
+            pressed,
+            starting,
+            connect_exit,
+        )
+    }
+
+    #[test]
+    fn 답_없는_명령의_증거는_그_사이_누른_서비스_시작에_덮이지_않는다() {
+        // 연결됨에서 해제 → 서비스 멈춤 → 답 없음 → "서비스 시작" → 다시 연결됨. 명령과 함께 온 상태만 본다.
+        let connected = active(ActiveState::Connected);
+        let pressed_on = view::key(&connected);
+        let pressed = unchanged(Some(&connected), &pressed_on);
+        assert!(told(
+            Some(&connected),
+            Sent::Disconnect,
+            &Refused::Unknown,
+            pressed,
+            false,
+            ""
+        ));
+        // 꺼짐에서 누른 연결도 같다. 상태가 달라졌으면 알리지 않는다.
+        let off_key = view::key(&Observed::Off);
+        assert!(told(
+            Some(&Observed::Off),
+            Sent::Connect,
+            &Refused::Unknown,
+            unchanged(Some(&Observed::Off), &off_key),
+            false,
+            "home"
+        ));
+        assert!(!unchanged(Some(&connected), &off_key));
+    }
+
+    #[test]
+    fn 본_것_없이_시작하는_중에_못_나간_취소는_바로_알린다() {
+        // 화면은 "상태를 확인하는 중"이지만 서비스는 답하고 있다. 미루지 않는다.
+        let unseen = Observed::Unreachable(Reach::Checking);
+        let unsent = Refused::Unreachable;
+        assert!(tells(
+            Some(&unseen),
+            true,
+            Sent::Disconnect,
+            &unsent,
+            true,
+            true,
+            ""
+        ));
+        assert!(!tells(
+            Some(&unseen),
+            false,
+            Sent::Disconnect,
+            &unsent,
+            true,
+            true,
+            ""
+        ));
+    }
+
     #[test]
     fn 실패는_알리는_것이_기본이다() {
         let failed = Refused::Failed("거부".into());
         let tells_failed =
-            |observed: &Observed, sent| tells(Some(observed), sent, &failed, true, false, "home");
+            |observed: &Observed, sent| told(Some(observed), sent, &failed, true, false, "home");
         // 풀 버튼이 있는 화면은 모두 해제의 실패를 알린다. 새 화면이 생기면 여기에 더한다.
         for observed in [
             active(ActiveState::Connected),
@@ -818,7 +920,7 @@ mod tests {
             &active(ActiveState::Connected),
             Sent::Connect
         ));
-        assert!(tells(
+        assert!(told(
             Some(&active(ActiveState::Connected)),
             Sent::Connect,
             &failed,
@@ -828,12 +930,12 @@ mod tests {
         ));
         assert!(tells_failed(&checking, Sent::Start));
         assert!(!tells_failed(&Observed::Off, Sent::Start));
-        assert!(!tells(None, Sent::Connect, &failed, true, false, "home"));
+        assert!(!told(None, Sent::Connect, &failed, true, false, "home"));
 
         // 답을 받지 못한 명령은 상태가 누른 때와 같을 때만.
         let connected = active(ActiveState::Connected);
         let unknown = |pressed, starting| {
-            tells(
+            told(
                 Some(&connected),
                 Sent::Disconnect,
                 &Refused::Unknown,
@@ -846,7 +948,7 @@ mod tests {
         assert!(!unknown(false, false));
         assert!(!unknown(true, true));
         // 연결을 시작하는 중에 못 나간 취소는 알린다.
-        assert!(tells(
+        assert!(told(
             Some(&Observed::Off),
             Sent::Disconnect,
             &failed,
@@ -854,7 +956,7 @@ mod tests {
             true,
             ""
         ));
-        assert!(!tells(
+        assert!(!told(
             Some(&Observed::Off),
             Sent::Disconnect,
             &Refused::Unknown,
@@ -862,7 +964,7 @@ mod tests {
             false,
             ""
         ));
-        assert!(tells(
+        assert!(told(
             Some(&connected),
             Sent::Disconnect,
             &Refused::Unreachable,
