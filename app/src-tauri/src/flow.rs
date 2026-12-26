@@ -313,3 +313,31 @@ fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
         assert_eq!(flow.failure().is_some(), kept);
     }
 }
+
+#[test]
+fn 답_없는_해제_뒤_그대로면_진행_표시를_거두고_버튼을_되살린다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Unknown));
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert_eq!(flow.failure().as_deref(), Some(NO_RELEASE_ANSWER));
+    assert!(flow.worker.memory.busy.is_none() && flow.has("disconnect"));
+}
+
+#[test]
+fn 거부된_다시_연결의_꺼짐_알림은_다른_시작이_진행_중이면_보내지_않는다() {
+    // 4회 Low 6. 꺼진 채 남은 때에만 "VPN이 꺼졌습니다"를 보낸다.
+    for (after, told) in [(Svc::Off, true), (Svc::Starting, false)] {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("reconnect", Some("home"));
+        flow.worker.done(Sent::Disconnect, Ok(()));
+        flow.poll(Svc::Off);
+        assert!(flow.worker.commanding && flow.worker.reconnecting);
+        flow.worker
+            .done(Sent::Connect, Err(Refused::Failed(String::new())));
+        flow.poll(after);
+        assert_eq!(flow.toasts.contains(&"VPN이 꺼졌습니다".to_string()), told);
+    }
+}

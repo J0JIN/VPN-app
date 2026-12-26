@@ -492,9 +492,8 @@ impl Worker {
             self.memory.told.own_release = false;
             self.memory.leaving = None;
         }
-        if sent != Sent::Start {
-            self.then_connect = None;
-        }
+        // 예약은 무엇을 누르든 그때 버려진다(act). "서비스 시작" 뒤에는 남아 있지 않다.
+        self.then_connect = None;
     }
 
     fn fail(&mut self, kind: FailureKind) {
