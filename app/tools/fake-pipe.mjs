@@ -7,6 +7,7 @@
 // 조작: 표준 입력에 JSON 한 줄을 적으면 아래 world에 덮어쓴다. 예:
 //   {"state":"CONNECTED","exit":"home","killswitch":true,"path":"relay"}
 //   {"config":"no_config"}            설정 파일 없음(bad_config면 깨짐). null이면 정상
+//   {"unstated":"차단을 확인하지 못함"} status가 종류 없는 실패로 답하고 해제는 seen을 대조하지 않는다. null이면 정상
 //   {"next":"BLOCKED"}                다음 연결의 결과
 //   {"drop":"disconnect"}             다음 그 명령은 읽고 나서 답 없이 끊는다(명령도 하지 않는다)
 //   {"mute":"disconnect"}             다음 그 명령은 하되 답 없이 끊는다
@@ -18,7 +19,7 @@ import { createInterface } from 'node:readline';
 
 const name = process.argv[2] ?? 'HomeVPN-dev';
 const world = {
-  config: null, state: 'DISCONNECTED', exit: null, killswitch: false, path: null, awaiting: false, error: null,
+  config: null, unstated: null, state: 'DISCONNECTED', exit: null, killswitch: false, path: null, awaiting: false, error: null,
   pending: null, next: 'CONNECTED', timeout: 15, start: 1000, connect: 3000, leave: 1000,
   drop: null, mute: null, slow: {}, garbage: null, strange: false,
 };
@@ -48,15 +49,16 @@ async function disconnect(request) {
   // 연결을 시작하는 중의 취소는 그 시작이 끝나기를 기다린다.
   while (world.pending?.command === 'connect') await sleep(100);
   if (world.pending) return refuse('해제하는 중', 'busy');
-  if (!world.config && request.seen !== world.state) return refuse('상태가 바뀌어 해제하지 않음', 'state_changed');
+  if (!world.config && !world.unstated && request.seen !== world.state) return refuse('상태가 바뀌어 해제하지 않음', 'state_changed');
   world.pending = { command: 'disconnect' };
   await sleep(world.leave);
-  Object.assign(world, { pending: null, state: 'DISCONNECTED', exit: null, killswitch: false, path: null, error: null, awaiting: false });
+  Object.assign(world, { pending: null, unstated: null, state: 'DISCONNECTED', exit: null, killswitch: false, path: null, error: null, awaiting: false });
   return { ok: true, seen_checked: !world.config };
 }
 
 function status() {
   if (world.pending) return { ok: true, pending: world.pending, status: null };
+  if (world.unstated) return { ok: false, error: world.unstated, kind: null };
   if (world.config) return noConfig();
   return { ok: true, pending: null, ...(world.strange ? { new_field: [1, 2] } : {}), status: {
     state: world.state, exit: world.exit, killswitch_active: world.killswitch, path: world.path, endpoint: null,

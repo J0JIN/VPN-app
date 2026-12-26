@@ -76,10 +76,15 @@ fn unix_seconds(stamp: &str) -> Option<u64> {
 pub fn read_status(line: &str) -> Result<Reply, Unreachable> {
     let answer = object(line).ok_or(Unreachable)?;
     if answer["ok"] != json!(true) {
-        // 설정 파일을 읽지 못하면 상태 대신 실패와 두 값이 온다. 그 밖의 실패는 뜻을 모른다.
+        // 설정 파일을 읽지 못하면 상태 대신 실패와 두 값이 온다.
         let unreadable = match answer["kind"].as_str() {
             Some("no_config") => None,
             Some("bad_config") => Some(text(&answer, "error").unwrap_or_default()),
+            // 종류 없는 실패: 서비스가 상태를 확인하지 못했다고 답한 것이다(명세 15.16절).
+            None if answer["ok"] == json!(false) && answer["kind"].is_null() => {
+                return Ok(Reply::Unstated(text(&answer, "error").unwrap_or_default()));
+            }
+            // 그 밖의 실패는 뜻을 모른다.
             _ => return Err(Unreachable),
         };
         return Ok(Reply::Unconfigured {
@@ -283,12 +288,17 @@ mod tests {
         );
 
         // 뜻을 알 수 없으면 확인 불가다. 꺼짐이나 보호 중으로 짐작하지 않는다.
+        assert_eq!(
+            read_status(r#"{"ok": false, "error": "차단을 확인하지 못함", "kind": null}"#),
+            Ok(Reply::Unstated("차단을 확인하지 못함".into()))
+        );
         for broken in [
             "",
             "서비스가 아님",
             "[]",
             r#"{"ok": false, "error": "설정 파일이 없음", "kind": "no_config"}"#,
-            r#"{"ok": false, "error": "그 밖의 실패", "kind": null, "killswitch_active": true, "connection_process": true}"#,
+            r#"{"ok": false, "error": "새 종류의 실패", "kind": "new_kind", "killswitch_active": true, "connection_process": true}"#,
+            r#"{"error": "ok가 없음", "kind": null}"#,
             r#"{"ok": true, "pending": null, "status": null}"#,
             &status(r#""state": "CONNECTED", "exit": "home""#),
             &status(r#""state": "CONNECTED", "exit": "home", "killswitch_active": true"#),

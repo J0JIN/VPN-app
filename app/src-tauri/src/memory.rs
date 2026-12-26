@@ -209,7 +209,10 @@ impl Memory {
                     leaving.since = now;
                 }
             }
-            Observed::OffBlocked(..) | Observed::Exposed | Observed::Unconfigured { .. } => {
+            Observed::OffBlocked(..)
+            | Observed::Exposed
+            | Observed::Unconfigured { .. }
+            | Observed::Unstated(_) => {
                 self.firewall_note = false;
                 if !self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.leaving = None;

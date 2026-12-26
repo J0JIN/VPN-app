@@ -8,6 +8,7 @@
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> lost     답을 받지 못한 명령의 상자와 알림
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> unseen   앱을 켰을 때 서비스가 연결을 시작하는 중이면 나오는 늦은 취소
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> noconfig 서비스가 설정 파일을 읽지 못할 때의 화면
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> pipe     가짜 파이프에 붙여 전송과 줄 해석을 본다(cargo build --features dev-pipe로 빌드한 것)
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
@@ -23,6 +24,7 @@ const [exe, mode] = process.argv.slice(2);
 const fakeFile = join(process.env.TEMP, 'homevpn-fake.txt');
 const toastLog = join(process.env.TEMP, 'homevpn-toasts.log');
 rmSync(toastLog, { force: true });
+if (mode === 'unseen') writeFileSync(fakeFile, 'pending long');
 // 개발 빌드의 시작 시 실행을 켜 둔 PC에서는 끝에 --forget을 부르지 않는다(그 등록까지 지운다).
 let hadRun = true;
 try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN.Dev', { stdio: 'ignore' }); } catch { hadRun = false; }
@@ -95,8 +97,7 @@ try {
     await click('집으로 연결'); await watch(7, 250);
     await pipe({ strange: true }); await watch(6);
     await pipe({ strange: false, mute: 'disconnect', leave: 4000 });
-    await click('연결 해제'); await watch(1);
-    await click('해제하고 쓰기'); await watch(8, 250);
+    await click('연결 해제'); await watch(9, 250);
     await pipe({ leave: 1000, drop: 'connect' });
     await click('집으로 연결'); await watch(4, 250);
     await pipe({ slow: { status: 15000 } }); await watch(30, 1000);
@@ -106,6 +107,11 @@ try {
     await click('해제하고 쓰기'); await watch(5, 250);
     await pipe({ config: null, next: 'BLOCKED', start: 6000 }); await watch(6);
     await click('집으로 연결'); await watch(3, 250);
+    // 서비스가 답하지만 상태를 주지 못함(명세 15.16절): 종류 없는 status 실패.
+    await watch(8);
+    await pipe({ unstated: '차단을 확인하지 못함', mute: 'disconnect' }); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(6, 250);
     throw 'done';
   }
   if (mode === 'noconfig') {
@@ -121,6 +127,22 @@ try {
     await click('연결 해제'); await watch(5, 250);
     fake(['config ok', 'state lost', 'rules off']); await watch(6);
     await click('해제 후 다시 연결'); await watch(6, 250);
+    // 서비스가 답하지만 상태를 주지 못함(명세 15.16절). 해제가 실패하면 상자, 되면 꺼짐.
+    fake(['state connected']); await watch(6);
+    fake(['config unstated', 'fail disconnect']); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(4, 250);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(2, 250);
+    fake(['config ok']); await watch(4);
+    throw 'done';
+  }
+  if (mode === 'unseen') {
+    // 앱을 켰더니 서비스가 연결을 시작하는 중(본 것 없는 pending: connect, 명세 15.10절의 4).
+    await watch(13);
+    await click('연결 취소…'); await watch(1);
+    console.log('  확인 창의 글: ' + await evaluate(`document.querySelector('[role=dialog]')?.textContent`));
+    await click((await evaluate(`[...document.querySelectorAll('[role=dialog] button')].map(b => b.textContent).join('|')`)).split('|')[0]); await watch(5, 250);
     throw 'done';
   }
   if (mode === 'lost') {

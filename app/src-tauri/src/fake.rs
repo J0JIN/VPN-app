@@ -60,8 +60,9 @@ static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
 fn with<T>(run: impl FnOnce(&mut Fake) -> T) -> T {
     let mut guard = FAKE.lock().unwrap();
     let fake = guard.get_or_insert_with(Fake::default);
+    // 시험은 조작 파일을 읽지 않는다(창을 눌러 보는 스크립트와 같은 파일이라 겹치면 흔들린다).
     let file = std::env::temp_dir().join("homevpn-fake.txt");
-    if let Ok(text) = std::fs::read_to_string(&file) {
+    if let Some(text) = std::fs::read_to_string(&file).ok().filter(|_| !cfg!(test)) {
         let _ = std::fs::remove_file(&file);
         text.lines().for_each(|line| fake.command(line));
     }
@@ -248,6 +249,9 @@ pub fn status() -> Result<Reply, Unreachable> {
                 connection_process: fake.active.is_some(),
             });
         }
+        if fake.config == "unstated" {
+            return Ok(Reply::Unstated("차단을 확인하지 못함(가짜)".into()));
+        }
         if fake.lost {
             return Ok(Reply::BlockedUnknown {
                 killswitch_active: fake.off_rules,
@@ -365,7 +369,7 @@ pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refu
             state
         };
         // 설정 파일을 읽지 못하면 서비스는 본 상태를 대조하지 않고 푼다.
-        let unchecked = matches!(fake.config.as_str(), "missing" | "unreadable");
+        let unchecked = matches!(fake.config.as_str(), "missing" | "unreadable" | "unstated");
         if !unchecked && (seen != expected || (seen.is_none() && !fake.off_rules)) {
             return Err(Refused::Stale("상태가 바뀌어 해제하지 않음".into()));
         }

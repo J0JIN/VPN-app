@@ -60,6 +60,9 @@ pub enum Reply {
         /// 서비스가 확인하지 못하면 참으로 온다.
         connection_process: bool,
     },
+    /// 서비스가 답했지만 상태를 주지 못했다(차단을 확인하지 못했거나 상태 조회가 실패함). 서비스의 문장.
+    /// 서비스에 닿지 못한 것과 다르다. 이때의 해제는 서비스가 본 상태를 대조하지 않고 받는다.
+    Unstated(String),
     /// 연결을 받았지만 차단이 걸렸는지 아직 확인하지 못했다(pending: connect). 짧다.
     Starting,
     /// 해제가 진행 중이다(pending: disconnect). 서비스는 상태 대신 이것만 준다.
