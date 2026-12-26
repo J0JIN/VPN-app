@@ -65,10 +65,14 @@ impl Drop for Pending<'_> {
 }
 
 /// 설정을 읽지 못하면 상태를 알 수 없다. 막혀 있는지와 연결 프로세스가 있는지는 설정 없이도 알 수 있어 함께 준다.
-fn failed(failure: &Failure) -> Value {
+/// 막혀 있는지도 확인하지 못하면 설정보다 그것을 먼저 알린다.
+fn failed(failure: &Failure, killswitch: impl FnOnce() -> Result<bool, String>) -> Value {
     let mut response = json!({"error": failure.error, "kind": failure.kind});
     if matches!(failure.kind, Some(Kind::NoConfig | Kind::BadConfig)) {
-        response["killswitch_active"] = net::killswitch_present().into();
+        match killswitch() {
+            Ok(active) => response["killswitch_active"] = active.into(),
+            Err(error) => return json!({"error": error, "kind": null}),
+        }
         response["connection_process"] = (!net::holder_missing()).into();
     }
     response
@@ -76,7 +80,9 @@ fn failed(failure: &Failure) -> Value {
 
 impl Commands {
     pub fn answer(&self, line: &[u8]) -> String {
-        let mut response = self.handle(line).unwrap_or_else(|failure| failed(&failure));
+        let mut response = self
+            .handle(line)
+            .unwrap_or_else(|failure| failed(&failure, net::killswitch_state));
         response["ok"] = response.get("error").is_none().into();
         response.to_string()
     }
@@ -496,11 +502,16 @@ mod tests {
     #[test]
     fn unreadable_config_still_tells_whether_traffic_is_blocked() {
         for kind in [Kind::NoConfig, Kind::BadConfig] {
-            let response = failed(&Failure::new(kind, "이유"));
-            assert!(response["killswitch_active"].is_boolean());
-            assert!(response["connection_process"].is_boolean());
+            let failure = Failure::new(kind, "이유");
+            for active in [true, false] {
+                let response = failed(&failure, || Ok(active));
+                assert_eq!(response["killswitch_active"], active);
+                assert!(response["connection_process"].is_boolean());
+            }
+            let unknown = failed(&failure, || Err("확인 못 함".into()));
+            assert_eq!(unknown, json!({"error": "확인 못 함", "kind": null}));
         }
-        let busy = failed(&Failure::new(Kind::Busy, "이유"));
+        let busy = failed(&Failure::new(Kind::Busy, "이유"), || Ok(true));
         assert!(busy.get("killswitch_active").is_none());
     }
 

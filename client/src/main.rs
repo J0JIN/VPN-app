@@ -430,7 +430,7 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
         Err(error) if cfg!(windows) || fs::File::open(state_path(config)).is_ok() => {
             let report = plan::unreadable(
                 format!("{error}. disconnect하면 정리됨"),
-                net::killswitch_present(),
+                net::killswitch_state()?,
             );
             print_status(&report, json);
             return Ok(ExitCode::SUCCESS);
@@ -490,7 +490,7 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
         });
     }
     // 상태 파일만 지워졌으면 해제된 것처럼 보여도 인터넷은 막혀 있다. 그대로 알린다.
-    let killswitch_active = net::killswitch_present();
+    let killswitch_active = net::killswitch_state()?;
     if saved.is_none() && killswitch_active {
         // 상태를 읽은 뒤에 시작한 연결이 건 차단표일 수 있다.
         saved = load_saved(config)?;

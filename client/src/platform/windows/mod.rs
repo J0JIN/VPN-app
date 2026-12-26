@@ -224,7 +224,7 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     let current = permits.take();
     // 터널이 떠 있으면(복구) 그 허용이 남아 있어 차단표를 다시 걸 수 없다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
     if tunnel().is_some() {
-        if !wfp::present() {
+        if !killswitch_present() {
             return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
         }
     } else if current.is_none() {
@@ -245,8 +245,14 @@ pub fn restore_home_killswitch() -> Result<(), String> {
 }
 
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
+/// 확인하지 못하면 없는 것으로 본다. 틀려도 "보호되지 않음" 쪽으로 틀린다. 화면에 알릴 때는 `killswitch_state`를 쓴다.
 pub fn killswitch_present() -> bool {
-    wfp::present()
+    wfp::present().unwrap_or(false)
+}
+
+/// 없는 것과 확인하지 못한 것을 가른다.
+pub fn killswitch_state() -> Result<bool, String> {
+    wfp::present().map_err(|error| format!("차단을 확인하지 못함: {error}"))
 }
 
 /// 없어도 성공한다. 앱이 만든 provider, sublayer, 필터만 지운다.
