@@ -1154,6 +1154,8 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                 ),
                 (None, screen) => (format!("{verb}하지 못했습니다"), match screen {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 다시 해 보고, 되풀이되면 사용 설명서의 손 복구 절차를 따르세요.",
+                // 막혔다고도 보호되지 않는다고도 하지 않는다. 다시 조회해 아는 것만 말한다(명세 15.15절).
+                Screen::Unconfigured(_, true) => "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
                 Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
                 Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
                 _ => "보호되지 않는 상태 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
@@ -2446,6 +2448,13 @@ mod tests {
             text(FailureKind::Release, None, &blocked).0,
             "해제하지 못했습니다"
         );
+        assert_eq!(
+            text(FailureKind::Release, None, &unconfigured(true)).1,
+            "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
+        );
+        assert!(text(FailureKind::Release, None, &unconfigured(false))
+            .1
+            .starts_with("보호되지 않는 상태 그대로입니다."));
         let stopped = Observed::Unreachable(Reach::Stopped);
         let (title, _) = text(FailureKind::Start, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
