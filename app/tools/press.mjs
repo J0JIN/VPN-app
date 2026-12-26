@@ -9,6 +9,7 @@
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> lost     답을 받지 못한 명령의 상자와 알림
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> noconfig 서비스가 설정 파일을 읽지 못할 때의 화면
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> pipe     가짜 파이프에 붙여 전송과 줄 해석을 본다(cargo build --features dev-pipe로 빌드한 것)
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
 //                                                            <exe> --forget(켜 둔 시작 시 실행도 지운다), 앱 데이터 폴더의
@@ -27,7 +28,11 @@ let hadRun = true;
 try { execSync('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN.Dev', { stdio: 'ignore' }); } catch { hadRun = false; }
 let exited = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
+// pipe: 가짜 파이프(tools/fake-pipe.mjs)를 띄우고 --features dev-pipe로 빌드한 앱을 거기에 붙인다.
+const pipeName = `HomeVPN-dev-${process.pid}`;
+const server = mode === 'pipe' ? spawn(process.execPath, [join(import.meta.dirname, 'fake-pipe.mjs'), pipeName], { stdio: ['pipe', 'inherit', 'inherit'] }) : null;
+const pipe = async world => { server.stdin.write(JSON.stringify(world) + '\n'); await sleep(100); };
+const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(server ? { HOMEVPN_DEV_PIPE: pipeName } : {}), ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
 app.on('exit', () => { exited = true; });
 let pages;
 for (let tries = 0; tries < 30 && !pages?.length; tries++) {
@@ -82,6 +87,25 @@ try {
     await sleep(1500);
     console.log(`\n두 번째 실행의 종료 코드: ${code}`); windowShown();
     console.log('  같은 이름의 프로세스: ' + shell('tasklist /FI "IMAGENAME eq homevpn-app.exe" /NH').split('\n').length);
+    throw 'done';
+  }
+  if (mode === 'pipe') {
+    console.log('창 제목: ' + pages[0].title + ' (창 틀의 제목은 화면에서 본다)');
+    await watch(3);
+    await click('집으로 연결'); await watch(7, 250);
+    await pipe({ strange: true }); await watch(6);
+    await pipe({ strange: false, mute: 'disconnect', leave: 4000 });
+    await click('연결 해제'); await watch(1);
+    await click('해제하고 쓰기'); await watch(8, 250);
+    await pipe({ leave: 1000, drop: 'connect' });
+    await click('집으로 연결'); await watch(4, 250);
+    await pipe({ slow: { status: 15000 } }); await watch(30, 1000);
+    await pipe({ slow: {}, garbage: 'status' }); await watch(8);
+    await pipe({ config: 'bad_config', state: 'CONNECTED', exit: 'home', killswitch: true }); await watch(7);
+    await click('보호 없이 인터넷 쓰기…'); await watch(1);
+    await click('해제하고 쓰기'); await watch(5, 250);
+    await pipe({ config: null, next: 'BLOCKED', start: 6000 }); await watch(6);
+    await click('집으로 연결'); await watch(3, 250);
     throw 'done';
   }
   if (mode === 'noconfig') {
@@ -148,7 +172,7 @@ try {
 } catch (stop) {
   if (stop !== 'done') throw stop;
 } finally {
-  app.kill(); socket.close();
+  app.kill(); socket.close(); server?.kill();
   // 앱은 켜질 때 알림에 보일 이름을 사용자 레지스트리에 적는다. 이 PC에 손대지 않는 방식에서는 도로 지운다.
   if (mode !== 'real' && !hadRun) execSync(`"${exe}" --forget`);
   // 디버그 빌드가 남긴 알림 기록(시각, 종류, 제목). 실제 알림은 HOMEVPN_QUIET_TOASTS로 띄우지 않았다.

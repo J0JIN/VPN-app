@@ -333,7 +333,7 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
 }
 
 /// 실제 서비스는 해제가 끝난 뒤에 답한다. 가짜는 바로 답하고 해제는 뒤에서 끝난다.
-pub fn disconnect(seen: Option<ActiveState>) -> Result<(), Refused> {
+pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refused> {
     with(|fake| {
         if !fake.reachable() {
             return Err(Refused::Unreachable);
@@ -425,14 +425,14 @@ mod tests {
         };
         assert_eq!(active.state, ActiveState::Connecting);
         assert!(matches!(
-            disconnect(Some(ActiveState::Connected)),
+            disconnect(Some(ActiveState::Connected), Duration::ZERO),
             Err(Refused::Stale(_))
         ));
-        disconnect(Some(ActiveState::Connecting)).unwrap();
+        disconnect(Some(ActiveState::Connecting), Duration::ZERO).unwrap();
         assert_eq!(status(), Ok(Reply::Pending));
         // 해제하는 중에는 해제도 연결도 바로 거부한다.
         assert_eq!(
-            disconnect(Some(ActiveState::Connecting)),
+            disconnect(Some(ActiveState::Connecting), Duration::ZERO),
             Err(Refused::Busy)
         );
         assert_eq!(connect("home"), Err(Refused::Busy));

@@ -108,31 +108,265 @@ pub enum Refused {
 #[cfg(feature = "fake")]
 pub use crate::fake::{connect, disconnect, exits, health, start, status};
 
-// 파이프 연결은 서비스의 규격이 확정된 뒤에 넣는다. 그때까지 가짜 없이 빌드하면 "서비스가 설치되지 않았습니다"로만 보인다.
+/// 서비스의 파이프로 주고받는다(서비스 파이프 규격). 연결 하나에 요청 한 줄, 응답 한 줄이다.
 #[cfg(not(feature = "fake"))]
-mod pending_pipe {
+mod piped {
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
+        SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+    };
+    use windows_sys::Win32::System::IO::CancelIoEx;
+
     use super::*;
+    use crate::pipe;
+
+    /// 서비스 관리자에 등록된 이름(서비스 파이프 규격 4절).
+    const SERVICE: &str = "HomeVPN";
+    /// 파이프의 상대가 서비스가 아니면 이 간격으로 새로 열어 이 시간까지 다시 본다(서비스가 막 다시 뜬 순간일 수 있다).
+    const SERVER_RETRY: Duration = Duration::from_secs(1);
+    const SERVER_WAIT: Duration = Duration::from_secs(3);
+    /// "서비스 시작" 뒤 실행 중이 되기를 기다리는 간격과 횟수(규격: 1초마다 10초까지).
+    const START_POLL: Duration = Duration::from_secs(1);
+    const START_POLLS: u32 = 10;
+
+    const PIPE: &str = r"\\.\pipe\HomeVPN";
+    /// 서비스가 동시에 받는 연결이 다 찼을 때의 오류 번호(ERROR_PIPE_BUSY). 규격대로 쉬었다 다시 연다.
+    const PIPE_BUSY: i32 = 231;
+    const BUSY_RETRY: Duration = Duration::from_millis(200);
+    const QUERY_BUSY_WAIT: Duration = Duration::from_secs(2);
+    const COMMAND_BUSY_WAIT: Duration = Duration::from_secs(6);
+    /// 규격이 제안한 기다리는 시간. 서비스의 제한(조회 10초, 연결의 답 45초)보다 조금 길다.
+    const QUERY_WAIT: Duration = Duration::from_secs(12);
+    const CONNECT_WAIT: Duration = Duration::from_secs(50);
+    /// 응답은 보통 1KB 안팎이다. 이보다 길면 서비스가 아닌 것으로 보고 읽기를 그만둔다.
+    const READ_LIMIT: u64 = 64 * 1024;
+
+    enum Lost {
+        /// 요청을 다 쓰지 못했다. 서비스는 명령을 받지 않았다.
+        Unsent,
+        /// 요청은 나갔는데 응답 줄을 받지 못했다.
+        Unanswered,
+    }
+
+    /// 디버그 빌드에서 가짜 파이프에 붙일 때의 이름(tools/fake-pipe.mjs). 릴리스 빌드에는 이 길이 없다.
+    #[cfg(feature = "dev-pipe")]
+    pub fn dev_pipe() -> Option<String> {
+        std::env::var("HOMEVPN_DEV_PIPE")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(|name| format!(r"\\.\pipe\{name}"))
+    }
+
+    fn pipe_name() -> String {
+        #[cfg(feature = "dev-pipe")]
+        if let Some(name) = dev_pipe() {
+            return name;
+        }
+        PIPE.into()
+    }
+
+    fn last_error() -> u32 {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .map_or(0, |code| code as u32)
+    }
+
+    /// 서비스를 상태 읽기 권한으로(시작할 때만 시작 권한을 더해) 열어 쓴다. 그보다 넓은 권한은 청하지 않는다.
+    /// 열지 못하면 Windows 오류 번호를 준다.
+    fn with_service<T>(more_access: u32, run: impl FnOnce(SC_HANDLE) -> T) -> Result<T, u32> {
+        let name: Vec<u16> = SERVICE.encode_utf16().chain([0]).collect();
+        // SAFETY: 이름은 0으로 끝나고 호출 동안 살아 있다. 받은 핸들은 이 함수 안에서 닫는다.
+        unsafe {
+            let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+            if manager.is_null() {
+                return Err(last_error());
+            }
+            let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS | more_access);
+            let result = if service.is_null() {
+                Err(last_error())
+            } else {
+                let result = run(service);
+                CloseServiceHandle(service);
+                Ok(result)
+            };
+            CloseServiceHandle(manager);
+            result
+        }
+    }
+
+    fn query_service(service: SC_HANDLE) -> Option<SERVICE_STATUS_PROCESS> {
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0;
+        // SAFETY: 버퍼는 이 구조체 하나이고 크기를 그대로 준다.
+        let read = unsafe {
+            QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut status).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        (read != 0).then_some(status)
+    }
+
+    /// 파이프를 만든 프로세스가 서비스 관리자가 아는 HomeVPN 서비스의 프로세스인지.
+    /// 같은 이름의 파이프를 다른 프로그램이 먼저 만들어 두고 서비스인 척하는 것을 거른다.
+    fn served_by_service(opened: &File) -> bool {
+        let mut server = 0;
+        // SAFETY: 핸들은 opened가 살아 있는 동안 유효하다.
+        let known = unsafe { GetNamedPipeServerProcessId(opened.as_raw_handle(), &mut server) };
+        let service = with_service(0, query_service).ok().flatten();
+        known != 0
+            && server != 0
+            && service.is_some_and(|service| {
+                service.dwCurrentState == SERVICE_RUNNING && service.dwProcessId == server
+            })
+    }
+
+    fn exchange(request: String, busy_wait: Duration, wait: Duration) -> Result<String, Lost> {
+        let started = Instant::now();
+        #[cfg(feature = "dev-pipe")]
+        let verify = dev_pipe().is_none();
+        #[cfg(not(feature = "dev-pipe"))]
+        let verify = true;
+        let opened = loop {
+            // 서비스가 이 프로세스의 권한을 빌려 쓰지 못하게 연다(SECURITY_ANONYMOUS).
+            let opening = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(0)
+                .open(pipe_name());
+            match opening {
+                // 요청을 쓰기 전에 본다. 어긋난 동안에는 아무것도 보내지 않는다.
+                Ok(opened) if verify && !served_by_service(&opened) => {
+                    if started.elapsed() >= SERVER_WAIT {
+                        return Err(Lost::Unsent);
+                    }
+                    drop(opened);
+                    sleep(SERVER_RETRY);
+                }
+                Ok(opened) => break Arc::new(opened),
+                Err(error)
+                    if error.raw_os_error() == Some(PIPE_BUSY) && started.elapsed() < busy_wait =>
+                {
+                    sleep(BUSY_RETRY);
+                }
+                Err(_) => return Err(Lost::Unsent),
+            }
+        };
+        let (sender, receiver) = channel();
+        let used = opened.clone();
+        std::thread::spawn(move || {
+            let mut used: &File = &used;
+            let answer = match used.write_all(format!("{request}\n").as_bytes()) {
+                Err(_) => Err(Lost::Unsent),
+                Ok(()) => {
+                    let mut line = String::new();
+                    let read = BufReader::new(used.take(READ_LIMIT)).read_line(&mut line);
+                    match read {
+                        Ok(_) if line.ends_with('\n') => Ok(line),
+                        _ => Err(Lost::Unanswered),
+                    }
+                }
+            };
+            let _ = sender.send(answer);
+        });
+        receiver.recv_timeout(wait).unwrap_or_else(|_| {
+            // 기다리기를 그만둔다. 읽는 스레드가 서비스의 자리 하나를 쥔 채 남지 않게 읽기를 끊는다.
+            // SAFETY: 핸들은 opened가 살아 있는 동안 유효하다.
+            unsafe { CancelIoEx(opened.as_raw_handle(), null_mut()) };
+            Err(Lost::Unanswered)
+        })
+    }
+
+    fn query(request: String) -> Result<String, Unreachable> {
+        exchange(request, QUERY_BUSY_WAIT, QUERY_WAIT).map_err(|_| Unreachable)
+    }
+
+    fn command(request: String, wait: Duration) -> Result<(), Refused> {
+        match exchange(request, COMMAND_BUSY_WAIT, wait) {
+            Ok(line) => pipe::read_command(&line),
+            Err(Lost::Unsent) => Err(Refused::Unreachable),
+            Err(Lost::Unanswered) => Err(Refused::Unknown),
+        }
+    }
 
     pub fn status() -> Result<Reply, Unreachable> {
-        Err(Unreachable)
+        pipe::read_status(&query(pipe::status_request())?)
     }
+
     pub fn exits() -> Result<Exits, Unreachable> {
-        Err(Unreachable)
+        pipe::read_exits(&query(pipe::exits_request())?)
     }
-    pub fn connect(_exit: &str) -> Result<(), Refused> {
-        Err(Refused::Unreachable)
+
+    pub fn connect(exit: &str) -> Result<(), Refused> {
+        command(pipe::connect_request(exit), CONNECT_WAIT)
     }
+
     /// seen은 화면이 본 상태다. 서비스는 지금 상태가 그것과 다르면 해제하지 않는다.
-    /// None은 꺼짐인데 차단이 남은 때의 해제다.
-    pub fn disconnect(_seen: Option<ActiveState>) -> Result<(), Refused> {
-        Err(Refused::Unreachable)
+    /// None은 꺼짐인데 차단이 남은 때의 해제다. wait를 넘기면 답을 기다리기를 그만둔다(해제는 서비스에서 계속된다).
+    pub fn disconnect(seen: Option<ActiveState>, wait: Duration) -> Result<(), Refused> {
+        command(pipe::disconnect_request(seen), wait)
     }
+
     pub fn health() -> Health {
-        Health::NotInstalled
+        match with_service(0, query_service) {
+            Err(ERROR_SERVICE_DOES_NOT_EXIST) => Health::NotInstalled,
+            Ok(Some(status)) if status.dwCurrentState == SERVICE_STOPPED => Health::Stopped,
+            // 상태를 읽지 못했으면 멈췄다고 단정하지 않는다("서비스 시작"을 권하지 않는다).
+            _ => Health::Running,
+        }
     }
+
+    /// 실패했을 때 얻을 수 있는 것은 Windows의 오류 번호와 그 문장뿐이다. 서비스는 이유를 따로 남기지 않는다.
     pub fn start() -> Result<(), Refused> {
-        Err(Refused::Unreachable)
+        let asked = with_service(SERVICE_START, |service| {
+            // SAFETY: 핸들은 with_service가 닫기 전까지 유효하다. 넘기는 인자는 없다.
+            if unsafe { StartServiceW(service, 0, null()) } == 0 {
+                Err(last_error())
+            } else {
+                Ok(())
+            }
+        });
+        match asked {
+            Ok(Ok(()) | Err(ERROR_SERVICE_ALREADY_RUNNING)) => {}
+            Ok(Err(code)) | Err(code) => {
+                let sentence = std::io::Error::from_raw_os_error(code as i32).to_string();
+                return Err(Refused::Failed(sentence));
+            }
+        }
+        // 서비스는 파이프를 만든 뒤에 실행 중을 알린다.
+        for _ in 0..START_POLLS {
+            sleep(START_POLL);
+            let running = with_service(0, query_service)
+                .ok()
+                .flatten()
+                .is_some_and(|status| status.dwCurrentState == SERVICE_RUNNING);
+            if running {
+                return Ok(());
+            }
+        }
+        // 요청은 받아들여졌는데 아직 실행 중이 아니다.
+        Err(Refused::Unknown)
     }
 }
+#[cfg(all(not(feature = "fake"), feature = "dev-pipe"))]
+pub use piped::dev_pipe;
 #[cfg(not(feature = "fake"))]
-pub use pending_pipe::{connect, disconnect, exits, health, start, status};
+pub use piped::{connect, disconnect, exits, health, start, status};

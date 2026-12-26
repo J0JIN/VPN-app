@@ -3,15 +3,16 @@
 #[cfg(all(feature = "fake", not(debug_assertions)))]
 compile_error!("가짜 서비스(fake)는 릴리스 빌드에 넣지 않는다");
 
+// 가짜 파이프에 붙는 길(파이프 이름 바꾸기)도 릴리스 빌드에는 없다.
+#[cfg(all(feature = "dev-pipe", not(debug_assertions)))]
+compile_error!("개발용 파이프(dev-pipe)는 릴리스 빌드에 넣지 않는다");
+
 #[cfg(feature = "fake")]
 mod fake;
 mod memory;
-// 전송(파이프를 열고 제한 시간을 재는 일)이 들어오기 전에는 시험만 이 모듈을 쓴다. 전송을 넣으면 이 줄을 지운다.
-#[cfg(test)]
+#[cfg(any(test, not(feature = "fake")))]
 mod pipe;
 mod registry;
-// 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
-#[cfg_attr(not(feature = "fake"), allow(dead_code))]
 mod service;
 mod shell;
 mod view;
@@ -33,6 +34,8 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(45초)에 맞췄다.
+const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 50;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
@@ -286,7 +289,12 @@ impl Worker {
             Refused::Unknown => {
                 // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
                 // 조회한 상태가 누른 때와 다르면 기억은 이미 지워졌고 그 화면이 스스로 말한다(명세 15.12절).
-                let same = self.memory.busy.take().is_some() && !self.memory.starting;
+                let pressed = self.memory.busy.take().is_some();
+                let same = match sent {
+                    // 시작을 청한 서비스가 아직 닿지 않는다(판정이 바뀌는 것은 상태가 바뀐 것이 아니다).
+                    Sent::Start => matches!(&self.observed, Some(Observed::Unreachable(_))),
+                    Sent::Connect | Sent::Disconnect => pressed && !self.memory.starting,
+                };
                 if same {
                     // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
                     self.memory.told.own_release = false;
@@ -543,7 +551,11 @@ impl Worker {
             _ => return,
         };
         self.memory.pressed_disconnect(current, now());
-        self.send(Sent::Disconnect, move || service::disconnect(seen));
+        // 연결을 시작하는 중에 누른 취소는 그 시작이 끝난 뒤에야 해제가 시작된다. 화면이 "끝나지 않음"으로
+        // 넘어간 뒤에도 얼마간 답을 기다린다.
+        let wait =
+            Duration::from_secs(view::late_seconds(&self.memory) + RELEASE_ANSWER_MARGIN_SECONDS);
+        self.send(Sent::Disconnect, move || service::disconnect(seen, wait));
     }
 }
 
@@ -606,6 +618,13 @@ fn main() {
             // "Windows 시작 시 실행"으로 뜬 때에는 창 없이 트레이에만 있는다.
             if !std::env::args().any(|argument| argument == "--hidden") {
                 shell::show(app.app_handle());
+            }
+            // 진짜 서비스에 붙은 줄 착각하지 않게 창에 드러낸다.
+            #[cfg(all(not(feature = "fake"), feature = "dev-pipe"))]
+            if let (Some(name), Some(window)) =
+                (service::dev_pipe(), app.get_webview_window("main"))
+            {
+                let _ = window.set_title(&format!("HomeVPN [개발] {name}"));
             }
             let worker = Worker {
                 app: app.app_handle().clone(),

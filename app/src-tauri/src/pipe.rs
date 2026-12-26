@@ -165,8 +165,9 @@ pub fn read_exits(line: &str) -> Result<Exits, Unreachable> {
 }
 
 /// `connect`와 `disconnect`의 응답. 모르는 kind는 그 밖의 실패로 다룬다.
+/// 읽을 수 없는 줄은 답을 받지 못한 것이다(명령은 이미 나갔다).
 pub fn read_command(line: &str) -> Result<(), Refused> {
-    let answer = object(line).ok_or(Refused::Unreachable)?;
+    let answer = object(line).ok_or(Refused::Unknown)?;
     if answer["ok"] == json!(true) {
         return Ok(());
     }
@@ -357,8 +358,7 @@ mod tests {
                 Err(Refused::Failed("문장".into()))
             );
         }
-        // 응답 없이 끊겼거나 깨진 줄은 닿지 못한 것이다.
-        assert_eq!(read_command(""), Err(Refused::Unreachable));
-        assert_eq!(read_command(r#"{"ok": tr"#), Err(Refused::Unreachable));
+        assert_eq!(read_command(""), Err(Refused::Unknown));
+        assert_eq!(read_command(r#"{"ok": tr"#), Err(Refused::Unknown));
     }
 }

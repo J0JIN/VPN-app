@@ -1165,10 +1165,16 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             "지금은 할 수 없습니다".into(),
             "서비스가 다른 일을 하는 중입니다. 잠시 뒤 다시 해 보세요.".to_string(),
         ),
-        FailureKind::Start => (
-            "서비스를 시작하지 못했습니다".into(),
-            "PC를 다시 시작하세요.".to_string(),
-        ),
+        FailureKind::Start => match failure.lost {
+            Some(Lost::Unanswered) => (
+                "서비스가 아직 시작되지 않았습니다".into(),
+                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 \"서비스 시작\"을 다시 누르세요. 그래도 켜지지 않으면 PC를 다시 시작하세요.".to_string(),
+            ),
+            _ => (
+                "서비스를 시작하지 못했습니다".into(),
+                "PC를 다시 시작하세요.".to_string(),
+            ),
+        },
     };
     Notice {
         title: Some(title),
@@ -2440,6 +2446,12 @@ mod tests {
             text(FailureKind::Release, None, &blocked).0,
             "해제하지 못했습니다"
         );
+        let stopped = Observed::Unreachable(Reach::Stopped);
+        let (title, _) = text(FailureKind::Start, None, &stopped);
+        assert_eq!(title, "서비스를 시작하지 못했습니다");
+        let (title, body) = text(FailureKind::Start, unanswered, &stopped);
+        assert_eq!(title, "서비스가 아직 시작되지 않았습니다");
+        assert!(body.starts_with("시작을 요청했지만 서비스가 아직 실행 중이 아닙니다."));
         let (title, body) = text(FailureKind::Reconnect, None, &Observed::Off);
         assert_eq!(title, "다시 연결하지 못했습니다");
         assert!(body.contains("지금은 VPN 없이 나갑니다"));
