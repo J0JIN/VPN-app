@@ -241,6 +241,7 @@ $deleted = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
 $state = (Get-PipeStatus).status
 Check '7 일부만 남음: 상태가 있으면 보호되지 않음으로 알림' ($deleted -eq 0 -and $state.state -eq 'BLOCKED' -and -not $state.killswitch_active) "삭제 $deleted, $($state.state)/$($state.killswitch_active)"
 Remove-Item "$Data\state\state.json"
+Start-Sleep 1   # 서비스는 0.5초 안에 다시 물으면 앞의 답을 준다
 $state = (Get-PipeStatus).status
 Check '7 일부만 남음: 꺼짐이어도 풀 것이 있음을 알림' ($state.state -eq 'DISCONNECTED' -and $state.killswitch_active) "$($state.state)/$($state.killswitch_active)"
 $answer = Invoke-Agent user (Disconnect-Text DISCONNECTED)

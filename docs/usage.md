@@ -218,10 +218,15 @@ homevpn: seoul: CONNECTED
 
 | 단계 | 바깥으로 허용 |
 |---|---|
-| 후보 수집, 후보 교환 | 제어 서버 TCP, STUN 서버 UDP |
-| 연결성 검사 | 위에 더해 Home Agent가 알린 후보 주소로 가는 UDP(`relay`면 없음), 중계 서버 UDP(`direct`면 없음) |
+| 후보 수집, 후보 교환 | 제어 서버 TCP, STUN 서버 UDP, 중계 서버 UDP(`direct`면 없음) |
+| 연결성 검사 | 위에 더해 Home Agent가 알린 후보 주소(중계 후보 제외)의 **모든 포트**로 가는 UDP(`relay`면 없음), 중계 서버 UDP(`direct`면 없음) |
 | 연결 뒤 | 제어 서버 TCP, 선택된 상대 주소:포트(중계면 중계 서버)로 가는 UDP. 나머지는 모두 터널로 |
+| 복구 중(`RECOVERING`) | 후보 수집부터 다시 거치며 그 단계의 허용과 같다 |
 | 실패, Ctrl+C, 연결 프로세스가 죽은 뒤, 폐기 뒤 | 없음(차단표 유지, 터널로도 흐르지 않음) |
+
+- 연결하고 복구하는 동안 **이 기기의 실제 공인 주소가 집 쪽과 제어·STUN·중계 서버에 보인다.** 터널 밖에서 서로를 찾아야 하기 때문이다. `--path relay`로 연결하면 집 쪽에는 알리지 않는다(코드로 확인). 연결된 뒤에도 제어 서버와 상대(중계면 중계 서버)는 이 주소를 안다.
+- Windows에서는 어느 단계에서나, 차단만 남은 때에도 주소를 유지하는 데 필요한 DHCP와 IPv6 이웃 탐색(NDP)이 같은 링크 안으로 나간다.
+- 위의 허용을 Linux는 소켓의 표시로, Windows는 실행 파일(`homevpn.exe`)로 가른다.
 
 실험망에서 연결 시도 중 바깥으로 나간 패킷은 제어 서버, STUN, Home Agent 후보뿐이었다(137개 중 허용 밖 0개). 연결 프로세스를 SIGKILL한 뒤와 폐기 뒤에는 바깥 패킷이 0개였다.
 
@@ -265,7 +270,7 @@ CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인�
 | `path` | 실제 경로. 클라우드 출구는 `direct`, 집 출구는 `direct` 또는 `relay` |
 | `endpoint` | 게이트웨이 주소. 저장된 연결이 아니라 **현재 설정**에서 읽는다. 연결 중 설정을 바꾸면 실제와 다를 수 있다 |
 | `state` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `RECOVERING`(집 출구, Linux), `BLOCKED` |
-| `killswitch_active` | 앱의 nft 차단표가 지금 실제로 있는지 |
+| `killswitch_active` | 앱의 차단표가 지금 온전히 있는지. Windows에서 `DISCONNECTED`일 때는 앱의 차단 필터가 하나라도 남아 있는지(`true`면 `disconnect`로 지운다) |
 | `last_checked` | 마지막 확인 시각(UTC, ISO 8601) |
 | `error` | 마지막 오류. 차단표가 없으면 상태와 관계없이 "보호되지 않음" 문구 |
 | `rtt_ms`, `jitter_ms`, `loss_percent` | 아직 측정하지 않는다. 항상 `null` |
@@ -602,7 +607,7 @@ sudo python3 /opt/homevpn-control/revoke_device.py <기기 이름>
 실제 호스트에서 검증하지 않은 것과 아직 없는 것이다. 자세한 목록은 [m1-results.md](m1-results.md)의 "실제 호스트 적용 전에 남은 일"과 [m2-control-results.md](m2-control-results.md)의 "실서버 배포 전에 남은 일"에 있다.
 
 - Linux 클라이언트는 실제 노트북에서 실행하지 않았다. 실서버 검증의 Linux 클라이언트는 집 PC의 격리 네임스페이스였고, 바깥 캡처는 slirp4netns의 `tap0`에서 했다(호스트 바깥의 실제 패킷은 아니다). 실제 회선의 경로 MTU가 1500보다 작은 경우는 시험하지 않았다.
-- 차단표가 DHCP 갱신(UDP 67/68)과 IPv6 RA/ND도 막는다. 연결이 길어지면 주소 임대가 끝나 바깥 연결이 끊길 수 있다.
+- Linux: 차단표가 DHCP 갱신(UDP 67/68)과 IPv6 RA/ND도 막는다. 연결이 길어지면 주소 임대가 끝나 바깥 연결이 끊길 수 있다.
 - `/etc/resolv.conf`가 심볼릭 링크(systemd-resolved)면 연결을 거부한다. NetworkManager가 연결 중에 `resolv.conf`를 다시 쓰면 DNS가 실패한다(누수는 아님).
 - Linux: 재부팅 뒤 자동 정리가 없다. 재부팅하면 `homevpn disconnect`를 직접 부른다.
 - 동시 실행 잠금이 없다. `connect`와 `disconnect`를 동시에 부르지 않는다.
