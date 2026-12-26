@@ -9,7 +9,8 @@
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 두 번 눌러 처음대로 돌려놓고, 창을 닫아 숨기고,
 //                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
-//                                                            <exe> --forget, 앱 데이터 폴더의 closed-once 파일, 알림 센터
+//                                                            <exe> --forget(켜 둔 시작 시 실행도 지운다), 앱 데이터 폴더의
+//                                                            closed-once 파일, 알림 센터
 // real이 아니면 실제 알림은 띄우지 않고(HOMEVPN_QUIET_TOASTS) 보낸 알림의 기록만 끝에 찍는다. 창을 닫지 않는다.
 // 의존성은 없다(Node 22의 fetch와 WebSocket). 포트 9333을 쓴다. 가짜 서비스의 명령은 src-tauri/src/fake.rs의 머리 주석에 있다.
 import { execSync, spawn } from 'node:child_process';

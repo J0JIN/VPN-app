@@ -114,9 +114,9 @@ pub fn set_autostart(on: bool) -> bool {
     let Ok(path) = std::env::current_exe() else {
         return false;
     };
-    write_string(RUN_KEY, RUN_NAME, &run_command(&path));
+    let written = write_string(RUN_KEY, RUN_NAME, &run_command(&path));
     let registered = autostart();
-    if !registered {
+    if written && !registered {
         // 읽어서 확인하지 못한 값(너무 긴 경로)을 남기면 스위치로도 --forget으로도 지울 수 없다.
         delete_value(RUN_KEY, RUN_NAME);
     }

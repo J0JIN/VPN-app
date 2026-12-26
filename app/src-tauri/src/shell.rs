@@ -19,6 +19,7 @@ const BUILD_MARK: &str = if cfg!(debug_assertions) {
     ""
 };
 /// 알림을 보내는 앱의 ID와 Windows가 보일 이름. 개발 빌드는 설치된 앱과 섞이지 않게 따로 둔다.
+/// ID는 시작 시 실행의 값 이름으로도 쓴다(registry.rs). 바꾸면 옛 이름의 등록이 남는다.
 pub const APP_ID: &str = if cfg!(debug_assertions) {
     "HomeVPN.Dev"
 } else {
