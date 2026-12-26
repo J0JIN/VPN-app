@@ -1357,7 +1357,8 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
         let lasted = memory
             .unreachable_since
             .is_some_and(|(since, _)| now.saturating_sub(since) >= UNKNOWN_TOAST_SECONDS);
-        if !lasted || memory.told.unknown {
+        // 화면과 트레이가 아직 "확인하는 중"이면 기다린다. 알림이 화면보다 먼저 나가지 않게 한다.
+        if !lasted || reach == Reach::Checking || memory.told.unknown {
             return None;
         }
         memory.told.unknown = true;
@@ -2834,6 +2835,21 @@ mod tests {
             toasts(&mut memory, &steps),
             ["HomeVPN의 상태를 확인할 수 없습니다"]
         );
+        // 서비스가 떠 있는데 답이 없을 때는 화면의 판정(응답 없음)이 난 뒤에 알린다.
+        let mut waiting = self::memory();
+        waiting.unreachable_since = Some((NOW, crate::service::Health::Running));
+        let steps = [
+            (
+                &Observed::Unreachable(Reach::Checking),
+                NOW + UNKNOWN_TOAST_SECONDS,
+            ),
+            (
+                &Observed::Unreachable(Reach::Hung),
+                NOW + UNKNOWN_TOAST_SECONDS + 1,
+            ),
+        ];
+        assert!(toast(steps[0].0, &mut waiting, false, steps[0].1).is_none());
+        assert!(toast(steps[1].0, &mut waiting, false, steps[1].1).is_some());
         let missing = Observed::Unreachable(Reach::NotInstalled);
         memory.told.unknown = false;
         let text = toast(&missing, &mut memory, false, NOW + 61).unwrap().text;
