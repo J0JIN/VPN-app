@@ -34,8 +34,9 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
-/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(55초)보다 조금 길다.
-const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 60;
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(60초)보다 길다.
+/// 연결의 답을 기다리는 시간과 같게 둔다(같은 시작을 기다린다).
+const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 75;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {

@@ -67,8 +67,8 @@ const CONNECTING_BLOCKS: bool = true;
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
 const LATE_MARGIN_SECONDS: u64 = 15;
 /// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
-/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(55초)보다 길게 둔다.
-const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 65;
+/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(60초)보다 10초 길게 둔다.
+const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 70;
 /// Windows 방화벽 알림 안내 둘. 서비스로 연결할 때 그 알림이 뜨는지 확인되지 않았다. 뜨지 않으면 끈다.
 const SHOW_FIREWALL_NOTES: bool = true;
 /// 취소·해제를 누르면 서비스가 알리기 전에도 곧바로 "하는 중"을 보일지(누른 뒤 "보호 중", "막힘"을 말하지 않게).
