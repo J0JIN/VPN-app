@@ -36,7 +36,7 @@ function Invoke-Page([string]$Expression) {
 }
 
 $state = @'
-(() => { const text = s => document.querySelector(s)?.textContent ?? ''; return text('h1') + ' | ' + text('.net') + ' | ' + [...document.querySelectorAll('button.btn')].map(b => b.textContent + (b.getAttribute('aria-disabled') ? '(막힘)' : '') + (b.getAttribute('aria-busy') ? '(진행)' : '')).join(', ') + (document.querySelector('[role=dialog]') ? ' | 확인 창: ' + text('[role=dialog] h2, [role=dialog] b').slice(0, 30) + ' / ' + text('[role=dialog] p').slice(0, 40) : '') + (document.querySelector('[role=alert]') ? ' | 실패 상자: ' + (() => { const box = document.querySelector('[role=alert]').cloneNode(true); box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent; })() : ''); })()
+(() => { const text = s => document.querySelector(s)?.textContent ?? ''; return text('h1') + ' | ' + text('.net') + ' | ' + [...document.querySelectorAll('button.btn')].map(b => b.textContent + (b.getAttribute('aria-disabled') ? '(막힘)' : '') + (b.getAttribute('aria-busy') ? '(진행)' : '')).join(', ') + (document.querySelector('[role=dialog]') ? ' | 확인 창: ' + text('[role=dialog] h2, [role=dialog] b').slice(0, 30) + ' / ' + text('[role=dialog] p').slice(0, 40) : '') + (document.querySelector('[role=alert]') ? ' | 실패 상자: ' + (() => { const box = document.querySelector('[role=alert]').cloneNode(true); box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent; })() : '') + ' | 초점: ' + (document.activeElement === document.body ? '없음' : document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.slice(0, 20) ?? ''); })()
 '@
 
 function Write-Line([string]$Text) { "$(Get-Date -Format 'HH:mm:ss.fff')  $Text" }
