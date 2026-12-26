@@ -18,8 +18,14 @@ const BUILD_MARK: &str = if cfg!(debug_assertions) {
 } else {
     ""
 };
-const APP_ID: &str = if cfg!(debug_assertions) {
+/// 알림을 보내는 앱의 ID와 Windows가 보일 이름. 개발 빌드는 설치된 앱과 섞이지 않게 따로 둔다.
+pub const APP_ID: &str = if cfg!(debug_assertions) {
     "HomeVPN.Dev"
+} else {
+    "HomeVPN"
+};
+pub const APP_NAME: &str = if cfg!(debug_assertions) {
+    "HomeVPN (개발 빌드)"
 } else {
     "HomeVPN"
 };
@@ -168,8 +174,15 @@ fn choose(app: &AppHandle, action: &Action) {
 }
 
 /// 가짜 서비스의 `tray <항목의 글>` 명령. 실제 메뉴를 누른 것과 같은 길을 탄다.
+/// `tray (창 닫기)`는 창의 닫기 단추를 누른 것과 같은 길을 탄다.
 #[cfg(feature = "fake")]
 pub fn press(app: &AppHandle, label: &str) {
+    if label == "(창 닫기)" {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.close();
+        }
+        return;
+    }
     let shown = app.state::<Shell>().shown.lock().unwrap().0.clone();
     let chosen = items(&shown).find(|item| item.label == label);
     if let Some(action) = chosen {

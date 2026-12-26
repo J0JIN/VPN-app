@@ -6,6 +6,7 @@ compile_error!("가짜 서비스(fake)는 릴리스 빌드에 넣지 않는다")
 #[cfg(feature = "fake")]
 mod fake;
 mod memory;
+mod registry;
 // 파이프 연결이 들어오기 전에는 가짜 없는 빌드가 응답의 타입을 만들지 않는다. 연결을 넣으면 이 줄을 지운다.
 #[cfg_attr(not(feature = "fake"), allow(dead_code))]
 mod service;
@@ -129,8 +130,7 @@ impl Worker {
         let now = now();
         let made = view::view(observed, &self.memory, now);
         // 창이 숨어 있어도 트레이는 따라간다. 알림보다 먼저 바꾼다.
-        // ponytail: 어두운 작업 표시줄용 아이콘만 쓴다. 밝기를 읽는 것(레지스트리)은 의존성 승인 뒤에 넣는다.
-        shell::update(&self.app, &made.tray, false);
+        shell::update(&self.app, &made.tray, registry::light_taskbar());
         {
             let mut latest = self.latest.lock().unwrap();
             if always || *latest != made {
@@ -147,6 +147,8 @@ impl Worker {
     fn poll(&mut self) {
         let now = now();
         let next = self.ask(now, false);
+        // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다.
+        self.memory.autostart = registry::autostart();
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);
@@ -260,6 +262,13 @@ impl Worker {
     }
 
     fn act(&mut self, name: &str, argument: Option<String>) {
+        // 서비스와 무관하다. 명령의 답을 기다리는 중에도 되고, 실패 상자와 예약한 연결을 건드리지 않는다.
+        if name == "toggleAutostart" {
+            let changed = registry::set_autostart(!registry::autostart());
+            self.memory.autostart_failed = !changed;
+            self.memory.autostart = registry::autostart();
+            return;
+        }
         // ponytail: 명령의 답을 기다리는 동안 누른 것은 버린다. 실제 서비스에서는 연결의 답이 늦으면
         // 그동안 해제가 먹지 않는다. 파이프를 넣을 때 고친다. 그때까지는 버려진 해제를 상자로 알린다.
         if self.in_flight {
@@ -408,6 +417,12 @@ fn screen(shell: State<shell::Shell>, main: bool) {
 }
 
 fn main() {
+    // 제거 프로그램이 부른다. 이 앱이 사용자 레지스트리에 쓴 것(시작 시 실행, 알림의 앱 이름)을 지우고 끝난다.
+    if std::env::args().any(|argument| argument == "--forget") {
+        registry::forget(shell::APP_ID);
+        return;
+    }
+    registry::register_app_id(shell::APP_ID, shell::APP_NAME);
     let (messages, received) = channel();
     // 첫 답을 받기 전의 모습.
     let waiting = view::view(

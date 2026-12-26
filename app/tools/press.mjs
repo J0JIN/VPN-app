@@ -7,9 +7,12 @@
 //   cd src-tauri && cargo build --features fake
 //   node ../tools/press.mjs <homevpn-app.exe의 경로>          창의 버튼과 트레이 항목
 //   node ../tools/press.mjs <homevpn-app.exe의 경로> hidden   창 없이 띄워 알림 기록을 본다
-// 실제 알림은 띄우지 않고(HOMEVPN_QUIET_TOASTS) 보낸 알림의 기록만 끝에 찍는다. 창을 닫지 않는다.
+//   node ../tools/press.mjs <homevpn-app.exe의 경로> real     이 PC에 손댄다: 시작 시 실행을 켰다 끄고, 창을 닫아 숨기고,
+//                                                            실제 알림 넷을 띄우고, 한 번 더 실행해 본다. 끝난 뒤 지우는 것은
+//                                                            <exe> --forget, 앱 데이터 폴더의 closed-once 파일, 알림 센터
+// real이 아니면 실제 알림은 띄우지 않고(HOMEVPN_QUIET_TOASTS) 보낸 알림의 기록만 끝에 찍는다. 창을 닫지 않는다.
 // 의존성은 없다(Node 22의 fetch와 WebSocket). 포트 9333을 쓴다. 가짜 서비스의 명령은 src-tauri/src/fake.rs의 머리 주석에 있다.
-import { spawn } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const [exe, mode] = process.argv.slice(2);
@@ -18,7 +21,7 @@ const toastLog = join(process.env.TEMP, 'homevpn-toasts.log');
 rmSync(toastLog, { force: true });
 let exited = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, HOMEVPN_QUIET_TOASTS: '1', WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
+const app = spawn(exe, mode === 'hidden' ? ['--hidden'] : [], { env: { ...process.env, ...(mode === 'real' ? {} : { HOMEVPN_QUIET_TOASTS: '1' }), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'ignore' });
 app.on('exit', () => { exited = true; });
 let pages;
 for (let tries = 0; tries < 30 && !pages?.length; tries++) {
@@ -49,6 +52,30 @@ try {
     fake(['state lost']); await watch(6);
     fake(['state off', 'service stopped']); await watch(14);
     fake(['service ok', 'tray HomeVPN 열기']); await watch(4);
+    throw 'done';
+  }
+  if (mode === 'real') {
+    const shell = command => { try { return execSync(command, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return '없음'; } };
+    const runValue = () => console.log('  Run 값: ' + shell('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v HomeVPN').split('\n').pop().trim());
+    const windowShown = () => console.log('  창 핸들(창이 숨으면 다른 값이 된다): ' + shell(`powershell -NoProfile -Command "(Get-Process -Id ${app.pid}).MainWindowHandle"`));
+    const toggle = async () => { await click('Windows 시작 시 실행'); await sleep(1500); console.log('  스위치: ' + await evaluate(`document.querySelector('.switch')?.getAttribute('aria-checked') + ' / ' + (document.querySelector('.setrow .failed')?.textContent ?? '실패 줄 없음')`)); runValue(); };
+    await watch(2);
+    console.log('  앱 ID: ' + shell('reg query HKCU\\Software\\Classes\\AppUserModelId\\HomeVPN.Dev').replace(/\s+/g, ' '));
+    await click('설정'); await sleep(500);
+    runValue(); await toggle(); await toggle(); await toggle();
+    await click('뒤로'); await watch(1);
+    windowShown();
+    fake(['tray (창 닫기)']); await sleep(4000); windowShown();
+    fake(['state connected']); await sleep(7000);
+    fake(['state blocked']); await sleep(9000);
+    fake(['next direct', 'state connected']); await sleep(9000);
+    fake(['rules off']); await sleep(9000);
+    // 두 번째 실행: 첫 창을 앞으로 가져오고 스스로 끝나야 한다.
+    const second = spawn(exe, [], { stdio: 'ignore' });
+    const code = await new Promise(resolve => second.on('exit', resolve));
+    await sleep(1500);
+    console.log(`\n두 번째 실행의 종료 코드: ${code}`); windowShown();
+    console.log('  같은 이름의 프로세스: ' + shell('tasklist /FI "IMAGENAME eq homevpn-app.exe" /NH').split('\n').length);
     throw 'done';
   }
   await watch(2);
@@ -85,6 +112,8 @@ try {
   if (stop !== 'done') throw stop;
 } finally {
   app.kill(); socket.close();
+  // 앱은 켜질 때 알림에 보일 이름을 사용자 레지스트리에 적는다. 이 PC에 손대지 않는 방식에서는 도로 지운다.
+  if (mode !== 'real') execSync(`"${exe}" --forget`);
   // 디버그 빌드가 남긴 알림 기록(시각, 종류, 제목). 실제 알림은 HOMEVPN_QUIET_TOASTS로 띄우지 않았다.
   console.log('\n알림 기록:\n' + (existsSync(toastLog) ? readFileSync(toastLog, 'utf8') : '(없음)'));
 }

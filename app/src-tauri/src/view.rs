@@ -133,13 +133,23 @@ pub struct Row {
     pub label: String,
     pub value: String,
     pub muted: bool,
+    pub toggle: Option<Toggle>,
+}
+
+/// 설정의 켜고 끄는 스위치.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Toggle {
+    pub act: &'static str,
+    pub on: bool,
+    /// 바꾸지 못했을 때 그 줄 아래에 두는 한 줄.
+    pub failed: Option<&'static str>,
 }
 
 fn row(label: &str, value: impl Into<String>) -> Row {
     Row {
         label: label.into(),
         value: value.into(),
-        muted: false,
+        ..Row::default()
     }
 }
 
@@ -562,7 +572,7 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     view.sheets = sheets(&screen, memory, can_pick);
     view.tray = tray(&screen, exit.as_ref(), exit_name, memory, &view, now);
     view.detail = detail(&screen, exit.as_ref(), now);
-    view.settings = settings();
+    view.settings = settings(memory);
     view.labels = Labels {
         settings: "설정",
         detail: "연결 상세",
@@ -1734,11 +1744,25 @@ fn detail(screen: &Screen, exit: Option<&Words>, now: u64) -> Detail {
     }
 }
 
-fn settings() -> Vec<Section> {
+fn settings(memory: &Memory) -> Vec<Section> {
+    let autostart = Row {
+        toggle: Some(Toggle {
+            act: "toggleAutostart",
+            on: memory.autostart,
+            failed: memory.autostart_failed.then_some("등록하지 못했습니다"),
+        }),
+        ..row(
+            "Windows 시작 시 실행",
+            "트레이에서 조용히 시작합니다. 연결은 직접 눌러야 시작됩니다.",
+        )
+    };
     vec![
         Section {
             title: "일반".into(),
-            rows: vec![row("색", "Windows의 밝게/어둡게 설정을 따릅니다.")],
+            rows: vec![
+                autostart,
+                row("색", "Windows의 밝게/어둡게 설정을 따릅니다."),
+            ],
             caption: None,
         },
         Section {

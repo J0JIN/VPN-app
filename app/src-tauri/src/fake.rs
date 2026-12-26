@@ -14,6 +14,7 @@
 //!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
 //!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
+//!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 
 use std::sync::Mutex;

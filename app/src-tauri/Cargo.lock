@@ -1349,6 +1349,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tauri-winrt-notification",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -89,6 +89,10 @@ pub struct Memory {
     pub starting: bool,
     pub told: Told,
     pub firewall_note: bool,
+    /// Windows 시작 시 실행에 등록돼 있다(레지스트리에서 읽은 값).
+    pub autostart: bool,
+    /// 방금 누른 스위치가 바란 대로 바뀌지 않았다.
+    pub autostart_failed: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.

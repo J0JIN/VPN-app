@@ -4,7 +4,8 @@
 interface Span { text: string; bold: boolean }
 interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
 interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
-interface Row { label: string; value: string; muted: boolean }
+interface Toggle { act: string; on: boolean; failed: string | null }
+interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null }
 interface Card { icon: string; name: string; description: string; action: Action }
 interface Sheet { label: string; title: string; text: Span[]; actions: Action[] }
 interface RouteNode { icon: string; label: string; note: string; exit: boolean; via: boolean }
@@ -244,7 +245,14 @@ function sections(list: Section[], settings: boolean): Node[] {
   return list.flatMap(section => [
     element('h3', {}, section.title),
     ...(settings
-      ? section.rows.map(row => element('div', { class: 'setrow' }, element('div', {}, element('b', {}, row.label), element('small', {}, row.value))))
+      ? section.rows.map(row =>
+          element(
+            'div',
+            { class: 'setrow' },
+            element('div', {}, element('b', {}, row.label), element('small', {}, row.value), row.toggle?.failed ? element('small', { class: 'failed', role: 'alert' }, row.toggle.failed) : null),
+            row.toggle ? element('button', { class: 'switch', role: 'switch', 'aria-checked': String(row.toggle.on), 'aria-label': row.label, [ACT]: row.toggle.act }, element('i')) : null,
+          ),
+        )
       : [table(section.rows)]),
     section.caption && element('p', { class: 'cap' }, section.caption),
   ]).filter((node): node is HTMLElement => node !== null && node !== '');
