@@ -45,17 +45,17 @@ function Write-Line([string]$Text) { "$(Get-Date -Format 'HH:mm:ss.fff')  $Text"
 function Invoke-Press {
     $label = $Press | ConvertTo-Json
     $found = Invoke-Page "(() => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === $label); if (!b) return 'not found'; if (b.getAttribute('aria-disabled')) return 'disabled'; b.click(); return 'clicked'; })()"
-    # -WaitForButton이면 눌릴 때까지 말없이 되풀이한다.
-    if ($found -eq 'clicked' -or -not $WaitForButton) { Write-Line ">> 누름 `"$Press`": $found" }
-    $found -ne 'clicked' -and $WaitForButton
+    # -WaitForButton이면 눌릴 때까지 말없이 되풀이한다. 찍는 줄이 반환값에 섞이지 않게 되풀이 여부는 변수로 넘긴다.
+    $script:pressing = $found -ne 'clicked' -and $WaitForButton
+    if (-not $script:pressing) { Write-Line ">> 누름 `"$Press`": $found" }
 }
 
 $pressing = [bool]$Press
-if ($pressing) { $pressing = Invoke-Press }
+if ($pressing) { Invoke-Press }
 $last = $null
 $end = (Get-Date).AddSeconds($Seconds)
 while ((Get-Date) -lt $end) {
-    if ($pressing) { $pressing = Invoke-Press }
+    if ($pressing) { Invoke-Press }
     $now = Invoke-Page $state
     if ($now -ne $last) { Write-Line $now }
     $last = $now
