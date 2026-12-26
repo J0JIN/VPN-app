@@ -150,7 +150,7 @@ impl Worker {
         // 다른 곳(작업 관리자의 시작 프로그램, 제거)에서 바뀐 것도 따라간다. 바뀌었으면 실패 줄은 옛말이다.
         let autostart = registry::autostart();
         if autostart != self.memory.autostart {
-            self.memory.autostart_failed = false;
+            self.memory.autostart_failed = None;
         }
         self.memory.autostart = autostart;
         self.memory.observe(self.observed.as_ref(), &next, now);
@@ -268,8 +268,9 @@ impl Worker {
     fn act(&mut self, name: &str, argument: Option<String>) {
         // 서비스와 무관하다. 명령의 답을 기다리는 중에도 되고, 실패 상자와 예약한 연결을 건드리지 않는다.
         if name == "toggleAutostart" {
-            let changed = registry::set_autostart(!registry::autostart());
-            self.memory.autostart_failed = !changed;
+            let wanted = !registry::autostart();
+            let changed = registry::set_autostart(wanted);
+            self.memory.autostart_failed = (!changed).then_some(wanted);
             self.memory.autostart = registry::autostart();
             return;
         }

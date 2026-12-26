@@ -1739,7 +1739,13 @@ fn settings(memory: &Memory) -> Vec<Section> {
         toggle: Some(Toggle {
             act: "toggleAutostart",
             on: memory.autostart,
-            failed: memory.autostart_failed.then_some("등록하지 못했습니다"),
+            failed: memory.autostart_failed.map(|wanted| {
+                if wanted {
+                    "등록하지 못했습니다"
+                } else {
+                    "끄지 못했습니다. Windows를 시작하면 계속 실행됩니다."
+                }
+            }),
         }),
         ..row(
             "Windows 시작 시 실행",
