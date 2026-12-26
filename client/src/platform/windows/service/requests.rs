@@ -59,6 +59,8 @@ pub enum Request {
 pub enum Kind {
     /// 설정 파일이 없다.
     NoConfig,
+    /// 설정 파일이 있지만 읽거나 해석하지 못했다.
+    BadConfig,
     /// 다른 연결이나 해제를 처리하고 있다.
     Busy,
     /// 화면이 본 상태가 아니라 해제하지 않았다.
@@ -135,9 +137,13 @@ pub fn plan_connect(
     }
 }
 
-pub fn check_disconnect(observed: &Observed, seen: State) -> Result<(), Failure> {
+/// 해제해도 되는지. 상태를 알 수 있으면 반드시 대조하고 true, 설정이나 상태를 읽지 못했으면(None) 대조 없이 false.
+pub fn check_disconnect(observed: Option<&Observed>, seen: State) -> Result<bool, Failure> {
+    let Some(observed) = observed else {
+        return Ok(false);
+    };
     if observed.state == seen {
-        return Ok(());
+        return Ok(true);
     }
     Err(Failure::new(
         Kind::StateChanged,
@@ -265,8 +271,12 @@ mod tests {
     #[test]
     fn disconnect_needs_the_state_the_user_saw() {
         let connecting = observed(State::Connecting, Some("home"), true);
-        assert_eq!(check_disconnect(&connecting, State::Connecting), Ok(()));
-        let failure = check_disconnect(&connecting, State::Blocked).unwrap_err();
+        assert_eq!(
+            check_disconnect(Some(&connecting), State::Connecting),
+            Ok(true)
+        );
+        assert_eq!(check_disconnect(None, State::Connecting), Ok(false));
+        let failure = check_disconnect(Some(&connecting), State::Blocked).unwrap_err();
         assert_eq!(serde_json::to_value(failure.kind).unwrap(), "state_changed");
     }
 

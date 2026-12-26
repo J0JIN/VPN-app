@@ -573,6 +573,9 @@ fn main() -> ExitCode {
             ["service", "uninstall"] => service::uninstall(),
             #[cfg(windows)]
             ["service", "run", sid] => service::run(sid),
+            // 서비스가 자식으로 부른다. 설정과 상태 파일을 쓰지 않고 연결과 차단만 푼다.
+            #[cfg(windows)]
+            ["service", "release"] => service::release_without_files(),
             _ => Err(USAGE.into()),
         }
     };

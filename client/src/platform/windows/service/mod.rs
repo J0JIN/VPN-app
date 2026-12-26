@@ -392,13 +392,14 @@ fn release() -> Result<(), String> {
         Ok(config) => crate::disconnect(&config).map(|_| ()),
         Err(error) => {
             crate::log(&format!("{error}. 차단만 풀고 상태 파일은 남김"));
-            release_without_files()
+            release_without_files().map(|_| ())
         }
     }
 }
 
 /// 설정을 읽지 못하거나 믿을 수 없어도 연결과 차단은 풀 수 있다. 파일은 건드리지 않는다.
-fn release_without_files() -> Result<(), String> {
+pub fn release_without_files() -> Result<ExitCode, String> {
     net::stop_holder(STATE_TIMEOUT)?;
-    net::remove_killswitch()
+    net::remove_killswitch()?;
+    Ok(ExitCode::SUCCESS)
 }

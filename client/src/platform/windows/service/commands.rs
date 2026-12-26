@@ -64,43 +64,45 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// 설정을 읽지 못하면 상태를 알 수 없다. 막혀 있는지와 연결 프로세스가 있는지는 설정 없이도 알 수 있어 함께 준다.
+fn failed(failure: &Failure) -> Value {
+    let mut response = json!({"error": failure.error, "kind": failure.kind});
+    if matches!(failure.kind, Some(Kind::NoConfig | Kind::BadConfig)) {
+        response["killswitch_active"] = net::killswitch_present().into();
+        response["connection_process"] = (!net::holder_missing()).into();
+    }
+    response
+}
+
 impl Commands {
     pub fn answer(&self, line: &[u8]) -> String {
-        let mut response = self
-            .handle(line)
-            .unwrap_or_else(|failure| json!({"error": failure.error, "kind": failure.kind}));
+        let mut response = self.handle(line).unwrap_or_else(|failure| failed(&failure));
         response["ok"] = response.get("error").is_none().into();
         response.to_string()
     }
 
     fn handle(&self, line: &[u8]) -> Result<Value, Failure> {
-        let request = requests::parse(line)?;
-        let path = crate::config_path();
-        if !Path::new(&path).exists() {
-            return Err(Failure::new(
-                Kind::NoConfig,
-                format!("설정 파일 {path} 없음"),
-            ));
-        }
-        match request {
-            Request::Status {} => Ok(self.status()?),
-            Request::Exits {} => Ok(exits()?),
+        match requests::parse(line)? {
+            Request::Status {} => self.status(),
+            Request::Exits {} => exits(),
             Request::Connect { exit } => self.connect(&exit),
             Request::Disconnect { seen } => self.disconnect(seen),
         }
     }
 
-    fn status(&self) -> Result<Value, String> {
+    fn status(&self) -> Result<Value, Failure> {
         let pending = || lock(&self.pending).clone();
         if let Some(pending) = pending() {
             return Ok(json!({"pending": pending, "status": null}));
         }
+        load_config()?;
         let report = self.query();
         // 조회하는 동안 시작한 연결이나 해제의 중간 상태는 알리지 않는다.
         if let Some(pending) = pending() {
             return Ok(json!({"pending": pending, "status": null}));
         }
-        report.map(|(_, status)| json!({"pending": null, "status": status}))
+        let (_, status) = report?;
+        Ok(json!({"pending": null, "status": status}))
     }
 
     fn query(&self) -> Report {
@@ -143,6 +145,7 @@ impl Commands {
             .changing
             .try_lock()
             .map_err(|_| Failure::new(Kind::Busy, "다른 연결이나 해제를 처리하는 중"))?;
+        load_config()?;
         let config = super::trusted_config()?;
         if !config.exits.contains_key(exit) && !config.homes.contains_key(exit) {
             return Err("설정에 없는 출구".to_string().into());
@@ -202,13 +205,20 @@ impl Commands {
         }
         let _changing = lock(&self.changing);
         let _pending = Pending::set(&self.pending, json!({"command": "disconnect"}));
-        let config = crate::load_config()?;
         let mut last = lock(&self.last);
         *last = None;
-        let (observed, _) = self.observe()?;
-        requests::check_disconnect(&observed, seen)?;
+        // 설정이 없거나 깨져도 막힌 사람이 풀 수 있어야 한다. 상태 파일이 어디 있는지 몰라 남긴다.
+        let Ok(config) = load_config() else {
+            let seen_checked = requests::check_disconnect(None, seen)?;
+            release()?;
+            return Ok(json!({"seen_checked": seen_checked}));
+        };
+        // 조회가 실패하면 화면이 본 상태와 맞는지 알 수 없다. 그래도 해제는 한다.
+        let observed = self.observe().ok();
+        let observed = observed.as_ref().map(|(observed, _)| observed);
+        let seen_checked = requests::check_disconnect(observed, seen)?;
         if let Err(error) = super::check_files() {
-            super::release_without_files()?;
+            release()?;
             return Err(format!("연결과 차단은 풀었지만 상태 파일은 남김: {error}").into());
         }
         let log = log_path(&config, "disconnect");
@@ -218,8 +228,28 @@ impl Commands {
         if !status.success() {
             return Err(last_line(&log).into());
         }
-        Ok(json!({}))
+        Ok(json!({"seen_checked": seen_checked}))
     }
+}
+
+fn load_config() -> Result<Config, Failure> {
+    let path = crate::config_path();
+    if !Path::new(&path).exists() {
+        let error = format!("설정 파일 {path} 없음");
+        return Err(Failure::new(Kind::NoConfig, error));
+    }
+    crate::load_config().map_err(|error| Failure::new(Kind::BadConfig, error))
+}
+
+/// 설정과 상태 파일을 읽거나 쓰지 않고 연결과 차단만 푼다. 소유권은 프로세스가 끝나야 놓이므로 서비스 안에서 하지 않는다.
+fn release() -> Result<(), String> {
+    let output = command(&["service", "release"])?
+        .output()
+        .map_err(|error| format!("해제 프로세스 실행 실패: {error}"))?;
+    if !output.status.success() {
+        return Err(reason(&output.stderr));
+    }
+    Ok(())
 }
 
 /// BLOCKED로 보고된 연결이 스스로 복구를 시작할 수 있는지. 집 출구가 연결된 채 응답만 없을 때다(상태 파일은 CONNECTED).
@@ -235,8 +265,8 @@ fn recovers_by_itself() -> Result<bool, String> {
 }
 
 /// 이름과 종류, 연결 제한 시간만 준다. 주소와 키는 넘기지 않는다.
-fn exits() -> Result<Value, String> {
-    let config = crate::load_config()?;
+fn exits() -> Result<Value, Failure> {
+    let config = load_config()?;
     let list = |names: Vec<&String>, kind: &str| -> Vec<Value> {
         names
             .into_iter()
@@ -461,6 +491,17 @@ mod tests {
         assert_eq!(again.unwrap_err().kind, Some(Kind::Busy));
         drop(pending);
         assert!(lock(&commands.pending).is_none());
+    }
+
+    #[test]
+    fn unreadable_config_still_tells_whether_traffic_is_blocked() {
+        for kind in [Kind::NoConfig, Kind::BadConfig] {
+            let response = failed(&Failure::new(kind, "이유"));
+            assert!(response["killswitch_active"].is_boolean());
+            assert!(response["connection_process"].is_boolean());
+        }
+        let busy = failed(&Failure::new(Kind::Busy, "이유"));
+        assert!(busy.get("killswitch_active").is_none());
     }
 
     #[test]
