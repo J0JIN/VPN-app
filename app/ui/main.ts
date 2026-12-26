@@ -4,7 +4,8 @@
 interface Span { text: string; bold: boolean }
 interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
 interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
-interface Row { label: string; value: string; muted: boolean }
+interface Toggle { act: string; on: boolean; failed: string | null }
+interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null }
 interface Card { icon: string; name: string; description: string; action: Action }
 interface Sheet { label: string; title: string; text: Span[]; actions: Action[] }
 interface RouteNode { icon: string; label: string; note: string; exit: boolean; via: boolean }
@@ -30,7 +31,7 @@ interface View {
   actions: Action[];
   hint: string | null;
   busy: { act: string; argument: string | null; waiting: boolean } | null;
-  sheets: { pick: Sheet | null; release: Sheet | null; cancel: Sheet | null };
+  sheets: { pick: Sheet | null; release: Sheet | null; cancel: Sheet | null; quit: Sheet };
   detail: {
     route: { label: string; nodes: RouteNode[]; links: { kind: string; mark: string }[] } | null;
     route_note: string | null;
@@ -100,7 +101,7 @@ function icon(name: string, size: number): Node {
 const app = document.getElementById('app')!;
 let view: View;
 let screen: 'main' | 'detail' | 'settings' = 'main';
-let sheet: 'pick' | 'release' | 'cancel' | null = null;
+let sheet: 'pick' | 'release' | 'cancel' | 'quit' | null = null;
 // 겹친 창을 연 버튼. 닫히면 초점을 그 버튼으로 되돌린다.
 let opener: [string, string] | null = null;
 
@@ -244,7 +245,14 @@ function sections(list: Section[], settings: boolean): Node[] {
   return list.flatMap(section => [
     element('h3', {}, section.title),
     ...(settings
-      ? section.rows.map(row => element('div', { class: 'setrow' }, element('div', {}, element('b', {}, row.label), element('small', {}, row.value))))
+      ? section.rows.map(row =>
+          element(
+            'div',
+            { class: 'setrow' },
+            element('div', {}, element('b', {}, row.label), element('small', {}, row.value), row.toggle?.failed ? element('small', { class: 'failed', role: 'alert' }, row.toggle.failed) : null),
+            row.toggle ? element('button', { class: 'switch', role: 'switch', 'aria-checked': String(row.toggle.on), 'aria-label': row.label, [ACT]: row.toggle.act }, element('i')) : null,
+          ),
+        )
       : [table(section.rows)]),
     section.caption && element('p', { class: 'cap' }, section.caption),
   ]).filter((node): node is HTMLElement => node !== null && node !== '');
@@ -353,12 +361,14 @@ function run(act: string, argument: string): void {
     case 'openPicker': sheet = 'pick'; break;
     case 'askRelease': sheet = 'release'; break;
     case 'askCancel': sheet = 'cancel'; break;
+    case 'askQuit': sheet = 'quit'; break;
     case 'closeSheet': sheet = null; break;
     default:
       local = false;
       sheet = null;
       command(act, argument === '' ? null : argument);
   }
+  if (screen !== from) void window.__TAURI__.core.invoke('screen', { main: screen === 'main' });
   // 실패 상자는 다음 조작에 사라진다. 화면 안에서 끝나는 조작도 알린다.
   if (local && view.failure) command('touch', null);
   if (!hadSheet && sheet !== null) opener = [act, argument];
@@ -378,7 +388,8 @@ let started = false;
 function update(next: View): void {
   started = true;
   // 서비스가 알린 상태가 바뀌면 열려 있던 확인 창을 닫는다. 바뀐 상태 위에서 옛 질문에 답하게 두지 않는다.
-  if (view && next.key !== view.key) {
+  // 끝내기 확인은 닫지 않고 본문만 바뀐다.
+  if (view && next.key !== view.key && sheet !== 'quit') {
     sheet = null;
     opener = null;
   }
@@ -410,6 +421,18 @@ document.addEventListener('keydown', event => {
 });
 
 await window.__TAURI__.event.listen<View>('view', event => update(event.payload));
+// 트레이나 알림에서 창을 열었다. 메인 화면으로 가서 그 확인 창을 띄운다("home"이면 메인 화면만).
+let asked: string | null = null;
+function ask(what: string): void {
+  if (screen !== 'main') run('home', '');
+  if (what !== 'home' && view.sheets[what === 'askQuit' ? 'quit' : 'release']) run(what, '');
+}
+await window.__TAURI__.event.listen<string>('ask', event => {
+  // 첫 값을 받기 전이면 받은 뒤에 연다.
+  if (started) ask(event.payload);
+  else asked = event.payload;
+});
 const first = await window.__TAURI__.core.invoke<View>('current');
 // 기다리는 사이에 더 새 값이 이벤트로 왔으면 그것을 둔다.
 if (!started) update(first);
+if (asked) ask(asked);

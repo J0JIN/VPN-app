@@ -47,6 +47,8 @@ pub enum Reply {
         killswitch_active: bool,
     },
     Active(Active),
+    /// 차단됨인데 출구가 없다(상태 파일이 깨진 경우). 서비스도 어느 출구였는지 모른다.
+    BlockedUnknown,
     /// 연결을 받았지만 차단이 걸렸는지 아직 확인하지 못했다(pending: connect). 짧다.
     Starting,
     /// 해제가 진행 중이다(pending: disconnect). 서비스는 상태 대신 이것만 준다.

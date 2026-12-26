@@ -52,6 +52,29 @@ pub struct Failure {
     pub unreached: bool,
 }
 
+/// 알림을 고르는 데 쓰는 기억(명세 15.7절).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// 확인 불가의 알림만 나갔다. 연결은 끊긴 적이 없을 수 있다.
+    UnknownOnly,
+    Other,
+}
+
+#[derive(Debug, Default)]
+pub struct Told {
+    /// 마지막으로 알려진 상태. 확인 불가는 여기에 들지 않는다(꺼짐 → 확인 불가 → 꺼짐은 바뀐 것이 아니다).
+    pub stage: Option<&'static str>,
+    /// 해제하는 중이 되기 전의 상태. 꺼짐이 됐을 때 무엇이 꺼졌는지 가른다.
+    pub before_leaving: Option<&'static str>,
+    /// 이어지는 확인 불가를 이미 알렸다.
+    pub unknown: bool,
+    pub recovering_at: Option<u64>,
+    /// 나쁜 소식의 알림이 실제로 나갔고 아직 풀리지 않았다. 이때의 연결됨만 알린다(명세 15.7절).
+    pub unresolved: Option<Unresolved>,
+    /// 이 앱이 보낸 해제·취소가 진행 중이다. 기다리던 대로 끝나면 알리지 않는다.
+    pub own_release: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Memory {
     pub exits: Vec<Exit>,
@@ -61,10 +84,15 @@ pub struct Memory {
     pub leaving: Option<Leaving>,
     pub failure: Option<Failure>,
     pub busy: Option<Busy>,
-    /// 서비스가 연결을 막 받았는데 진행 표시를 붙일 누른 버튼이 없다(다른 창이나 명령줄이 시작했거나,
-    /// 이 앱의 연결 명령에 답이 이미 왔다). 연결 버튼을 막고 기다린다.
-    pub starting_elsewhere: bool,
+    /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
+    /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
+    pub starting: bool,
+    pub told: Told,
     pub firewall_note: bool,
+    /// Windows 시작 시 실행에 등록돼 있다(레지스트리에서 읽은 값).
+    pub autostart: bool,
+    /// 방금 누른 스위치가 바란 대로 바뀌지 않았다. 값은 바라던 쪽(켜기면 참).
+    pub autostart_failed: Option<bool>,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
@@ -141,7 +169,7 @@ impl Memory {
                     since: now,
                 });
             }
-            Observed::OffBlocked(_) => {
+            Observed::OffBlocked(..) => {
                 self.firewall_note = false;
                 if !self.busy.as_ref().is_some_and(|busy| busy.release) {
                     self.leaving = None;
@@ -180,6 +208,7 @@ impl Memory {
             ),
             _ => (false, false),
         };
+        self.told.own_release = true;
         self.leaving = Some(Leaving {
             cancel,
             open,
