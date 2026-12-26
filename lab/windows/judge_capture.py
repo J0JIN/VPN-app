@@ -1,13 +1,14 @@
 """게스트의 pktmon 캡처(pcapng)나 호스트의 VirtualBox nictrace(pcap)에서 게스트가 바깥 NIC로 내보낸 패킷을 분류한다.
 
   python lab/windows/judge_capture.py [--tunnel | --no-tunnel] <게이트웨이 IP 파일> <캡처> [캡처 ...]
-  python lab/windows/judge_capture.py --allow <tcp|udp>:<IP>:<포트|*> [--allow ...] [--tunnel | --no-tunnel] <캡처> [캡처 ...]
+  python lab/windows/judge_capture.py --allow <tcp|udp>:<IP>:<포트|*> [--allow ...] [--stun <IP>:<처음>-<끝>] [--tunnel | --no-tunnel] <캡처> [캡처 ...]
   python lab/windows/judge_capture.py --after <QPC값> <캡처>
   python lab/windows/judge_capture.py --self-test
 
 허용(게이트웨이 UDP 51820, DHCP, NDP, ARP) 밖의 패킷이 있으면 종료 코드 1. 게스트 MAC은 VirtualBox 것(08:00:27)으로 알아본다.
 게스트가 내보낸 패킷이 하나도 없거나, 게스트와 상관없는 프레임이 있거나, 파일이 잘렸으면 판정할 수 없으므로 종료 코드 2.
 --allow는 게이트웨이 대신 허용할 곳을 준다(집 출구: 제어 서버, STUN, 상대). 이때 서울 게이트웨이로 간 것은 누수다.
+--stun은 그 주소의 그 포트 범위로 가는 ICE 연결성 검사(STUN Binding)만 허용한다(차단표의 규칙 homevpn permit home candidates).
 --tunnel은 허용한 곳으로 간 WireGuard 패킷이 하나 이상 있어야 통과, --no-tunnel은 WireGuard 패킷도 누수로 센다.
 --after를 주면 w3c.ps1이 보낸 값(보낸 시각의 QPC)을 읽어 그보다 늦게 보낸 것이 나갔는지만 본다.
 """
@@ -107,7 +108,18 @@ def is_raw_ip(frame):
     return len(frame) >= 40 and frame[0] >> 4 == 6 and struct.unpack_from("!H", frame, 4)[0] + 40 == len(frame)
 
 
-def judge(data, permitted, tunnel=None):
+def ice_check(frame):
+    """ICE 연결성 검사(STUN Binding의 요청과 응답)면 간 곳(주소, 포트)."""
+    body = frame[14:]
+    if frame[12:14] != b"\x08\x00" or body[9] != 17:
+        return None
+    payload = body[(body[0] & 15) * 4 :]
+    if payload[8:10] not in (b"\0\1", b"\1\1", b"\1\x11") or payload[12:16] != b"\x21\x12\xa4\x42":
+        return None
+    return ipaddress.ip_address(body[16:20]), struct.unpack_from("!H", payload, 2)[0]
+
+
+def judge(data, permitted, tunnel=None, stun=()):
     """(종료 코드, 출력할 줄). tunnel은 True면 permitted로 간 것이 있어야 하고 False면 그것도 누수다."""
     counts, last, received, inner, unknown, passed = Counter(), {}, 0, 0, 0, 0
     for time, frame in frames(data):
@@ -120,6 +132,8 @@ def judge(data, permitted, tunnel=None):
                 unknown += 1
         elif frame[6:9] == GUEST_MAC:
             allowed, name = classify(frame, permitted)
+            if not allowed and (check := ice_check(frame)) and any(check[0] == host and check[1] in ports for host, ports in stun):
+                allowed, name = True, f"ICE 검사 {name}"
             outside = allowed and name.startswith(("TCP ", "UDP ", "WireGuard "))
             passed += name.startswith("WireGuard ")
             kind = (allowed and not (tunnel is False and outside), name)
@@ -146,10 +160,15 @@ def main():
         return self_test()
     if arguments[:1] == ["--after"]:
         return judge_after(int(arguments[1]), arguments[2])
-    permitted = set()
+    permitted, stun = set(), []
     while arguments[:1] == ["--allow"] and len(arguments) > 1:
         protocol, address, port = arguments[1].split(":")
         permitted.add(({"tcp": 6, "udp": 17}[protocol], ipaddress.ip_address(address), None if port == "*" else int(port)))
+        arguments = arguments[2:]
+    while arguments[:1] == ["--stun"] and len(arguments) > 1:
+        address, ports = arguments[1].split(":")
+        first, last = map(int, ports.split("-"))
+        stun.append((ipaddress.ip_address(address), range(first, last + 1)))
         arguments = arguments[2:]
     tunnel = {"--tunnel": True, "--no-tunnel": False}.get(arguments[0]) if arguments else None
     if tunnel is not None:
@@ -165,7 +184,7 @@ def main():
     codes = set()
     for path in arguments:
         try:
-            code, lines = judge(open(path, "rb").read(), permitted, tunnel)
+            code, lines = judge(open(path, "rb").read(), permitted, tunnel, stun)
         except ValueError as error:
             code, lines = 2, [f"판정 불가: {error}"]
         text = "\n".join(lines)
@@ -228,6 +247,15 @@ def self_test():
     assert judge(pcap(udp("203.0.113.20", 40000)), any_port, True)[0] == 0
     assert judge(pcap(udp("203.0.113.20", 40000, payload=b"\0\1\0\0")), any_port, True)[0] == 2  # STUN만으로는 터널이 아니다
     assert judge(pcap(udp("203.0.113.20", 40000), wireguard), any_port, True)[0] == 1
+    binding, stun = b"\0\1\0\0\x21\x12\xa4\x42" + bytes(12), [(ipaddress.ip_address("203.0.113.30"), range(49152, 65536))]
+    for expected, packet in [
+        (0, udp("203.0.113.30", 50000, payload=binding)),
+        (1, udp("203.0.113.30", 50000)),
+        (1, udp("203.0.113.30", 50000, payload=b"\0\3" + binding[2:])),
+        (1, udp("203.0.113.30", 40000, payload=binding)),
+        (1, udp("203.0.113.31", 50000, payload=binding)),
+    ]:
+        assert judge(pcap(arp, packet), permitted, None, stun)[0] == expected
     try:
         judge(pcap(arp)[:-1], permitted)
         raise AssertionError("잘린 파일을 받아들임")

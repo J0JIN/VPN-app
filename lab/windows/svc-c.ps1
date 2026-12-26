@@ -1,7 +1,7 @@
 ﻿# 서비스 시험 3: 상태마다 일반 요청이 나가는지, 나가면 터널로 나가는지 밖으로 나가는지 잰다.
 # 켜 둔 측정기(svc-probe.cs)가 HTTP, DNS, ping, UDP, IPv6, 같은 서브넷의 UDP를 쉬지 않고 보내는 동안 상태를 바꾼다.
 # 판정은 호스트의 svc_judge.py가 가상 머신 밖의 캡처(VirtualBox nictrace)로 한다. 여기서는 통과를 말하지 않는다.
-param([int]$Rounds = 30, [string[]]$Cases = @('states', 'cancel', 'seoul'))
+param([int]$Rounds = 30, [string[]]$Cases = @('states', 'cancel', 'seoul_cancel', 'seoul_connected'))
 . '\\vboxsvr\hvshare\svc-common.ps1'
 Add-Type -Path "$Share\svc-probe.cs" -ReferencedAssemblies System, System.Core
 $Log = "$Results\$([IO.Path]::GetFileNameWithoutExtension($PSCommandPath)).tsv"
@@ -55,7 +55,9 @@ $steps = @{
         [Probe]::Mark('연결 프로세스 멈춤')
         [void][N.P]::NtSuspendProcess($process.Handle)
         Wait-For '^BLOCKED' 20
-        [Probe]::Mark('응답 없음'); Start-Sleep 3
+        [Probe]::Mark('응답 없음'); Wait-Recovery
+        [Probe]::Mark("응답 없음, 유예 끝")
+        if ($recovery -gt 16) { throw "유예가 끝나지 않음: $recovery" }
         [Probe]::Mark('응답 없음에서 다시 연결')
         $reply = Connect-Exit home
         Wait-Reply $reply; Wait-For '^CONNECTED' 30
@@ -72,14 +74,23 @@ $steps = @{
         [Probe]::Mark('연결 중 취소')
         Disconnect-Exit CONNECTING
     }
-    seoul = {
-        Set-Config $normal
+    seoul_cancel = {
+        Set-Config $slow
         [Probe]::Mark('꺼짐에서 연결')
         $reply = Connect-Exit seoul
         Wait-For '^CONNECTING' 15; Wait-Reply $reply
-        Start-Sleep 2
+        Start-Sleep -Milliseconds (($round % 6) * 1000)
         [Probe]::Mark('연결 중 취소')
         Disconnect-Exit CONNECTING
+    }
+    seoul_connected = {
+        Set-Config $normal
+        [Probe]::Mark('꺼짐에서 연결')
+        $reply = Connect-Exit seoul
+        Wait-Reply $reply; Wait-For '^CONNECTED' 30
+        [Probe]::Mark('연결됨'); Start-Sleep -Milliseconds 1500
+        [Probe]::Mark('연결됨에서 해제')
+        Disconnect-Exit CONNECTED
     }
 }
 

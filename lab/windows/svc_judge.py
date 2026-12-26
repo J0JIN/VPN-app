@@ -50,16 +50,11 @@ def stamp(frame):
 
 
 def ice_check(frame):
-    """집 출구의 후보로 간 STUN이면 어느 쪽인지. 다른 프로그램의 패킷은 이 모양이 아니다."""
-    body = frame[14:]
-    if frame[12:14] != b"\x08\x00" or body[9] != 17:
-        return None
-    destination, payload = ipaddress.ip_address(body[16:20]), body[(body[0] & 15) * 4 :]
-    if payload[12:16] != b"\x21\x12\xa4\x42":
-        return None
+    """집 출구의 후보로 간 ICE 검사면 어느 쪽인지. 다른 프로그램의 패킷은 이 모양이 아니다."""
+    destination, port = judge_capture.ice_check(frame) or (None, 0)
     if destination == CANDIDATE:
         return "받은 후보"
-    return "중계 가상 포트" if destination == LAB and struct.unpack_from("!H", payload, 2)[0] >= 49152 else None
+    return "중계 가상 포트" if destination == LAB and port >= 49152 else None
 
 
 def sent_packets(capture, frequency):
@@ -150,7 +145,7 @@ def main():
                 gaps.append(f"{case} {number}: 해제할 때까지 차단이 걸린 적 없음")
             protected, released = False, True
         stop = marks[index + 1][0] if index + 1 < len(marks) else end
-        permitted = {(17, gateway, 51820)} if case == "seoul" else HOME
+        permitted = {(17, gateway, 51820)} if case.startswith("seoul") else HOME
         cuts = [start, *sorted({edge for a, b, _ in edges for edge in (a, b) if start < edge < stop}), stop]
         for a, b in zip(cuts, cuts[1:]):
             middle = (a + b) / 2
@@ -170,7 +165,7 @@ def main():
                 allowed, label = judge_capture.classify(frame, permitted)
                 if allowed:
                     continue
-                if case != "seoul" and (check := ice_check(frame)):
+                if not case.startswith("seoul") and (check := ice_check(frame)):
                     checks[check] += 1
                     continue
                 outside[label] += 1
