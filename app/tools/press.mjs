@@ -138,6 +138,10 @@ try {
     fake(['pending connect']); await watch(6);
     await click('보호 없이 인터넷 쓰기…'); await watch(1);
     await click('해제하고 쓰기'); await watch(5, 250);
+    // 연결의 시작이 10초 넘게 이어지면 꺼짐 화면에 늦은 취소 버튼이 나온다(명세 15.10절의 4).
+    fake(['state off']); await watch(6);
+    fake(['pending long']); await watch(17);
+    await click('연결 취소'); await watch(6, 500);
     throw 'done';
   }
   await watch(2);

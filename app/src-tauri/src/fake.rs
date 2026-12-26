@@ -12,7 +12,7 @@
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
 //!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
 //!   leave fast|never                       해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다)
-//!   pending connect|off                    다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안. 상태는 그대로 둔다)
+//!   pending connect|long|off               다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안, long은 30초. 상태는 그대로 둔다)
 //!   stale on|off                           해제의 답 직후 한 번은 해제 전의 상태를 준다(서비스가 앞의 답을 되풀이하는 것)
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
@@ -106,8 +106,13 @@ impl Fake {
                     .map(|label| label.trim().into())
             }
             "pending" => {
+                let seconds = match value {
+                    "connect" => Some(10),
+                    "long" => Some(30),
+                    _ => None,
+                };
                 self.starting_until =
-                    (value == "connect").then(|| Instant::now() + Duration::from_secs(10));
+                    seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
             }
             "state" => {
                 self.leaving_until = None;

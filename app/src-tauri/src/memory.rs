@@ -99,6 +99,8 @@ pub struct Memory {
     /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
+    /// 그것을 처음 본 때. 오래 이어지면 취소 버튼을 보인다.
+    pub starting_since: Option<u64>,
     pub told: Told,
     pub firewall_note: bool,
     /// Windows 시작 시 실행에 등록돼 있다(레지스트리에서 읽은 값).
@@ -142,7 +144,16 @@ impl Memory {
         }
         // 잠깐 닿지 않은 것은 상태가 바뀐 것이 아니다. 누른 때의 기억을 지우면 답 없는 명령을 알릴 수 없다(명세 15.12절).
         let unreachable = matches!(next, Observed::Unreachable(_));
-        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next) && !unreachable) {
+        // 연결을 시작하는 중에 누른 취소는 서비스가 시작을 마친 뒤에야 받는다. 그 사이의 변화(연결 중이 됨)로는
+        // "취소하는 중"을 거두지 않는다. 거두는 것은 해제가 시작됐거나 명령의 답이 온 때다.
+        let waiting_start = !matches!(next, Observed::Pending)
+            && self.busy.as_ref().is_some_and(|busy| busy.release)
+            && self
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| leaving.waited_start);
+        if matches!(&self.busy, Some(busy) if busy.pressed_on != key(next) && !unreachable && !waiting_start)
+        {
             self.busy = None;
         }
         match next {
@@ -205,7 +216,11 @@ impl Memory {
                 }
             }
             Observed::Off | Observed::NoConfig { .. } | Observed::Unreachable(_) => {
-                self.leaving = None;
+                // 잠깐 닿지 않은 동안에는 해제의 기억(busy)과 함께 남긴다. 한쪽만 남으면 "해제하는 중"이 틀린 띠로 그려진다.
+                let releasing = unreachable && self.busy.as_ref().is_some_and(|busy| busy.release);
+                if !waiting_start && !releasing {
+                    self.leaving = None;
+                }
                 self.firewall_note = false;
             }
         }

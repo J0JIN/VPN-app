@@ -310,7 +310,9 @@ impl Worker {
             Refused::Unknown => {
                 // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
                 // 조회한 상태가 누른 때와 다르면 기억은 이미 지워졌고 그 화면이 스스로 말한다(명세 15.12절).
-                let pressed = self.memory.busy.take().is_some();
+                // 다른 명령의 기억은 꺼내지 않는다.
+                let own = matches!(&self.memory.busy, Some(busy) if busy.release == (sent == Sent::Disconnect));
+                let pressed = own && self.memory.busy.take().is_some();
                 let same = match sent {
                     // 시작을 청한 서비스가 아직 닿지 않는다(판정이 바뀌는 것은 상태가 바뀐 것이 아니다).
                     Sent::Start => matches!(&self.observed, Some(Observed::Unreachable(_))),
@@ -384,6 +386,10 @@ impl Worker {
             Some(Err(_)) | None => {}
         }
         self.memory.starting = status == Ok(Reply::Starting);
+        self.memory.starting_since = match self.memory.starting_since {
+            _ if !self.memory.starting => None,
+            since => since.or(Some(now)),
+        };
         let unreachable = |memory: &mut Memory| {
             Observed::Unreachable(
                 health.map_or(Reach::Checking, |health| memory.reach(health, now)),

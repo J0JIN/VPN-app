@@ -73,6 +73,11 @@ const SHOW_FIREWALL_NOTES: bool = true;
 /// 끄면 연결 계열처럼 누른 버튼의 진행 표시만 한다. 정해지는 중이다(명세 15.4절).
 const RELEASE_SHOWS_LEAVING_AT_ONCE: bool = true;
 
+/// 서비스가 연결을 시작하는 중(pending: connect)이 이만큼 이어지면 취소 버튼을 보인다(명세 15.10절의 4).
+/// 평소의 몇 초 동안 떴다가 연결 중 화면의 같은 버튼으로 바뀌는 것을 피한다.
+const START_CANCEL_AFTER_SECONDS: u64 = 10;
+const START_CANCEL_HINT: &str = "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분쯤 걸립니다.";
+
 const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니다";
 const BLOCKED_BAND: &str = "인터넷 막힘 · 아래에서 풀 방법을 고르세요";
 const WAITING: &str = "서비스의 답을 기다리는 중…";
@@ -419,6 +424,12 @@ impl<'a> Screen<'a> {
             {
                 Screen::Leaving
             }
+            // 연결을 시작하는 중에 누른 늦은 취소.
+            Observed::Off | Observed::Unreachable(_)
+                if released && memory.starting && RELEASE_SHOWS_LEAVING_AT_ONCE =>
+            {
+                Screen::Leaving
+            }
             _ => Screen::raw(observed),
         }
     }
@@ -563,6 +574,7 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         });
     view.band_short = match screen {
         Screen::Unprotected(_) | Screen::Unconfigured(_, false) => "보호 없이 나갈 수 있음".into(),
+        Screen::Unknown(Reach::Checking) if memory.starting => "연결을 시작하는 중".into(),
         _ => view.band.split(" · ").next().unwrap_or_default().into(),
     };
     // 출구가 하나뿐이면 바꿀 곳이 없어 바꾸기를 두지 않는다.
@@ -590,8 +602,8 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
             action.disabled = true;
             waiting = true;
         }
-        // 막을 연결 버튼이 없는 화면의 안내는 덮지 않는다.
-        if waiting {
+        // 막을 연결 버튼이 없는 화면의 안내와 늦은 취소 버튼의 안내는 덮지 않는다.
+        if waiting && view.hint.as_deref() != Some(START_CANCEL_HINT) {
             view.hint = Some(WAITING.into());
         }
     }
@@ -640,6 +652,9 @@ fn main(
         " 다른 출구로 넘어가지 않습니다."
     };
     let exit_argument = exit_name.map(String::from);
+    let late_start = memory
+        .starting_since
+        .is_some_and(|since| now.saturating_sub(since) >= START_CANCEL_AFTER_SECONDS);
     let release = action("보호 없이 인터넷 쓰기…", "askRelease", "txt");
     match screen {
         Screen::NoConfig(unreadable) => View {
@@ -721,8 +736,10 @@ fn main(
             actions: match (blocked, no_config) {
                 (true, Some(_)) => vec![action("다시 확인", "recheck", ""), release],
                 (true, None) => vec![release],
+                (false, _) if late_start => vec![action("연결 취소", "disconnect", "txt")],
                 (false, _) => Vec::new(),
             },
+            hint: (!blocked && late_start).then(|| START_CANCEL_HINT.into()),
             todo: if let Some(title) = no_config {
                 Some(Notice {
                     title: Some(title.into()),
@@ -962,6 +979,13 @@ fn main(
             sub: vec![plain("HomeVPN 서비스의 응답을 기다리고 있습니다.")],
             band: "보호 여부 확인 중".into(),
             band_icon: "ask",
+            // 막힌 데서 시작한 연결일 수 있어 한 번 더 묻는다.
+            actions: if late_start {
+                vec![action("연결 취소…", "askCancel", "txt")]
+            } else {
+                Vec::new()
+            },
+            hint: late_start.then(|| START_CANCEL_HINT.into()),
             ..View::default()
         },
         Screen::Unknown(Reach::NotInstalled) => View {
@@ -1070,6 +1094,13 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
             "해제하는 중".into()
         },
         sub: vec![plain(match (slow, memory.connect_timeout_seconds) {
+            _ if memory
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| leaving.waited_start) =>
+            {
+                "서비스가 연결 시작을 마치는 대로 취소합니다.".into()
+            }
             (true, Some(seconds)) => {
                 format!("진행 중인 확인이 끝나야 취소됩니다. 최대 {seconds}초 걸립니다.")
             }
@@ -1262,7 +1293,12 @@ fn sheets(screen: &Screen, memory: &Memory, can_pick: bool) -> Sheets {
         }),
         _ => None,
     };
-    let cancel = (matches!(screen, Screen::Connecting(_)) && !from_off).then(|| Sheet {
+    let asks_cancel = match screen {
+        Screen::Connecting(_) => !from_off,
+        Screen::Unknown(Reach::Checking) => memory.starting,
+        _ => false,
+    };
+    let cancel = asks_cancel.then(|| Sheet {
         label: "연결 취소 확인".into(),
         title: "연결을 취소할까요?".into(),
         text: vec![plain("지금은 취소하면 차단도 함께 풀립니다. VPN 없이, 지금 쓰는 회선 그대로 인터넷에 나가게 됩니다.")],
@@ -1649,7 +1685,7 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
                 // 앱을 켰을 때 이미 해제하는 중이었다. 무엇이 꺼지는지 모르지만 꺼진 것은 알린다.
                 None if leaving(before) => off(),
                 // "해제 후 다시 연결"은 보호되지 않음에서 누른다. 연결이 버려져 꺼진 채 남은 것은 알린다(명세 15.12절).
-                _ if dropped => off(),
+                Some("unprotected" | "unconfigured-open") if dropped => off(),
                 _ => None,
             }
         }
@@ -2534,6 +2570,54 @@ mod tests {
             Some("서비스가 알린 내용: 해석 실패")
         );
         assert_eq!(view(&off, &told, NOW).todo.unwrap().detail, None);
+    }
+
+    #[test]
+    fn 연결_시작이_오래_이어지면_취소_버튼이_나온다() {
+        let starting = |seconds| Memory {
+            starting: true,
+            starting_since: Some(NOW - seconds),
+            ..memory()
+        };
+        let checking = Observed::Unreachable(Reach::Checking);
+        assert!(view(&Observed::Off, &starting(9), NOW).actions.is_empty());
+        assert!(view(&checking, &starting(9), NOW).actions.is_empty());
+
+        let off = view(&Observed::Off, &starting(10), NOW);
+        assert_eq!(off.actions[0].label, "연결 취소");
+        assert_eq!(off.actions[0].act, "disconnect");
+        assert!(!off.actions[0].disabled);
+        assert_eq!(off.hint.as_deref(), Some(START_CANCEL_HINT));
+        let unseen = view(&checking, &starting(10), NOW);
+        assert_eq!(unseen.actions[0].label, "연결 취소…");
+        assert_eq!(unseen.actions[0].act, "askCancel");
+        assert!(unseen.sheets.cancel.is_some());
+        assert_eq!(unseen.band_short, "연결을 시작하는 중");
+
+        // 누르면 서비스가 시작을 마칠 때까지 "취소하는 중"이다. 그 사이 연결 중이 보여도 거두지 않는다.
+        for seen in [Observed::Off, checking] {
+            let mut memory = starting(10);
+            memory.pressed_disconnect(&seen, NOW);
+            let made = view(&seen, &memory, NOW);
+            assert_eq!(made.title, "연결을 취소하는 중");
+            assert_eq!(
+                text(&made.sub),
+                "서비스가 연결 시작을 마치는 대로 취소합니다."
+            );
+            let connecting = Observed::Active(active("home", ActiveState::Connecting));
+            memory.starting = false;
+            memory.observe(Some(&seen), &connecting, NOW + 30);
+            assert_eq!(
+                view(&connecting, &memory, NOW + 30).title,
+                "연결을 취소하는 중"
+            );
+            // 한참 걸려도 해제가 시작된 때부터 센다.
+            memory.observe(Some(&connecting), &Observed::Pending, NOW + 50);
+            assert_eq!(
+                view(&Observed::Pending, &memory, NOW + 60).title,
+                "연결을 취소하는 중"
+            );
+        }
     }
 
     #[test]
