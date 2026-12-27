@@ -581,6 +581,9 @@ fn main() -> ExitCode {
             // 서비스가 자식으로 부른다. 설정과 상태 파일을 쓰지 않고 연결과 차단만 푼다.
             #[cfg(windows)]
             ["service", "release"] => service::release_without_files(),
+            // 서비스가 띄운다. 직접 실행하면 그 창과 함께 끝나 드라이버가 내려갈 수 있어 사용법에 적지 않는다.
+            #[cfg(windows)]
+            ["hold-driver"] => net::hold_driver(),
             _ => Err(USAGE.into()),
         }
     };

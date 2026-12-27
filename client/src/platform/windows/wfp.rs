@@ -391,7 +391,7 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
 }
 
 /// 터널 어댑터로 나가는 IPv4 허용. 놓으면 세션이 닫히며 지워진다.
-/// 이 필터가 있는 동안은 sublayer를 지울 수 없어, 다른 프로세스가 차단표를 통째로 지우지 못한다.
+/// 다른 프로세스가 차단표를 지우면 이 필터도 함께 지워진다(remove_all). 연결 프로세스를 먼저 끝내는 순서로만 막는다.
 pub struct TunnelPermit(#[allow(dead_code)] Engine);
 
 impl TunnelPermit {

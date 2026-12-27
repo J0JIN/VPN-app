@@ -22,7 +22,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
@@ -39,13 +39,18 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::{
     AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW, CreateEventW,
     CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenEventW, OpenPrivateNamespaceW, SetEvent,
-    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
 };
 
 /// 고정 GUID. 연결할 때마다 새 네트워크(프로필)로 잡히지 않게 한다.
 const ADAPTER_GUID: GUID = GUID::from_u128(0x189dd6bb_52a1_4bd9_b013_efa1e822bab4);
+/// 드라이버를 쥐는 어댑터. 옛 판이 띄운 프로세스가 쥐고 있을 수 있어 이름, GUID, 네임스페이스는 판이 바뀌어도 그대로 둔다. 사용자의 네트워크 연결 목록에 보일 수 있는 이름이다.
+const KEPT_ADAPTER: &str = "HomeVPN Keep";
+const KEPT_ADAPTER_GUID: GUID = GUID::from_u128(0x5c0e3f0a_6d7b_4c1e_9a52_3b8f1d2e7c64);
 /// 관리자 SID를 경계로 둔 private namespace. 일반 사용자는 이 이름을 먼저 만들거나 열 수 없다.
 const NAMESPACE: &str = "HomeVPN";
+const KEEP_NAMESPACE: &str = "HomeVPN-keep";
+const HELD_EVENT: &str = "HomeVPN-keep\\held";
 const DISCONNECT_EVENT: &str = "HomeVPN\\disconnect";
 /// SYSTEM과 관리자만 모든 권한. 기본 권한으로 두면 SYSTEM이 만든 것을 관리자가 끝내지 못한다.
 const ADMIN_ONLY: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -96,6 +101,7 @@ fn is_code(error: &std::io::Error, codes: &[u32]) -> bool {
 
 /// 관리자 그룹 SID를 넣은 경계로 네임스페이스를 만들거나 연다. 안쪽 Err는 그 호출의 오류다.
 fn with_boundary(
+    name: &str,
     call: impl FnOnce(*const std::ffi::c_void) -> HANDLE,
 ) -> Result<Result<HANDLE, std::io::Error>, String> {
     // SID의 최대 크기는 68바이트(SECURITY_MAX_SID_SIZE)이고 4바이트 정렬이 필요하다.
@@ -112,7 +118,7 @@ fn with_boundary(
         {
             return Err(os_error("CreateWellKnownSid", last_error()));
         }
-        let mut boundary = CreateBoundaryDescriptorW(wide(NAMESPACE).as_ptr(), 0);
+        let mut boundary = CreateBoundaryDescriptorW(wide(name).as_ptr(), 0);
         if boundary.is_null() {
             return Err(os_error("CreateBoundaryDescriptorW", last_error()));
         }
@@ -157,17 +163,23 @@ pub fn security_attributes(sddl: &str) -> Result<SECURITY_ATTRIBUTES, String> {
     })
 }
 
+/// 이 이름을 차지하면 true, 다른 프로세스가 가지고 있으면 false. 핸들은 프로세스가 끝날 때 닫힌다.
+fn create_namespace(name: &str, security: &SECURITY_ATTRIBUTES) -> Result<bool, String> {
+    let namespace = with_boundary(name, |boundary| unsafe {
+        CreatePrivateNamespaceW(security, boundary, wide(name).as_ptr())
+    })?;
+    match namespace {
+        Ok(_) => Ok(true),
+        Err(error) if is_code(&error, &[ERROR_ALREADY_EXISTS]) => Ok(false),
+        Err(error) => Err(os_error("CreatePrivateNamespaceW", error)),
+    }
+}
+
 /// 소유권을 얻으면 true, 다른 homevpn이 쥐고 있으면 false.
 fn claim() -> Result<bool, String> {
     let security = admin_only()?;
-    let namespace = with_boundary(|boundary| unsafe {
-        CreatePrivateNamespaceW(&security, boundary, wide(NAMESPACE).as_ptr())
-    })?;
-    // 핸들은 프로세스가 끝날 때 닫힌다.
-    match namespace {
-        Ok(_) => {}
-        Err(error) if is_code(&error, &[ERROR_ALREADY_EXISTS]) => return Ok(false),
-        Err(error) => return Err(os_error("CreatePrivateNamespaceW", error)),
+    if !create_namespace(NAMESPACE, &security)? {
+        return Ok(false);
     }
     let event = unsafe { CreateEventW(&security, 1, 0, wide(DISCONNECT_EVENT).as_ptr()) };
     if event.is_null() {
@@ -182,8 +194,12 @@ fn claim() -> Result<bool, String> {
 /// 소유한 프로세스가 있으면 그 네임스페이스를 연 채로 work를 부른다. 없으면 None.
 /// 바로 닫는다. 열어 두면 다음 명령이 이미 있는 것으로 볼 수 있다.
 fn with_holder<T>(work: impl FnOnce() -> T) -> Result<Option<T>, String> {
-    let namespace = with_boundary(|boundary| unsafe {
-        OpenPrivateNamespaceW(boundary, wide(NAMESPACE).as_ptr())
+    with_namespace(NAMESPACE, work)
+}
+
+fn with_namespace<T>(name: &str, work: impl FnOnce() -> T) -> Result<Option<T>, String> {
+    let namespace = with_boundary(name, |boundary| unsafe {
+        OpenPrivateNamespaceW(boundary, wide(name).as_ptr())
     })?;
     let namespace = match namespace {
         Ok(namespace) => namespace,
@@ -222,7 +238,7 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
 pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
     let mut permits = lock(&HOME_PERMITS);
     let current = permits.take();
-    // 터널이 떠 있으면(복구) 그 허용이 남아 있어 차단표를 다시 걸 수 없다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
+    // 터널이 떠 있으면(복구) 차단표를 다시 걸지 않는다. 다시 걸면 터널 허용까지 지워진다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
     if tunnel().is_some() {
         if !killswitch_present() {
             return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
@@ -239,7 +255,7 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     Ok(())
 }
 
-/// 바깥 허용이 없는 차단표를 다시 건다. 터널을 내린 뒤에만 된다.
+/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 지우므로 터널을 내린 뒤에만 부른다.
 pub fn restore_home_killswitch() -> Result<(), String> {
     wfp::apply(&rules::base_rules())
 }
@@ -299,6 +315,47 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
         adapter,
     });
     Ok(())
+}
+
+/// 마지막 어댑터가 사라져 드라이버(WireGuardNT 1.1)가 내려가는 순간 Windows가 멈출 수 있다. 쓰지 않는 어댑터 하나를
+/// Windows가 끝날 때까지 쥐어 내려가지 않게 한다. 서비스가 띄우고, 서비스가 멈추거나 지워져도 남는다.
+/// SYSTEM으로 늘 떠 있으므로 아무 입력도 받지 않는다. 주소와 키를 넣지 않고 올리지도 않는다.
+pub fn hold_driver() -> Result<ExitCode, String> {
+    let security = admin_only()?;
+    if !create_namespace(KEEP_NAMESPACE, &security)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    // 어댑터보다 먼저 만든다. 쥔 뒤에 실패해 끝나면 그때 드라이버가 내려간다.
+    let held = unsafe { CreateEventW(&security, 1, 0, wide(HELD_EVENT).as_ptr()) };
+    if held.is_null() {
+        return Err(os_error("CreateEventW", last_error()));
+    }
+    let _adapter = tunnel::Adapter::create(KEPT_ADAPTER, &KEPT_ADAPTER_GUID)?;
+    unsafe { SetEvent(held) };
+    loop {
+        std::thread::park();
+    }
+}
+
+/// 드라이버를 쥐는 프로세스가 있으면 이미 쥐었는지. 없으면 None.
+pub fn driver_holder() -> Result<Option<bool>, String> {
+    with_namespace(KEEP_NAMESPACE, || {
+        let event = unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, wide(HELD_EVENT).as_ptr()) };
+        if event.is_null() {
+            return false;
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    })
+}
+
+/// 쥐던 프로세스가 끝나고 남은 어댑터의 등록을 지운다. 그 프로세스가 있으면 건드리지 않고 false(지우면 드라이버가 내려간다).
+/// 이름을 차지한 채 지워, 막 뜨는 프로세스가 만든 어댑터를 지우는 일이 없다.
+pub fn forget_kept_adapter() -> Result<bool, String> {
+    if !create_namespace(KEEP_NAMESPACE, &admin_only()?)? {
+        return Ok(false);
+    }
+    tunnel::remove_leftover(&KEPT_ADAPTER_GUID).map(|()| true)
 }
 
 /// 피어를 지우고 다시 넣는다. 같은 피어라도 이전 핸드셰이크 기록이 사라져 새 핸드셰이크를 하게 된다(가상 머신에서 확인).

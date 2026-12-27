@@ -8,6 +8,7 @@ use crate::plan::State;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::File;
+use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE,
+    WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 /// 조회가 이보다 오래 걸리면 끝낸다(wireguard.dll 호출에는 시간 제한이 없다).
@@ -28,6 +29,8 @@ const STATUS_FRESH: Duration = Duration::from_millis(500);
 /// 연결 프로세스가 이 안에 상태를 쓰지 않으면 읽은 상태를 그대로 알린다.
 const START_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
+/// 드라이버를 쥐는 프로세스를 연결이 기다려 주는 시간.
+const KEEP_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Report = Result<(Observed, Value), Failure>;
 
@@ -172,6 +175,8 @@ impl Commands {
             let connecting = json!({"command": "connect", "exit": exit});
             (plan, Pending::set(&self.pending, connecting))
         };
+        // 응답 없는 연결을 끝내는 것도 드라이버를 내리므로 그보다 먼저 쥔다.
+        keep_driver_loaded(&config);
         // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다.
         // 여기서부터는 pending이 있어 새 조회 프로세스가 뜨지 않는다.
         if let ConnectPlan::Replace = plan {
@@ -249,6 +254,77 @@ impl Commands {
         }
         Ok(json!({"seen_checked": seen_checked}))
     }
+}
+
+/// 서비스가 다시 떴는데 연결이 남아 있으면 해제하기 전에 쥔다. 연결이 없으면 첫 연결 때 쥔다.
+pub fn keep_running_connection() {
+    if net::holder_missing() {
+        return;
+    }
+    if let Ok(config) = load_config() {
+        keep_driver_loaded(&config);
+    }
+}
+
+/// 쥐지 못해도 연결은 계속한다. 기록은 마지막 실패 하나만 남고, 쥐면 지운다.
+fn keep_driver_loaded(config: &Config) {
+    let log = log_path(config, "service");
+    // 설치한 뒤 첫 연결이면 상태 폴더가 아직 없다.
+    let _ = std::fs::create_dir_all(&config.state_dir);
+    let _ = match wait_for_driver_holder() {
+        Ok(()) => std::fs::remove_file(log),
+        Err(error) => std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n")),
+    };
+}
+
+/// 없으면 띄우고, 쥘 때까지 기다린다. 늦어도 끝내지 않는다. 만들던 어댑터가 사라지며 드라이버가 내려갈 수 있다.
+fn wait_for_driver_holder() -> Result<(), String> {
+    let deadline = Instant::now() + KEEP_TIMEOUT;
+    let mut child = match net::driver_holder()? {
+        Some(true) => return Ok(()),
+        Some(false) => None,
+        None => Some(spawn_driver_holder()?),
+    };
+    while net::driver_holder()? != Some(true) {
+        if let Some(ended) = &mut child {
+            let status = ended
+                .try_wait()
+                .map_err(|error| format!("확인 실패: {error}"))?;
+            if let Some(status) = status {
+                if !status.success() {
+                    let mut reason = String::new();
+                    if let Some(output) = &mut ended.stderr {
+                        let _ = output.read_to_string(&mut reason);
+                    }
+                    return Err(format!("{status}. {}", reason.trim()));
+                }
+                // 다른 스레드가 띄운 프로세스가 먼저 차지했다. 그것을 기다린다.
+                child = None;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{}초 안에 쥐지 못함(앞 어댑터가 사라지기를 기다리는 중일 수 있음)",
+                KEEP_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Windows가 끝날 때까지 남으므로 파일이나 폴더를 붙들지 않게 한다. 기록 파일 대신 파이프를 넘기고, 현재 폴더는 드라이브의 맨 위로 둔다.
+/// 콘솔이 있으면 로그아웃 신호를 받아 끝날 수 있어 콘솔 없이 띄운다.
+fn spawn_driver_holder() -> Result<Child, String> {
+    let mut command = command(&["hold-driver"])?;
+    let root = Path::new(command.get_program()).ancestors().last();
+    let root = root.map(Path::to_path_buf).unwrap_or_default();
+    command
+        .current_dir(root)
+        .creation_flags(DETACHED_PROCESS)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("실행 실패: {error}"))
 }
 
 fn load_config() -> Result<Config, Failure> {

@@ -113,6 +113,7 @@ unsafe extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
         });
     }
     report(SERVICE_RUNNING);
+    commands::keep_running_connection();
 }
 
 pub fn run(sid: &str) -> Result<ExitCode, String> {
@@ -275,6 +276,13 @@ pub fn uninstall() -> Result<ExitCode, String> {
     }
     checked("DeleteService", unsafe { DeleteService(service.0) })?;
     crate::log("서비스를 지움");
+    match net::forget_kept_adapter() {
+        Ok(true) => {}
+        Ok(false) => crate::log(
+            "드라이버를 붙들고 있는 homevpn 프로세스와 'HomeVPN Keep' 어댑터는 Windows를 다시 시작하면 없어짐. 작업 관리자에서 끝내지 말 것",
+        ),
+        Err(error) => crate::log(&format!("쥐던 어댑터의 등록을 지우지 못함: {error}")),
+    }
     Ok(ExitCode::SUCCESS)
 }
 

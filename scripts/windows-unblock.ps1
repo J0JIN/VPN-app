@@ -1,6 +1,7 @@
 ﻿# homevpn 없이 HomeVPN의 WFP 차단표를 지운다. 먼저 `homevpn disconnect`를 시도하고, 안 될 때만 관리자 PowerShell에서 실행한다.
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir <설정의 state_dir>]
-# 돌고 있는 homevpn을 먼저 끝낸다. 연결 중에는 그 프로세스의 터널 허용 필터 때문에 sublayer를 지울 수 없다.
+# 돌고 있는 homevpn을 먼저 끝낸다. 남겨 두면 차단 없이 연결만 남는다.
+# 드라이버를 붙들고 있는 homevpn(hold-driver)은 끝내지 않는다. 끝내면 드라이버가 내려가면서 Windows가 멈출 수 있다. 차단에는 관여하지 않는다.
 # 지우는 것: homevpn이 만든 필터(키 고정), sublayer, provider. 다른 프로그램의 필터는 건드리지 않는다.
 # 키는 client/src/platform/windows/wfp.rs와 같아야 한다(그 파일의 테스트가 확인한다).
 # StateDir을 주면 상태 파일도 지운다. 주지 않으면 다음 homevpn disconnect가 지운다.
@@ -34,19 +35,32 @@ function Assert-Code([string]$Call, [uint32]$Code, [uint32]$Missing = 0) {
     }
 }
 
-$running = @(Get-Process homevpn -ErrorAction SilentlyContinue)
+$processes = @(Get-Process homevpn -ErrorAction SilentlyContinue)
+$commandLines = @{}
+try { Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" -OperationTimeoutSec 10 | ForEach-Object { $commandLines[[int]$_.ProcessId] = $_.CommandLine } } catch { }   # 못 읽은 것은 아래에서 끝내지 않는다
+$unknown = @($processes | Where-Object { -not $commandLines[$_.Id] -and -not $_.HasExited })
+$holders = @($processes | Where-Object { $commandLines[$_.Id] -match 'homevpn(\.exe)?"?\s+"?hold-driver"?\s*$' })
+$running = @($processes | Where-Object { $_.Id -notin @($unknown + $holders).Id })
+if ($holders) { "드라이버를 붙들고 있는 homevpn 프로세스($($holders.Id -join ', '))는 끝내지 않음. 끝내면 Windows가 멈출 수 있고, 차단에는 관여하지 않음" }
+if ($unknown) { "homevpn 프로세스($($unknown.Id -join ', '))의 명령줄을 읽지 못해 끝내지 않음" }
 if ($running) {
     $running | Stop-Process -Force -ErrorAction SilentlyContinue   # 그 사이 스스로 끝났을 수 있다
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     if ($running | Where-Object { -not $_.HasExited }) { throw 'homevpn 프로세스를 끝내지 못함: 관리자 권한 필요' }
-    Start-Sleep 1   # 필터 엔진이 끝난 프로세스의 필터를 지울 시간. 모자라면 실패하고 차단이 남으니 다시 실행한다
+    Start-Sleep 1   # 필터 엔진이 끝난 프로세스의 필터를 지울 시간
 }
 
+# 다른 프로그램이 필터 엔진을 잠그고 있으면 15초만 기다린다. 제한을 주지 않으면 한 시간을 기다린 일이 있었다
+$session = [Runtime.InteropServices.Marshal]::AllocHGlobal(72)   # FWPM_SESSION0
+[Runtime.InteropServices.Marshal]::Copy((New-Object byte[] 72), 0, $session, 72)
+[Runtime.InteropServices.Marshal]::WriteInt32($session, 20 + 2 * [IntPtr]::Size, 15000)   # txnWaitTimeoutInMSec
 $engine = [IntPtr]::Zero
-Assert-Code 'FwpmEngineOpen0' ([HomeVpnWfp]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine))
+$code = [HomeVpnWfp]::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, $session, [ref]$engine)
+[Runtime.InteropServices.Marshal]::FreeHGlobal($session)
+Assert-Code 'FwpmEngineOpen0' $code
 try {
-    Assert-Code 'FwpmTransactionBegin0' ([HomeVpnWfp]::FwpmTransactionBegin0($engine, 0))
     try {
+        Assert-Code 'FwpmTransactionBegin0' ([HomeVpnWfp]::FwpmTransactionBegin0($engine, 0))
         $deleted = 0
         for ($index = 0; $index -lt $MaxFilters; $index++) {
             $key = [Guid]('{0}{1:x2}' -f $FilterKeyPrefix, $index)
@@ -59,12 +73,14 @@ try {
         Assert-Code 'FwpmTransactionCommit0' ([HomeVpnWfp]::FwpmTransactionCommit0($engine))
     } catch {
         [void][HomeVpnWfp]::FwpmTransactionAbort0($engine)
+        if ("$_" -notmatch '관리자 권한') { throw "차단을 풀지 못함. 차단이 그대로 남아 있음($_). $(if ($unknown) { "끝내지 않은 homevpn 프로세스($($unknown.Id -join ', '))가 연결을 유지하고 있을 수 있음. " })Windows를 다시 시작한 뒤, 연결하지 말고 이 스크립트를 다시 실행할 것" }
         throw
     }
 } finally {
     [void][HomeVpnWfp]::FwpmEngineClose0($engine)
 }
 "HomeVPN WFP 필터 ${deleted}개와 sublayer, provider를 지움(없던 것은 건너뜀)"
+if ($unknown) { "차단은 풀렸지만 끝내지 않은 homevpn 프로세스($($unknown.Id -join ', '))가 보호 없는 연결을 유지하고 있을 수 있음. Windows를 다시 시작하고, 그 뒤에도 막혀 있으면 연결하지 말고 이 스크립트를 다시 실행할 것" }
 
 if ($StateDir) {
     foreach ($name in 'state.json', 'state.tmp') {
