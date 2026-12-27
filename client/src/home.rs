@@ -607,7 +607,7 @@ pub fn connect(
     };
     saved.last_checked_unix = Some(crate::now_unix());
     crate::block(&mut saved, event, error)?;
-    // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널 허용이 사라진 지금은 다시 걸 수 있다.
+    // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널을 내린 뒤라 다시 걸어도 된다.
     #[cfg(windows)]
     if !net::killswitch_present() {
         crate::log(&match net::restore_home_killswitch() {

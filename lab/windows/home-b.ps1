@@ -137,7 +137,10 @@ Start-Connect
 Wait-Connect
 Check-Connected '6 복구 전'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Share\windows-unblock.ps1" -StateDir "$Data\state" 2>&1 | ForEach-Object { "    $_" }
-Check '6 복구 스크립트: 종료 코드 0, 연결 프로세스와 필터 없음' ($LASTEXITCODE -eq 0 -and $holder.HasExited -and (Get-OwnFilterCount) -eq 0 -and (Get-Adapters) -eq 0)
+$code = $LASTEXITCODE; $waited = [Diagnostics.Stopwatch]::StartNew()
+$filters = Get-OwnFilterCount   # 강제로 끝낸 프로세스의 어댑터는 조금 뒤에 사라진다. 제한은 tunnel.rs의 LEFTOVER_TIMEOUT과 같은 값
+while ((Get-Adapters) -and $waited.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 50 }
+Check '6 복구 스크립트: 종료 코드 0, 연결 프로세스와 필터 없음, 5초 안에 어댑터 없음' ($code -eq 0 -and $holder.HasExited -and $filters -eq 0 -and (Get-Adapters) -eq 0) "종료 코드 $code, 필터 $filters, 어댑터 $([math]::Round($waited.Elapsed.TotalSeconds, 2))초"
 Compare-NetState '6 기준과 같음' $before
 
 '== 7. 연결한 채 재부팅'

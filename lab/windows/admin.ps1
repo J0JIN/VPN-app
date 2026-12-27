@@ -27,7 +27,7 @@ Remove-Item $published, $log -ErrorAction SilentlyContinue   # 도중에 멈추�
     }
     function Check-Empty([string]$Name) { Check "$Name 어댑터와 필터 없음" (@(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ HomeVPN).Count -eq 0 -and (Get-OwnFilterCount) -eq 0) }
     function Check-Release([string]$Name, [scriptblock]$Release) { # 해제 직전까지 돌던 연결 프로세스가 해제로 끝나는지
-        $running = @(Get-Process homevpn -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited })
+        $running = @(Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" | Where-Object CommandLine -Match ' connect ' | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
         Check "$Name 해제 전에 연결 프로세스 하나가 돌고 있음" ($running.Count -eq 1) "$($running.Count)"
         $running | ForEach-Object { $null = $_.Handle }
         & $Release
@@ -57,7 +57,7 @@ Remove-Item $published, $log -ErrorAction SilentlyContinue   # 도중에 멈추�
         '== 2. SYSTEM이 연결하고 관리자가 해제'
         New-Item "$Local\mix-1" -ItemType File | Out-Null
         Wait-For { Test-Path "$Local\mix-1-ok" } 40
-        Check '2 SYSTEM의 연결 프로세스가 있음(시험이 유효함)' (@(Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" | Where-Object SessionId -EQ 0).Count -eq 1)
+        Check '2 SYSTEM의 연결 프로세스가 있음(시험이 유효함)' (@(Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" | Where-Object { $_.SessionId -eq 0 -and $_.CommandLine -match ' connect ' }).Count -eq 1)
         Check-Connected '2'
         Check-Release '2' { Invoke-HomeVpn '' disconnect }
 

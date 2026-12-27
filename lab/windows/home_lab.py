@@ -85,18 +85,23 @@ def remote(folder):
         sockets, lock = {}, threading.Lock()
 
         def back(client, sock):
-            while True:
-                send_frame(stream, lock, client, sock.recv(65535))
+            try:
+                while True:
+                    send_frame(stream, lock, client, sock.recv(65535))
+            except OSError:  # 시간 초과나 닫힌 상대. 연결마다 포트가 바뀐다. 닫지 않으면 수백 번 뒤 소켓을 더 열지 못한다
+                sockets.pop(client, None)
+                sock.close()
 
         for client, data in read_frames(stream):
             if not (address := target()):
                 continue
-            if client not in sockets:
+            if not (sock := sockets.get(client)):
                 sockets[client] = sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(120)
                 sock.connect(address)
                 background(back, client, sock)
             try:
-                sockets[client].send(data)
+                sock.send(data)
             except OSError:  # 상대가 소켓을 닫음
                 pass
 

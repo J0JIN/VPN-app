@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Locate_DevNodeW, CM_Uninstall_DevNode, CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM,
-    CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+    CM_Get_DevNode_Status, CM_Locate_DevNodeW, CM_Uninstall_DevNode, CM_LOCATE_DEVNODE_NORMAL,
+    CM_LOCATE_DEVNODE_PHANTOM, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
 };
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HMODULE};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
@@ -32,6 +32,9 @@ const PEER_HAS_ENDPOINT: u32 = 1 << 3;
 const PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
 const ADAPTER_STATE_UP: i32 = 1;
 const PERSISTENT_KEEPALIVE_SECONDS: u16 = 25;
+/// 강제로 끝낸 프로세스의 어댑터가 사라지기를 기다리는 시간. 가상 머신에서 최대 4.54초 남았다.
+const LEFTOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const STILL_PRESENT: &str = "앞 연결의 WireGuard 어댑터가 아직 남아 있음. 잠시 뒤 다시 연결하고, 되풀이되면 PC를 다시 시작할 것";
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -147,21 +150,19 @@ unsafe impl Send for Adapter {}
 
 /// 연결된 채 PC가 꺼지거나 연결 프로세스가 갑자기 끝나면 같은 GUID의 장치 등록이 남는다.
 /// 그대로 만들면 드라이버(WireGuardNT 1.1)가 잠깐 올라왔다 내려갈 수 있고, 그때 Windows가 멈출 수 있다. 등록을 먼저 지운다.
-fn remove_leftover(guid: &GUID) -> Result<(), String> {
+pub fn remove_leftover(guid: &GUID) -> Result<(), String> {
     let id = wide(&device_id(guid));
     let mut device = 0;
     let mut find = |flags| unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), flags) };
     // 방금 끝난 연결 프로세스의 어댑터는 Windows가 곧 내린다. 살아 있는 장치는 지우지 않는다.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + LEFTOVER_TIMEOUT;
     loop {
         match find(CM_LOCATE_DEVNODE_NORMAL) {
             CR_NO_SUCH_DEVNODE => break,
             CR_SUCCESS if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            CR_SUCCESS => {
-                return Err("앞 연결의 WireGuard 어댑터가 아직 남아 있음. 잠시 뒤 다시 연결하고, 되풀이되면 PC를 다시 시작할 것".into());
-            }
+            CR_SUCCESS => return Err(STILL_PRESENT.into()),
             code => return Err(leftover_error("찾기", code)),
         }
     }
@@ -169,6 +170,11 @@ fn remove_leftover(guid: &GUID) -> Result<(), String> {
         CR_SUCCESS => {}
         CR_NO_SUCH_DEVNODE => return Ok(()),
         code => return Err(leftover_error("찾기", code)),
+    }
+    // 찾은 뒤에 다른 프로세스가 같은 GUID로 만들었으면 살아 있는 장치다.
+    let (mut status, mut problem) = (0, 0);
+    if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device, 0) } == CR_SUCCESS {
+        return Err(STILL_PRESENT.into());
     }
     // 그 사이 wireguard.dll의 정리가 먼저 지웠으면 할 일이 없다.
     match unsafe { CM_Uninstall_DevNode(device, 0) } {

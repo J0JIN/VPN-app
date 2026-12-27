@@ -113,7 +113,7 @@ W2(차단)와 W3(터널)의 실행 검증을 가상 머신에서 마쳤다. `con
 powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir <state_dir>]
 ```
 
-돌고 있는 homevpn을 먼저 끝낸 뒤, 앱과 같은 키로 필터, sublayer, provider만 지운다. 키가 같은지는 `wfp.rs`의 단위 시험이 확인한다. 가상 머신에서 차단 중과 연결 중에 실행해 확인했다.
+돌고 있는 homevpn을 먼저 끝낸 뒤(드라이버를 붙들고 있는 것과 어떤 것인지 알 수 없는 것은 남긴다. `usage.md` 참고), 앱과 같은 키로 필터, sublayer, provider만 지운다. 키가 같은지는 `wfp.rs`의 단위 시험이 확인한다. 가상 머신에서 차단 중과 연결 중에 실행해 확인했다.
 
 ### 알려진 사항
 
