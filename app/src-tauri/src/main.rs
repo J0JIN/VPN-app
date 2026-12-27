@@ -786,6 +786,20 @@ fn current(shared: State<Shared>) -> View {
 
 #[tauri::command]
 fn act(app: AppHandle, shared: State<Shared>, name: String, argument: Option<String>) {
+    // 화면에서 온 조작의 이름과 시각만 남긴다(손 검증에서 누름이 있었는지 가른다). 인자는 적지 않는다.
+    // 알림 기록(shell::notify)과 같은 자리에 두고 같은 때에 지운다.
+    #[cfg(debug_assertions)]
+    if name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        use std::io::Write;
+        let log = std::env::temp_dir().join("homevpn-acts.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+        {
+            let _ = writeln!(file, "{}\t{name}", now());
+        }
+    }
     // 끝내기는 앱만 끝낸다. VPN과 차단은 서비스가 쥐고 있어 달라지지 않는다.
     if name == "quit" {
         app.exit(0);
