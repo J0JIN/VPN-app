@@ -482,3 +482,57 @@ fn 사용_안_함으로_둔_서비스의_시작_실패는_다시_시작을_권�
     assert!(failure.text.contains("PC를 다시 시작해도 켜지지 않습니다."));
     assert!(failure.detail.unwrap().ends_with("1058"));
 }
+
+#[test]
+fn 받아들여진_연결이_말없이_꺼짐으로_돌아오면_알린다() {
+    // C2-R4(명세 15.12절).
+    const STOPPED_TITLE: &str = "연결되지 않았습니다";
+    let accepted = || {
+        let mut flow = flow();
+        flow.poll(Svc::Off);
+        flow.act("connect", Some("home"));
+        flow.worker.done(Sent::Connect, Ok(()));
+        flow.poll(Svc::Starting);
+        flow.wait(12);
+        flow.poll(Svc::Starting);
+        assert_eq!(flow.failure(), None);
+        flow
+    };
+    let mut flow = accepted();
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some(STOPPED_TITLE));
+    assert_eq!(flow.toasts, [STOPPED_TITLE]);
+    // 이어지는 꺼짐에는 남고 다시 알리지 않는다.
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some(STOPPED_TITLE));
+    assert_eq!(flow.toasts.len(), 1);
+
+    // 답하지 않는 조회는 꺼짐이 아니다.
+    let mut flow = accepted();
+    flow.poll(RUNNING);
+    assert_eq!(flow.failure(), None);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some(STOPPED_TITLE));
+
+    // 연결 중을 본 뒤의 꺼짐은 시키지 않은 꺼짐의 몫이다.
+    let mut flow = accepted();
+    flow.poll(Svc::On(ActiveState::Connecting));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure(), None);
+
+    // 사용자가 취소했다.
+    let mut flow = accepted();
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Ok(()));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure(), None);
+    assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+
+    // 이 앱이 보낸 연결이 아니다.
+    let mut flow = self::flow();
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Starting);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure(), None);
+    assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+}

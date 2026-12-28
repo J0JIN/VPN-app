@@ -10,7 +10,8 @@
 //!   path direct|relay
 //!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
-//!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
+//!   next direct|relay|fail|stay|stop       다음 연결의 결과(stay는 연결 중에 머문다.
+//!                                          stop은 받아들여진 뒤 12초 동안 시작하는 중이다가 말없이 앞의 꺼짐으로 돌아온다)
 //!   leave fast|never|instant               해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다.
 //!                                          instant는 해제하는 중을 보이지 않고 바로 꺼진다)
 //!   pending connect|long|off               다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안, long은 30초. 상태는 그대로 둔다)
@@ -30,6 +31,7 @@ use crate::service::{
 
 const START_TIME: Duration = Duration::from_secs(1);
 const CONNECT_TIME: Duration = Duration::from_secs(3);
+const STOP_TIME: Duration = Duration::from_secs(12);
 const LEAVE_TIME: Duration = Duration::from_secs(1);
 const CLOUD_CANCEL_TIME: Duration = Duration::from_secs(6);
 
@@ -332,6 +334,10 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
             .is_some_and(|active| active.state != ActiveState::Blocked)
         {
             return Err(Refused::Failed("이미 연결돼 있음".into()));
+        }
+        if fake.next == "stop" {
+            fake.starting_until = Some(Instant::now() + STOP_TIME);
+            return Ok(());
         }
         fake.off_rules = false;
         fake.lost = false;

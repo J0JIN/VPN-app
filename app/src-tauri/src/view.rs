@@ -66,7 +66,8 @@ const CONNECTING_BLOCKS: bool = true;
 
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
 // 서비스가 연결 프로세스를 기다리는 시간(제한 시간 + 15초)과 푼 것을 디스크에 내려쓰는 시간(5초)보다 5초 길다.
-// 앞 조회와 필터 엔진의 기다림까지 모두 최악이면(제한 시간 + 35초) 이 화면이 먼저 뜨고 해제는 뒤에 끝난다.
+// 앞 조회와 필터 엔진의 기다림, 멈춘 프로세스를 끝내는 시간까지 모두 최악이면(제한 시간 + 42초)
+// 이 화면이 먼저 뜨고 해제는 뒤에 끝난다.
 const LATE_MARGIN_SECONDS: u64 = 25;
 /// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
 /// 서비스가 연결의 답을 주기까지의 가장 긴 시간(60초)보다 10초 길게 둔다.
@@ -1174,6 +1175,15 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
     let shown = "지금 상태는 이 화면에 보이는 대로입니다.";
     let by_hand = "인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
     let (title, text) = match failure.kind {
+        FailureKind::ConnectStopped => (
+            "연결되지 않았습니다".into(),
+            if matches!(screen, Screen::OffBlocked(..)) {
+                "연결을 시작했지만 곧 멈췄습니다. 인터넷은 계속 막혀 있습니다. 아래에서 다시 연결하거나 차단을 푸세요."
+            } else {
+                "연결을 시작했지만 곧 멈췄습니다. 지금은 VPN 없이 나갑니다. 다시 연결해 보세요."
+            }
+            .to_string(),
+        ),
         FailureKind::Connect => match failure.lost {
             Some(Lost::Unanswered) => (
                 "연결 명령의 답을 받지 못했습니다".to_string(),
@@ -1572,6 +1582,20 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             text,
         })
     };
+    if std::mem::take(&mut memory.told.connect_stopped) {
+        match screen {
+            Screen::Off => {
+                return made(
+                    "stopped",
+                    "연결되지 않았습니다",
+                    "연결을 시작했지만 곧 멈췄습니다. 지금은 VPN 없이 나갑니다. HomeVPN을 열어 다시 연결하세요.".into(),
+                )
+            }
+            // 막힌 꺼짐으로 돌아왔다. 단계는 그대로여도 막힌 꺼짐의 알림을 다시 낸다(명세 15.12절).
+            Screen::OffBlocked(..) => memory.told.stage = None,
+            _ => {}
+        }
+    }
     if let Screen::Unknown(reach) = screen {
         let lasted = memory
             .unreachable_since
@@ -2573,6 +2597,13 @@ mod tests {
         let stopped = Observed::Unreachable(Reach::Stopped);
         let (title, _) = text(FailureKind::Start, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
+        let blocked_off = Observed::OffBlocked(Config::Listed, Vpn::Off);
+        assert!(text(FailureKind::ConnectStopped, None, &Observed::Off)
+            .1
+            .contains("지금은 VPN 없이 나갑니다. 다시 연결해 보세요."));
+        assert!(text(FailureKind::ConnectStopped, None, &blocked_off)
+            .1
+            .contains("인터넷은 계속 막혀 있습니다."));
         let (title, body) = text(FailureKind::StartDisabled, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
         assert!(body.starts_with("HomeVPN 서비스가 \"사용 안 함\"으로 설정돼 있습니다. PC를 다시 시작해도 켜지지 않습니다."));
@@ -3101,6 +3132,21 @@ mod tests {
             .filter_map(|(observed, at)| toast(observed, memory, false, *at))
             .map(|toast| toast.title)
             .collect()
+    }
+
+    #[test]
+    fn 말없이_멈춘_연결이_막힌_꺼짐으로_돌아오면_막힌_꺼짐의_알림이_나간다() {
+        let blocked_off = Observed::OffBlocked(Config::Listed, Vpn::Off);
+        let mut memory = self::memory();
+        toast(&blocked_off, &mut memory, false, NOW);
+        memory.told.connect_stopped = true;
+        assert_eq!(
+            toasts(
+                &mut memory,
+                &[(&blocked_off, NOW + 1), (&blocked_off, NOW + 2)]
+            ),
+            ["HomeVPN이 인터넷을 막고 있습니다"]
+        );
     }
 
     #[test]

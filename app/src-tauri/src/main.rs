@@ -400,7 +400,10 @@ impl Worker {
                 Err(Refused::Unknown) => {}
                 // 다시 조회한 상태가 그대로면 버튼이 되살아난다
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
-                Ok(()) => self.memory.busy = None,
+                Ok(()) => {
+                    self.memory.busy = None;
+                    self.memory.accepted = sent == Sent::Connect;
+                }
                 Err(_) => {
                     self.memory.busy = None;
                     self.forget(sent);
@@ -714,6 +717,7 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
+        self.memory.accepted = false;
         let on = self.observed.as_ref().map(view::key).unwrap_or_default();
         match sent {
             Sent::Disconnect => {
