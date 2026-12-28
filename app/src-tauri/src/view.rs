@@ -64,11 +64,12 @@ const CONNECTING_BAND: &str = "인터넷 막힘 · 확인이 끝나면 열립니
 /// 연결 중을 "인터넷이 막힌 상태"로 셀지.
 const CONNECTING_BLOCKS: bool = true;
 
-// 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
-// 서비스가 연결 프로세스를 기다리는 시간(제한 시간 + 15초)과 푼 것을 디스크에 내려쓰는 시간(5초)보다 5초 길다.
-// 앞 조회와 필터 엔진의 기다림, 멈춘 프로세스를 끝내는 시간까지 모두 최악이면(제한 시간 + 42초)
-// 이 화면이 먼저 뜨고 해제는 뒤에 끝난다.
-const LATE_MARGIN_SECONDS: u64 = 25;
+// 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다.
+// 서비스의 가장 긴 해제(제한 시간 + 42초: 연결 프로세스를 기다림, 앞 조회와 필터 엔진의 기다림,
+// 멈춘 프로세스를 끝냄, 푼 것을 디스크에 내려씀)에 조회 간격 1초와 조회 시간 2초를 더했다.
+// 끝난 해제를 "끝나지 않음"이라 말하지 않으려는 값이고, 늦게 아는 동안의 화면은 "해제하는 중"이다.
+// 42초는 가상 머신에서 잰 값이 아니라 서비스 코드에서 센 값이다.
+const LATE_MARGIN_SECONDS: u64 = 45;
 /// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
 /// 서비스가 연결의 답을 주기까지의 가장 긴 시간(60초)보다 10초 길게 둔다.
 const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 70;
@@ -2529,6 +2530,10 @@ mod tests {
             let late = view(&observed, &memory, NOW + 1);
             assert_eq!(late.title, "취소가 끝나지 않았습니다");
             assert!(late.actions.is_empty());
+            // 서비스의 가장 긴 해제(제한 시간 + 42초)에 조회 간격 1초와 조회 시간 2초를 더한 때에도 아직이다.
+            let (observed, mut memory) = pending(exit, true, false, NOW - (15 + 42 + 1 + 2));
+            memory.connect_timeout_seconds = Some(15);
+            assert_eq!(view(&observed, &memory, NOW).title, "연결을 취소하는 중");
         }
     }
 
