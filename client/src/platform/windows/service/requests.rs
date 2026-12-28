@@ -289,6 +289,24 @@ mod tests {
         assert!(plan_connect(&off, "home", true).is_err());
     }
 
+    /// connect는 앞 연결을 풀지 않는다. 연결 프로세스를 끝내는 것은 막힌 같은 출구의 Replace뿐이다.
+    #[test]
+    fn another_exit_is_refused_before_anything_ends() {
+        for state in [
+            State::Connecting,
+            State::Connected,
+            State::Recovering,
+            State::Blocked,
+        ] {
+            for holder_alive in [true, false] {
+                let current = observed(state, Some("home"), true);
+                let refused = plan_connect(&current, "seoul", holder_alive).unwrap_err();
+                assert_eq!(refused.kind, None);
+                assert!(refused.error.contains("먼저 해제"));
+            }
+        }
+    }
+
     #[test]
     fn disconnect_needs_the_state_the_user_saw() {
         let connecting = observed(State::Connecting, Some("home"), true);
