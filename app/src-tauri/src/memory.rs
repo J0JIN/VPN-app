@@ -95,6 +95,8 @@ pub struct Told {
     pub reconnect_refused: bool,
     /// 받아들여진 연결이 말없이 꺼짐으로 돌아왔다. 한 번 알린다.
     pub connect_stopped: bool,
+    /// 이 앱이 보낸 명령의 실패 상자가 떴고 아직 알리지 않았다.
+    pub failure_untold: bool,
 }
 
 #[derive(Debug, Default)]

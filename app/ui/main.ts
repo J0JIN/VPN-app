@@ -346,7 +346,7 @@ function command(name: string, argument: string | null): void {
   void window.__TAURI__.core.invoke('act', { name, argument });
 }
 
-function run(act: string, argument: string): void {
+function run(act: string, argument: string, opening = false): void {
   if (view.busy && view.busy.act === act && (view.busy.argument ?? '') === argument) return;
   const hadSheet = sheet !== null;
   const from = screen;
@@ -368,7 +368,8 @@ function run(act: string, argument: string): void {
   }
   if (screen !== from) void window.__TAURI__.core.invoke('screen', { main: screen === 'main' });
   // 실패 상자는 다음 조작에 사라진다. 화면 안에서 끝나는 조작도 알린다.
-  if (local && view.failure) command('touch', null);
+  // 창을 여는 것(알림의 버튼, 트레이)은 조작이 아니다. 상자는 열어 볼 때까지 남는다(명세 15.12절).
+  if (local && view.failure && !opening) command('touch', null);
   if (!hadSheet && sheet !== null) opener = [act, argument];
   render();
   const target =
@@ -422,7 +423,7 @@ await window.__TAURI__.event.listen<View>('view', event => update(event.payload)
 // 트레이나 알림에서 창을 열었다. 메인 화면으로 가서 그 확인 창을 띄운다("home"이면 메인 화면만).
 let asked: string | null = null;
 function ask(what: string): void {
-  if (screen !== 'main') run('home', '');
+  if (screen !== 'main') run('home', '', true);
   if (what !== 'home' && view.sheets[what === 'askQuit' ? 'quit' : 'release']) run(what, '');
 }
 await window.__TAURI__.event.listen<string>('ask', event => {

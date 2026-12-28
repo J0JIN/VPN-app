@@ -398,6 +398,15 @@ fn 거부된_다시_연결의_상자는_해제가_끝났다고_말한다() {
         flow.poll(Svc::Off);
         let failure = flow.view().failure.unwrap();
         assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+        // 이 상자는 자기 알림(꺼짐)만 보낸다.
+        flow.poll(Svc::Off);
+        assert!(
+            flow.toasts
+                .iter()
+                .all(|title| title != "다시 연결하지 못했습니다"),
+            "{:?}",
+            flow.toasts
+        );
         assert!(
             failure.text.starts_with("해제는 끝났지만"),
             "{}",
@@ -535,4 +544,24 @@ fn 받아들여진_연결이_말없이_꺼짐으로_돌아오면_알린다() {
     flow.poll(Svc::Off);
     assert_eq!(flow.failure(), None);
     assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+}
+
+#[test]
+fn 창이_앞에_없을_때_뜬_실패_상자는_한_번_알린다() {
+    // C2-R5(명세 15.12절). 흐름 시험의 알림은 창이 앞에 없는 때의 것이다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker
+        .done(Sent::Connect, Err(Refused::Failed("거부".into())));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.toasts, ["연결을 시작하지 못했습니다"]);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.toasts.len(), 1);
+    // 다시 눌러 다시 실패하면 다시 알린다.
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Err(Refused::Busy));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.toasts.len(), 2);
+    assert_eq!(flow.toasts[1], "지금은 할 수 없습니다");
 }

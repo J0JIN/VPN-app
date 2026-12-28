@@ -491,6 +491,7 @@ impl Worker {
                     &self.observed,
                     Some(Observed::Off | Observed::NoConfig { .. })
                 );
+            self.memory.told.failure_untold = true;
             self.memory.failure = Some(Failure {
                 kind,
                 detail: match refused {
@@ -518,6 +519,7 @@ impl Worker {
     }
 
     fn fail(&mut self, kind: FailureKind) {
+        self.memory.told.failure_untold = true;
         self.memory.failure = Some(Failure {
             kind,
             detail: String::new(),

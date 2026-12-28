@@ -1520,6 +1520,31 @@ pub fn closed_toast() -> Toast {
     }
 }
 
+/// 창이 앞에 없을 때 뜬 실패 상자를 한 번 알린다(명세 15.12절). 상자의 글은 화면을 가리키므로 제목만 옮긴다.
+fn failure_toast(
+    observed: &Observed,
+    memory: &mut Memory,
+    foreground: bool,
+    now: u64,
+) -> Option<Toast> {
+    if !std::mem::take(&mut memory.told.failure_untold) || foreground {
+        return None;
+    }
+    let failure = memory.failure.as_ref()?;
+    // 자기 알림이 따로 있는 상자다.
+    if matches!(
+        failure.kind,
+        FailureKind::Reconnect | FailureKind::ReconnectRefused
+    ) {
+        return None;
+    }
+    Some(Toast {
+        kind: "failed",
+        title: failure_notice(failure, &Screen::raw(observed), late(memory, now)).title?,
+        text: "HomeVPN을 열어 내용을 확인하세요.".into(),
+    })
+}
+
 /// 새로 본 것으로 보낼 알림을 고른다. 조회마다 한 번 부른다(기억을 함께 갱신한다).
 /// `foreground`는 창이 보이고 초점이 있고 메인 화면일 때다. 그때는 알리지 않지만 본 것으로 친다.
 pub fn toast(
@@ -1528,7 +1553,9 @@ pub fn toast(
     foreground: bool,
     now: u64,
 ) -> Option<Toast> {
-    let found = pick_toast(observed, memory, now)?;
+    let Some(found) = pick_toast(observed, memory, now) else {
+        return failure_toast(observed, memory, foreground, now);
+    };
     // 창이 앞에 있어 보이지 않은 알림은 되풀이 제한의 시각을 찍지 않는다.
     if foreground {
         return None;
@@ -3132,6 +3159,21 @@ mod tests {
             .filter_map(|(observed, at)| toast(observed, memory, false, *at))
             .map(|toast| toast.title)
             .collect()
+    }
+
+    #[test]
+    fn 창이_앞에_있을_때_뜬_실패_상자는_알리지_않는다() {
+        let mut memory = self::memory();
+        toast(&Observed::Off, &mut memory, true, NOW);
+        memory.failure = Some(Failure {
+            kind: FailureKind::Connect,
+            detail: String::new(),
+            lost: None,
+        });
+        memory.told.failure_untold = true;
+        assert!(toast(&Observed::Off, &mut memory, true, NOW + 1).is_none());
+        // 본 것으로 친다. 뒤에 창을 닫아도 다시 알리지 않는다.
+        assert!(toast(&Observed::Off, &mut memory, false, NOW + 2).is_none());
     }
 
     #[test]
