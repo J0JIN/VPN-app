@@ -398,7 +398,7 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
-    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다.
+    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다(터널 허용을 더할 때의 엔진은 세지 않음).
     #[cfg(windows)]
     net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 15))?;
     net::remove_tunnel()?;
