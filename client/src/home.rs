@@ -612,7 +612,9 @@ pub fn connect(
     if !net::killswitch_present() {
         crate::log(&match net::restore_home_killswitch() {
             Ok(()) => "차단표가 없어 다시 걸었음. 그 사이 보호되지 않았을 수 있음".to_string(),
-            Err(error) => format!("차단표 다시 걸기 실패: {error}"),
+            Err(error) => {
+                format!("차단표가 없어 다시 걸다가 실패: {error}. 그 사이 보호되지 않았을 수 있음")
+            }
         });
     }
     crate::store(config, &saved)?;

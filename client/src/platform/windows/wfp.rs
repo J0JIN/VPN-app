@@ -65,8 +65,7 @@ const FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// 재부팅 뒤에 건 차단이 없거나 푼 차단이 되살아난다(가상 머신에서 확인).
 fn flush() -> Result<(), String> {
     let started = Instant::now();
-    within(FLUSH_WAIT, || flush_key(STORE))
-        .unwrap_or_else(|| Err(format!("{}초 안에 끝나지 않음", FLUSH_WAIT.as_secs())))?;
+    within(FLUSH_WAIT, || flush_key(STORE))??;
     crate::log(&format!(
         "차단 설정을 디스크에 저장함({}ms)",
         started.elapsed().as_millis()
@@ -94,16 +93,21 @@ fn flush_key(path: &str) -> Result<(), String> {
     checked("RegFlushKey", code)
 }
 
-/// 멈출 수 없는 호출을 제한 시간까지만 기다린다. 넘기면 None이고 그 스레드는 호출이 돌아올 때까지 남는다.
+/// 멈출 수 없는 호출을 제한 시간까지만 기다린다. 넘기면 그 스레드는 호출이 돌아올 때까지 남고,
+/// 프로세스와 연결 소유권도 그때까지 남을 수 있다.
 fn within<T: Send + 'static>(
     limit: Duration,
     call: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
+) -> Result<T, String> {
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(call());
-    });
-    receiver.recv_timeout(limit).ok()
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(call());
+        })
+        .map_err(|error| format!("스레드 만들기 실패: {error}"))?;
+    receiver
+        .recv_timeout(limit)
+        .map_err(|_| format!("{}초 안에 끝나지 않음", limit.as_secs()))
 }
 
 struct Engine(HANDLE);
@@ -490,7 +494,7 @@ pub fn remove() -> Result<(), String> {
     Engine::open()?.transaction(remove_all)?;
     if let Err(error) = flush() {
         crate::log(&format!(
-            "경고: 차단은 풀었지만 디스크에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 인터넷이 막혀 있을 수 있음. 그때는 homevpn disconnect"
+            "경고: 차단은 풀었지만 디스크에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 인터넷이 막혀 있을 수 있음. 그때는 homevpn disconnect나 scripts\\windows-unblock.ps1"
         ));
     }
     Ok(())
@@ -609,10 +613,10 @@ mod tests {
 
     #[test]
     fn waiting_stops_at_the_limit() {
-        assert_eq!(within(Duration::from_secs(5), || 7), Some(7));
+        assert_eq!(within(Duration::from_secs(5), || 7), Ok(7));
         let slow = || std::thread::sleep(Duration::from_secs(5));
         let started = Instant::now();
-        assert_eq!(within(Duration::from_millis(50), slow), None);
+        assert!(within(Duration::from_millis(50), slow).is_err());
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
