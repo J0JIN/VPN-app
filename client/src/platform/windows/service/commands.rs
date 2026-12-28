@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -187,7 +187,7 @@ impl Commands {
             }
             if Instant::now() >= deadline {
                 return Err(
-                    "차단은 풀었지만 시작하던 연결 프로세스가 남아 다시 연결할 수 있음".into(),
+                    "차단은 풀었지만 시작하던 연결 프로세스가 남아 있음. 사라지지 않으면 Windows를 다시 시작할 것".into(),
                 );
             }
             std::thread::sleep(POLL);
@@ -576,7 +576,7 @@ fn open_started(started: &Started, program: &Path) -> Option<OwnedHandle> {
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     // 끝난 프로세스도 누가 핸들을 쥐고 있으면 열린다.
-    let running = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+    let running = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_OBJECT_0;
     let same = created(process.as_raw_handle()) == Ok(started.created)
         && image(process.as_raw_handle())
             .is_some_and(|image| image.as_os_str().eq_ignore_ascii_case(program.as_os_str()));
@@ -593,8 +593,7 @@ fn recorded_connection(config: &Config) -> Option<(Started, OwnedHandle)> {
 }
 
 /// 대조한 핸들을 쥔 채 끝낸다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
-/// 끝내기를 받아들였지만 limit 안에 사라지지 않으면 false. 스스로 끝나는 중이면 Windows가 끝내기를 거부하므로,
-/// 거부했어도 사라지기를 기다려 본 뒤에 실패로 본다.
+/// 끝내기를 받아들였거나 이미 끝나는 중이지만 limit 안에 사라지지 않으면 false.
 fn end(started: &Started, matched: &OwnedHandle, limit: Duration) -> Result<bool, String> {
     let accepted = terminate(started.pid);
     let milliseconds = limit.as_millis() as u32;
@@ -611,7 +610,10 @@ fn terminate(pid: u32) -> Result<(), String> {
         return Err(failed("끝낼 권한 얻기 실패"));
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+    // 끝낼 권한은 여는 때에 확인된다. 그 뒤의 거부는 이미 끝나는 중이라는 뜻이다.
+    let ending =
+        || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 && !ending() {
         return Err(failed("끝내기 실패"));
     }
     Ok(())
@@ -690,7 +692,8 @@ mod tests {
         started.created -= 1;
         let process = open_started(&started, &program).unwrap();
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
-        // 대조한 뒤 스스로 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
+        // 대조한 뒤 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
+        assert_eq!(terminate(started.pid), Ok(()));
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
         // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
         assert!(open_started(&started, &program).is_none());
