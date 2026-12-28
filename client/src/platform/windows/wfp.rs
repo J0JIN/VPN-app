@@ -15,12 +15,17 @@ use std::mem::zeroed;
 use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
     FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
 };
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegFlushKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+};
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
 const PROVIDER: GUID = GUID::from_u128(0xa78bd86e_cbaa_464d_93f5_5cf6dbafd2fc);
@@ -50,6 +55,56 @@ fn check_ignoring_missing(call: &str, code: u32, missing: i32) -> Result<(), Str
 
 /// 다른 프로그램이 WFP 트랜잭션을 쥐고 있을 때 기다리는 시간. 기본값에 맡겼더니 connect가 1분 가까이 멈췄다(가상 머신에서 확인).
 const TRANSACTION_WAIT_MILLISECONDS: u32 = 5000;
+
+/// BFE가 영구 필터와 부팅용 필터를 저장하는 키.
+const STORE: &str = r"SYSTEM\CurrentControlSet\Services\BFE\Parameters\Policy";
+/// RegFlushKey에는 제한 시간이 없다. 가상 머신에서 가장 오래 걸린 것이 0.52초였다.
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+/// 바꾼 필터를 디스크에 내려쓴다. Windows는 레지스트리에 바로 쓰지만 디스크에는 늦게 내리므로, 그 사이 전원이 끊기면
+/// 재부팅 뒤에 건 차단이 없거나 푼 차단이 되살아난다(가상 머신에서 확인).
+fn flush() -> Result<(), String> {
+    let started = Instant::now();
+    within(FLUSH_WAIT, || flush_key(STORE))
+        .unwrap_or_else(|| Err(format!("{}초 안에 끝나지 않음", FLUSH_WAIT.as_secs())))?;
+    crate::log(&format!(
+        "차단 설정을 디스크에 저장함({}ms)",
+        started.elapsed().as_millis()
+    ));
+    Ok(())
+}
+
+fn flush_key(path: &str) -> Result<(), String> {
+    let checked = |call: &str, code: u32| match code {
+        0 => Ok(()),
+        _ => Err(format!("{call} 실패: 오류 {code}")),
+    };
+    let mut key: HKEY = null_mut();
+    checked("RegOpenKeyExW", unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide(path).as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    })?;
+    let code = unsafe { RegFlushKey(key) };
+    unsafe { RegCloseKey(key) };
+    checked("RegFlushKey", code)
+}
+
+/// 멈출 수 없는 호출을 제한 시간까지만 기다린다. 넘기면 None이고 그 스레드는 호출이 돌아올 때까지 남는다.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(call());
+    });
+    receiver.recv_timeout(limit).ok()
+}
 
 struct Engine(HANDLE);
 
@@ -362,6 +417,7 @@ fn remove_all(engine: &Engine) -> Result<(), String> {
 }
 
 /// 이전 차단표를 지우고 새로 거는 것을 한 트랜잭션으로 한다. 반복 적용해도 규칙이 겹치지 않고, 그 사이 차단이 빈틈 없이 유지된다.
+/// 디스크에 내려쓰지 못하면 실패한다. 그때도 차단은 걸려 있다.
 pub fn apply(rules: &[Rule]) -> Result<(), String> {
     let engine = Engine::open()?;
     let app_id = AppId::current()?;
@@ -387,7 +443,8 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
             )?;
         }
         Ok(())
-    })
+    })?;
+    flush().map_err(|error| format!("차단은 걸었지만 디스크에 저장하지 못함: {error}"))
 }
 
 /// 터널 어댑터로 나가는 IPv4 허용. 놓으면 세션이 닫히며 지워진다.
@@ -428,8 +485,15 @@ impl HomePermits {
     }
 }
 
+/// 디스크에 내려쓰지 못해도 차단은 이미 풀렸으므로 성공하고 경고만 남긴다.
 pub fn remove() -> Result<(), String> {
-    Engine::open()?.transaction(remove_all)
+    Engine::open()?.transaction(remove_all)?;
+    if let Err(error) = flush() {
+        crate::log(&format!(
+            "경고: 차단은 풀었지만 디스크에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 인터넷이 막혀 있을 수 있음. 그때는 homevpn disconnect"
+        ));
+    }
+    Ok(())
 }
 
 /// 차단 필터(앞의 BLOCK_RULES개)가 영구용과 부팅용 모두 있고 동작이 차단인지.
@@ -543,6 +607,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn waiting_stops_at_the_limit() {
+        assert_eq!(within(Duration::from_secs(5), || 7), Some(7));
+        let slow = || std::thread::sleep(Duration::from_secs(5));
+        let started = Instant::now();
+        assert_eq!(within(Duration::from_millis(50), slow), None);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_missing_store_is_an_error() {
+        let error = flush_key(r"SOFTWARE\homevpn-no-such-key").unwrap_err();
+        assert!(error.contains("RegOpenKeyExW"), "{error}");
+    }
+
     /// 앱 없이 쓰는 복구 스크립트가 같은 키를 지워야 한다.
     #[test]
     fn unblock_script_uses_same_keys() {
@@ -551,5 +630,6 @@ mod tests {
         assert!(script.contains(&text(SUBLAYER)));
         assert!(script.contains("020139e2-3929-4d04-8da8-dbe574433c"));
         assert!(script.contains(&format!("$MaxFilters = {MAX_FILTERS}")));
+        assert!(script.contains(STORE));
     }
 }
