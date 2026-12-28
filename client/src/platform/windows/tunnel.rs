@@ -391,6 +391,13 @@ fn peer_handshake_done(bytes: &[u8], public_key: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
 
+    /// 복구 스크립트가 이 어댑터가 살아 있는지 보고 연결 프로세스를 끝낼지 정한다.
+    #[test]
+    fn unblock_script_looks_for_the_kept_adapter() {
+        let script = include_str!("../../../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&device_id(&super::super::KEPT_ADAPTER_GUID)));
+    }
+
     #[test]
     fn device_id_matches_what_windows_registers() {
         // 가상 머신의 설치 기록(setupapi.dev.log)에 남은 이름
