@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
@@ -187,7 +187,7 @@ impl Commands {
             }
             if Instant::now() >= deadline {
                 return Err(
-                    "차단은 풀었지만 시작하던 연결 프로세스가 남아 있음. 사라지지 않으면 Windows를 다시 시작할 것".into(),
+                    "차단은 풀었지만 시작하던 연결 프로세스가 남아 있어 다시 연결될 수 있음. 사라지지 않으면 Windows를 다시 시작할 것".into(),
                 );
             }
             std::thread::sleep(POLL);
@@ -600,7 +600,18 @@ fn end(started: &Started, matched: &OwnedHandle, limit: Duration) -> Result<bool
     if unsafe { WaitForSingleObject(matched.as_raw_handle(), milliseconds) } == WAIT_OBJECT_0 {
         return Ok(true);
     }
+    // 끝나는 중이어도, 보안 제품이 막아도 같은 "액세스 거부"다. 종료 코드가 정해졌는지로 가른다.
+    if exiting(matched) {
+        return Ok(false);
+    }
     accepted.map(|()| false)
+}
+
+/// 종료 코드가 정해졌으면 끝났거나 끝나는 중이라 더 실행되지 않는다. 읽지 못하면 살아 있는 것으로 본다.
+fn exiting(process: &OwnedHandle) -> bool {
+    let mut code = 0;
+    let read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0;
+    read && code != STILL_ACTIVE as u32
 }
 
 fn terminate(pid: u32) -> Result<(), String> {
@@ -610,10 +621,7 @@ fn terminate(pid: u32) -> Result<(), String> {
         return Err(failed("끝낼 권한 얻기 실패"));
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    // 끝낼 권한은 여는 때에 확인된다. 그 뒤의 거부는 이미 끝나는 중이라는 뜻이다.
-    let ending =
-        || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
-    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 && !ending() {
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
         return Err(failed("끝내기 실패"));
     }
     Ok(())
@@ -691,9 +699,11 @@ mod tests {
         assert!(open_started(&started, &program).is_none());
         started.created -= 1;
         let process = open_started(&started, &program).unwrap();
+        assert!(!exiting(&process));
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
         // 대조한 뒤 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
-        assert_eq!(terminate(started.pid), Ok(()));
+        assert!(terminate(started.pid).is_err());
+        assert!(exiting(&process));
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
         // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
         assert!(open_started(&started, &program).is_none());
