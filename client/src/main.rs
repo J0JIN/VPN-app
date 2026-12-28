@@ -228,13 +228,58 @@ fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
 /// 차단표는 남아 있으므로 평문으로도 나가지 않는다.
-fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
+fn block(config: &Config, saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
     saved.state = plan::transition(saved.state, event)?;
-    saved.error = Some(match net::remove_tunnel() {
-        Ok(()) => error,
-        Err(remove_error) => format!("{error}; 터널 내리기 실패: {remove_error}"),
-    });
+    saved.error = Some(error.clone());
+    if let Err(remove_error) = close_tunnel(config, saved) {
+        saved.error = Some(format!("{error}; 터널 내리기 실패: {remove_error}"));
+    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
+    net::remove_tunnel()
+}
+
+/// 연결 프로세스가 자기 터널을 지운다. 드라이버를 쥐는 프로세스가 아직 쥐지 못했으면 막힌 것으로 기록하고 쥘 때까지 기다린다.
+/// 그 전에 지우면 드라이버가 내려가 Windows가 멈출 수 있다. 끝내 쥐지 못하면 돌아오지 않고, 해제는 시간이 지나 실패한다.
+#[cfg(windows)]
+fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
+    if net::lower_unheld_tunnel() {
+        let cause = saved.error.take();
+        // 상태를 쓰지 못해도 기다린다. 그동안 조회는 터널이 응답하지 않는 것으로 본다.
+        let record = |saved: &mut Saved, error: String| {
+            log(&error);
+            saved.state = State::Blocked;
+            saved.error = Some(error);
+            if let Err(error) = store(config, saved) {
+                log(&error);
+            }
+        };
+        let waiting = net::DRIVER_NOT_HELD;
+        record(
+            saved,
+            match &cause {
+                Some(cause) => format!("{cause}; {waiting}"),
+                None => waiting.into(),
+            },
+        );
+        // 이 뒤로 오래 기다릴 수 있다. 다른 프로그램이 차단 필터를 지웠으면 지금 다시 건다.
+        if !net::killswitch_present() {
+            if let Err(error) = net::restore_home_killswitch() {
+                log(&format!("차단표가 없어 다시 걸다가 실패: {error}"));
+            }
+        }
+        net::wait_until_held();
+        net::remove_tunnel()?;
+        record(
+            saved,
+            cause.unwrap_or_else(|| "터널을 내림. 이제 해제하거나 다시 연결할 수 있음".into()),
+        );
+        return Ok(());
+    }
+    net::remove_tunnel()
 }
 
 fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
@@ -289,16 +334,19 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
     // 연결하는 동안 disconnect가 왔으면 그쪽이 차단표와 상태 파일을 정리한다. 여기서 상태를 쓰면 지운 것을 되살린다.
     #[cfg(windows)]
     if net::disconnect_requested() {
-        net::remove_tunnel()?;
+        close_tunnel(config, &mut saved)?;
         log(&format!("{name}: disconnect 요청으로 연결을 중단함"));
         return Ok(ExitCode::from(1));
     }
     saved.last_checked_unix = Some(now_unix());
     match result {
         Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
-        Err(error) => block(&mut saved, Event::VerificationFailed, error)?,
+        Err(error) => block(config, &mut saved, Event::VerificationFailed, error)?,
     }
-    store(config, &saved)?;
+    if let Err(error) = store(config, &saved) {
+        close_tunnel(config, &mut saved)?;
+        return Err(error);
+    }
     match &saved.error {
         None => {
             log(&format!("{name}: CONNECTED"));
@@ -307,7 +355,9 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
                 log(
                     "이 프로세스가 터널을 유지한다. 끊으려면 다른 관리자 창에서 homevpn disconnect",
                 );
-                net::hold_until_disconnect()?;
+                let waited = net::hold_until_disconnect();
+                close_tunnel(config, &mut saved)?;
+                waited?;
                 log(&format!("{name}: 터널을 내림(disconnect 요청)"));
             }
             Ok(ExitCode::SUCCESS)

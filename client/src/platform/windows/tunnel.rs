@@ -30,6 +30,7 @@ const PEER_HAS_PUBLIC_KEY: u32 = 1 << 0;
 const PEER_HAS_PERSISTENT_KEEPALIVE: u32 = 1 << 2;
 const PEER_HAS_ENDPOINT: u32 = 1 << 3;
 const PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
+const ADAPTER_STATE_DOWN: i32 = 0;
 const ADAPTER_STATE_UP: i32 = 1;
 const PERSISTENT_KEEPALIVE_SECONDS: u16 = 25;
 /// 강제로 끝낸 프로세스의 어댑터가 사라지기를 기다리는 시간. 가상 머신에서 최대 4.54초 남았다.
@@ -183,6 +184,13 @@ pub fn remove_leftover(guid: &GUID) -> Result<(), String> {
     }
 }
 
+/// 이 GUID의 어댑터가 살아 있는지. wireguard.dll을 부르지 않아 드라이버를 올리거나 내리지 않는다.
+pub fn present(guid: &GUID) -> bool {
+    let id = wide(&device_id(guid));
+    let mut device = 0;
+    unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS }
+}
+
 fn leftover_error(action: &str, code: u32) -> String {
     format!("앞 연결이 남긴 WireGuard 장치 {action} 실패(CONFIGRET {code}). 되풀이되면 PC를 다시 시작할 것")
 }
@@ -245,6 +253,13 @@ impl Adapter {
     pub fn up(&self) -> Result<(), String> {
         if unsafe { (self.library.set_adapter_state)(self.handle, ADAPTER_STATE_UP) } == 0 {
             return Err(format!("WireGuard 어댑터 올리기 실패: {}", last_error()));
+        }
+        Ok(())
+    }
+
+    pub fn down(&self) -> Result<(), String> {
+        if unsafe { (self.library.set_adapter_state)(self.handle, ADAPTER_STATE_DOWN) } == 0 {
+            return Err(format!("WireGuard 어댑터 내리기 실패: {}", last_error()));
         }
         Ok(())
     }

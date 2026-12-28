@@ -65,6 +65,8 @@ pub enum Kind {
     Busy,
     /// 화면이 본 상태가 아니라 해제하지 않았다.
     StateChanged,
+    /// 드라이버를 쥐지 못해 터널을 지우지 않았다. 차단은 유지된다. 스스로 풀리지 않으면 Windows를 다시 시작해야 한다.
+    DriverNotHeld,
 }
 
 #[derive(Debug, Clone, PartialEq)]

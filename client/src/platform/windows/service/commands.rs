@@ -231,6 +231,9 @@ impl Commands {
         // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다.
         // 여기서부터는 pending이 있어 새 조회 프로세스가 뜨지 않는다.
         if let ConnectPlan::Replace = plan {
+            if net::tunnel_holds_driver_alone() {
+                return Err(Failure::new(Kind::DriverNotHeld, "WireGuard 드라이버를 안전하게 내리지 못해 다시 연결하지 않음. 차단은 유지됨. PC를 다시 시작한 뒤 다시 연결할 것"));
+            }
             stop_unresponsive(&config)?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
@@ -296,14 +299,14 @@ impl Commands {
         let seen_checked = requests::check_disconnect(observed, seen)?;
         // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
         let Ok(config) = load_config() else {
-            release()?;
+            release().map_err(disconnect_failure)?;
             self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
         let log = log_path(&config, "disconnect");
         let Ok(mut child) = homevpn(&["disconnect"], &log) else {
             // 다른 프로그램이 기록 파일을 열어 두어도 풀 수 있어야 한다.
-            run(&["disconnect"])?;
+            run(&["disconnect"]).map_err(disconnect_failure)?;
             self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
@@ -311,7 +314,7 @@ impl Commands {
             .wait()
             .map_err(|error| format!("해제 프로세스 확인 실패: {error}"))?;
         if !status.success() {
-            return Err(last_line(&log).into());
+            return Err(disconnect_failure(last_line(&log)));
         }
         self.check_connection_ended()?;
         Ok(json!({"seen_checked": seen_checked}))
@@ -479,6 +482,12 @@ fn log_path(config: &Config, name: &str) -> PathBuf {
 fn last_line(log: &Path) -> String {
     let text = std::fs::read(log).unwrap_or_default();
     reason(&text)
+}
+
+/// 해제는 다른 프로세스가 하므로 마지막 줄로만 까닭을 안다. 같은 상수를 쓰는 문장이라 통째로 비교한다.
+fn disconnect_failure(error: String) -> Failure {
+    let kind = (error == net::DRIVER_NOT_HELD).then_some(Kind::DriverNotHeld);
+    Failure { kind, error }
 }
 
 fn reason(output: &[u8]) -> String {
@@ -704,6 +713,15 @@ mod tests {
             "설정에 없는 출구: x"
         );
         assert_eq!(reason(b""), "homevpn이 이유 없이 끝남");
+    }
+
+    #[test]
+    fn a_driver_that_is_not_held_has_its_own_kind() {
+        let printed = format!("homevpn: 차단표 적용\nhomevpn: {}\n", net::DRIVER_NOT_HELD);
+        let failure = disconnect_failure(reason(printed.as_bytes()));
+        let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
+        assert_eq!(answer["kind"], "driver_not_held");
+        assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
     }
 
     #[test]
