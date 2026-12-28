@@ -587,7 +587,7 @@ fn recorded_connection(config: &Config) -> Option<(Started, OwnedHandle)> {
 }
 
 /// 대조한 핸들을 쥔 채 끝낸다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
-fn end(started: &Started, _matched: &OwnedHandle) -> Result<(), String> {
+fn end(started: &Started, _matched: &OwnedHandle, limit: Duration) -> Result<(), String> {
     let failed = |step| format!("{step}: {}", std::io::Error::last_os_error());
     let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, started.pid) };
     if process.is_null() {
@@ -597,8 +597,9 @@ fn end(started: &Started, _matched: &OwnedHandle) -> Result<(), String> {
     if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
         return Err(failed("끝내기 실패"));
     }
-    if unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) } != WAIT_OBJECT_0 {
-        return Err("10초 안에 끝나지 않음".into());
+    let milliseconds = limit.as_millis() as u32;
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), milliseconds) } != WAIT_OBJECT_0 {
+        return Err(format!("{}초 안에 끝나지 않음", limit.as_secs()));
     }
     Ok(())
 }
@@ -609,7 +610,7 @@ pub fn stop_starting(config: &Config) -> Result<(), String> {
     let Some((started, process)) = recorded_connection(config) else {
         return Ok(());
     };
-    end(&started, &process).map_err(|error| {
+    end(&started, &process, Duration::from_secs(5)).map_err(|error| {
         format!("시작하던 연결 프로세스를 끝내지 못함(차단은 바꾸지 않음). 앱에서 연결을 취소할 것: {error}")
     })
 }
@@ -625,7 +626,7 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
             "응답 없는 연결을 이 서비스가 띄우지 않아 끝내지 않음. 먼저 해제해야 함".into(),
         );
     };
-    end(&started, &process)
+    end(&started, &process, Duration::from_secs(10))
         .map_err(|error| format!("응답 없는 연결 프로세스를 끝내지 못함(차단은 유지): {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -671,7 +672,7 @@ mod tests {
         assert!(open_started(&started, &program).is_none());
         started.created -= 1;
         let process = open_started(&started, &program).unwrap();
-        end(&started, &process).unwrap();
+        end(&started, &process, Duration::from_secs(5)).unwrap();
         // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
         assert!(open_started(&started, &program).is_none());
         assert_eq!(child.wait().unwrap().code(), Some(1));
