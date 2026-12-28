@@ -433,3 +433,52 @@ fn 방화벽_안내는_판정_전의_응답_없음_한_번에_사라지지_않�
     flow.poll(Svc::On(ActiveState::Connected));
     assert!(flow.view().firewall.is_none());
 }
+
+#[test]
+fn 연결하는_중을_보지_못한_첫_집_연결에도_방화벽_안내가_뜬다() {
+    // C2-R3(명세 750행).
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert!(flow.view().firewall.is_some());
+    // 닫은 뒤와 한 번 보인 뒤에는 다시 뜨지 않는다.
+    flow.act("dismissNote", None);
+    assert!(flow.view().firewall.is_none());
+    flow.poll(Svc::Off);
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert!(flow.view().firewall.is_none());
+}
+
+#[test]
+fn 앱을_켰을_때_이미_연결돼_있으면_방화벽_안내가_뜨지_않는다() {
+    // 언제 연결됐는지 모른다. 답을 받지 못한 첫 조회는 상태로 치지 않는다.
+    for first in [None, Some(RUNNING)] {
+        let mut flow = flow();
+        if let Some(unanswered) = first {
+            flow.poll(unanswered);
+        }
+        flow.poll(Svc::On(ActiveState::Connected));
+        assert!(flow.view().firewall.is_none());
+        flow.poll(Svc::Off);
+        flow.poll(Svc::On(ActiveState::Connected));
+        assert!(flow.view().firewall.is_none());
+    }
+}
+
+#[test]
+fn 사용_안_함으로_둔_서비스의_시작_실패는_다시_시작을_권하지_않는다() {
+    // 명세 793행(Windows의 실패 번호 1058).
+    let mut flow = flow();
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker
+        .done(Sent::Start, Err(Refused::Disabled("1058".into())));
+    flow.poll(STOPPED);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(
+        failure.title.as_deref(),
+        Some("서비스를 시작하지 못했습니다")
+    );
+    assert!(failure.text.contains("PC를 다시 시작해도 켜지지 않습니다."));
+    assert!(failure.detail.unwrap().ends_with("1058"));
+}

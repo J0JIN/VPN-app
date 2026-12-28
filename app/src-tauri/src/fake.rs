@@ -18,6 +18,7 @@
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
+//!   fail disabled                          다음 서비스 시작이 "사용 안 함"으로 실패한다
 //!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
@@ -407,6 +408,11 @@ pub fn health() -> Health {
 
 pub fn start() -> Result<(), Refused> {
     with(|fake| {
+        if fake.failing("disabled") {
+            return Err(Refused::Disabled(
+                "서비스를 사용할 수 없도록 설정했습니다. (os error 1058)".into(),
+            ));
+        }
         if fake.failing("start") {
             return Err(Refused::Failed("서비스 시작 실패(접근 거부)".into()));
         }

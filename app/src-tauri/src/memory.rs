@@ -44,6 +44,8 @@ pub enum FailureKind {
     Release,
     Cancel,
     Start,
+    /// 서비스가 "사용 안 함"으로 설정돼 시작되지 않았다.
+    StartDisabled,
     /// 서비스가 다른 연결이나 해제를 처리하는 중이라 거부했다.
     Busy,
 }
@@ -116,6 +118,8 @@ pub struct Memory {
     pub autostart_failed: Option<bool>,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
+    /// 앱을 켠 뒤 연결됨이 아닌 상태를 본 적이 있는지. 답을 받지 못한 조회는 상태로 치지 않는다.
+    pub seen_other: bool,
     /// 서비스가 설정 파일을 읽지 못했을 때 알린 문장. 막힌 꺼짐 화면의 "자세히"에 쓴다.
     pub config_error: Option<String>,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
@@ -162,6 +166,11 @@ impl Memory {
         {
             self.busy = None;
         }
+        self.seen_other |= match next {
+            Observed::Unreachable(_) => false,
+            Observed::Active(active) => active.state != ActiveState::Connected,
+            _ => true,
+        };
         match next {
             Observed::Active(active) => {
                 self.last_exit = Some(active.exit.clone());
@@ -190,15 +199,20 @@ impl Memory {
                         };
                         self.firewall_note = home && !self.home_connected;
                     }
+                    // 첫 집 연결의 연결됨에 한 번 켠다. 연결하는 중을 봤는지는 가리지 않는다(명세 750행).
+                    // 앱을 켠 뒤 처음 본 것이 이미 연결됨이면 언제 연결됐는지 몰라 켜지 않는다.
+                    ActiveState::Connected if home && !self.home_connected => {
+                        self.firewall_note = self.seen_other;
+                        self.home_connected = true;
+                    }
                     ActiveState::Connected => {
-                        // 안내는 첫 집 연결의 연결 중에서 넘어온 연결됨에만 남는다.
+                        // 켜진 안내는 연결됨이 이어지는 동안 남는다.
                         // 판정 전의 응답 없음을 사이에 두고 돌아온 것은 상태가 바뀐 것이 아니다(명세 315행).
                         self.firewall_note &=
                             matches!(
                                 previous_state,
                                 Some(ActiveState::Connecting | ActiveState::Connected)
                             ) || matches!(previous, Some(Observed::Unreachable(Reach::Checking)));
-                        self.home_connected |= home;
                     }
                     ActiveState::Recovering | ActiveState::Blocked => self.firewall_note = false,
                 }

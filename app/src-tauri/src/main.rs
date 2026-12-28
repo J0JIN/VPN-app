@@ -438,6 +438,7 @@ impl Worker {
             (_, Sent::Connect) => FailureKind::Connect,
             (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
             (_, Sent::Disconnect) => FailureKind::Release,
+            (Refused::Disabled(_), Sent::Start) => FailureKind::StartDisabled,
             (_, Sent::Start) => FailureKind::Start,
         };
         // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다.
@@ -491,6 +492,7 @@ impl Worker {
                 kind,
                 detail: match refused {
                     Refused::Failed(detail)
+                    | Refused::Disabled(detail)
                     | Refused::Stale(detail)
                     | Refused::NoConfig(detail) => detail,
                     // 서비스의 문장이 없다.

@@ -65,7 +65,9 @@ const CONNECTING_BAND: &str = "인터넷 막힘 · 확인이 끝나면 열립니
 const CONNECTING_BLOCKS: bool = true;
 
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다(서비스 규격의 제안값).
-const LATE_MARGIN_SECONDS: u64 = 15;
+// 서비스가 연결 프로세스를 기다리는 시간(제한 시간 + 15초)과 푼 것을 디스크에 내려쓰는 시간(5초)보다 5초 길다.
+// 앞 조회와 필터 엔진의 기다림까지 모두 최악이면(제한 시간 + 35초) 이 화면이 먼저 뜨고 해제는 뒤에 끝난다.
+const LATE_MARGIN_SECONDS: u64 = 25;
 /// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
 /// 서비스가 연결의 답을 주기까지의 가장 긴 시간(60초)보다 10초 길게 둔다.
 const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 70;
@@ -1238,6 +1240,10 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
         FailureKind::Busy => (
             "지금은 할 수 없습니다".into(),
             "서비스가 다른 일을 하는 중입니다. 잠시 뒤 다시 해 보세요.".to_string(),
+        ),
+        FailureKind::StartDisabled => (
+            "서비스를 시작하지 못했습니다".into(),
+            "HomeVPN 서비스가 \"사용 안 함\"으로 설정돼 있습니다. PC를 다시 시작해도 켜지지 않습니다. 이 PC의 관리자에게 서비스를 다시 켜 달라고 하세요.".to_string(),
         ),
         FailureKind::Start => match failure.lost {
             Some(Lost::Unanswered) => (
@@ -2567,6 +2573,9 @@ mod tests {
         let stopped = Observed::Unreachable(Reach::Stopped);
         let (title, _) = text(FailureKind::Start, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
+        let (title, body) = text(FailureKind::StartDisabled, None, &stopped);
+        assert_eq!(title, "서비스를 시작하지 못했습니다");
+        assert!(body.starts_with("HomeVPN 서비스가 \"사용 안 함\"으로 설정돼 있습니다. PC를 다시 시작해도 켜지지 않습니다."));
         let (title, body) = text(FailureKind::Start, unanswered, &stopped);
         assert_eq!(title, "서비스가 아직 시작되지 않았습니다");
         assert!(body.starts_with("시작을 요청했지만 서비스가 아직 실행 중이 아닙니다."));

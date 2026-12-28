@@ -104,6 +104,8 @@ pub enum Refused {
     NoConfig(String),
     /// 화면이 본 상태가 서비스의 지금 상태와 달라 거부됐다. 서비스가 알린 문장.
     Stale(String),
+    /// 서비스가 "사용 안 함"으로 설정돼 시작되지 않았다(Windows의 실패 번호 1058). Windows가 알린 문장.
+    Disabled(String),
     /// 다른 연결이나 해제를 처리하는 중이다. 다시 조회해 그 화면을 보이면 된다.
     Busy,
 }
@@ -125,7 +127,7 @@ mod piped {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Services::{
@@ -359,7 +361,11 @@ mod piped {
             Ok(Ok(()) | Err(ERROR_SERVICE_ALREADY_RUNNING)) => {}
             Ok(Err(code)) | Err(code) => {
                 let sentence = std::io::Error::from_raw_os_error(code as i32).to_string();
-                return Err(Refused::Failed(sentence));
+                return Err(if code == ERROR_SERVICE_DISABLED {
+                    Refused::Disabled(sentence)
+                } else {
+                    Refused::Failed(sentence)
+                });
             }
         }
         // 서비스는 파이프를 만든 뒤에 실행 중을 알린다.
