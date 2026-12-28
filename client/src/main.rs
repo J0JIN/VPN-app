@@ -401,6 +401,8 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다(터널 허용을 더할 때의 엔진은 세지 않음).
     #[cfg(windows)]
     net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 15))?;
+    #[cfg(windows)]
+    service::stop_starting(config)?;
     net::remove_tunnel()?;
     #[cfg(target_os = "linux")]
     restore_dns(config)?;

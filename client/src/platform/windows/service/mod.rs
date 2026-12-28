@@ -8,6 +8,7 @@ mod requests;
 
 use crate::net::{self, wide};
 use access::User;
+pub use commands::stop_starting;
 use commands::Commands;
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;

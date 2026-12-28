@@ -101,6 +101,19 @@ pub struct Observed {
     /// 서비스가 채운다.
     #[serde(default)]
     pub awaiting_recovery: bool,
+    /// 서비스가 채운다. 띄운 연결 프로세스가 아직 상태를 쓰지 못했다.
+    #[serde(default)]
+    pub starting: bool,
+}
+
+/// 살아 있는 연결 프로세스가 아직 상태를 쓰지 못했으면 읽은 상태는 앞 연결의 것이다. 시작하는 중으로 바꾸고 true.
+pub fn mark_starting(observed: &mut Observed, exit: &str, holder_missing: bool) -> bool {
+    observed.starting = holder_missing || observed.state == State::Disconnected;
+    if observed.starting {
+        observed.state = State::Connecting;
+        observed.exit = Some(exit.into());
+    }
+    observed.starting
 }
 
 #[derive(Debug, PartialEq)]
@@ -115,6 +128,9 @@ pub fn plan_connect(
     exit: &str,
     holder_alive: bool,
 ) -> Result<ConnectPlan, Failure> {
+    if observed.starting {
+        return Err(Failure::new(Kind::Busy, "앞의 연결이 아직 시작하는 중"));
+    }
     if let Some(current) = observed.exit.as_deref().filter(|current| *current != exit) {
         return Err(format!("출구 {current}의 연결 상태가 남아 있음. 먼저 해제해야 함").into());
     }
@@ -156,10 +172,12 @@ pub fn check_disconnect(observed: Option<&Observed>, seen: State) -> Result<bool
 
 /// 시작한 연결의 상태를 화면에 알려도 되는지. connect는 상태를 먼저 쓰고 차단표를 걸므로 그 사이를 기다린다.
 pub fn settled(observed: &Observed, unprotected_for: Duration) -> bool {
-    matches!(
-        observed.state,
-        State::Connecting | State::Connected | State::Recovering
-    ) && (observed.killswitch_active || unprotected_for >= KILLSWITCH_GRACE)
+    !observed.starting
+        && matches!(
+            observed.state,
+            State::Connecting | State::Connected | State::Recovering
+        )
+        && (observed.killswitch_active || unprotected_for >= KILLSWITCH_GRACE)
 }
 
 #[cfg(test)]
@@ -172,6 +190,7 @@ mod tests {
             exit: exit.map(Into::into),
             killswitch_active,
             awaiting_recovery: false,
+            starting: false,
         }
     }
 
@@ -290,6 +309,30 @@ mod tests {
         // 앞 연결이 남긴 BLOCKED. 새 연결이 아직 상태를 쓰지 않았다.
         let stale = observed(State::Blocked, Some("home"), true);
         assert!(!settled(&stale, KILLSWITCH_GRACE));
+    }
+
+    #[test]
+    fn a_connection_that_has_not_written_its_state_is_starting() {
+        // 상태 파일이 없으면 소유권 이름이 있어도(이름과 상태 쓰기 사이) 시작하는 중이다.
+        for holder_missing in [true, false] {
+            let mut off = observed(State::Disconnected, None, false);
+            assert!(mark_starting(&mut off, "home", holder_missing));
+            assert_eq!(off.exit.as_deref(), Some("home"));
+            assert_eq!(check_disconnect(Some(&off), State::Connecting), Ok(true));
+            assert!(check_disconnect(Some(&off), State::Disconnected).is_err());
+            assert!(!settled(&off, KILLSWITCH_GRACE));
+            let refused = plan_connect(&off, "home", false).unwrap_err();
+            assert_eq!(refused.kind, Some(Kind::Busy));
+        }
+        // 막힌 채 다시 연결할 때는 앞 연결의 BLOCKED가 읽힌다. 차단은 읽은 값 그대로 둔다.
+        let mut stale = observed(State::Blocked, Some("home"), true);
+        assert!(mark_starting(&mut stale, "home", true));
+        assert_eq!(stale.state, State::Connecting);
+        assert!(stale.killswitch_active);
+        // 소유권을 얻고 상태를 쓴 연결은 읽은 그대로다.
+        let mut blocked = observed(State::Blocked, Some("home"), true);
+        assert!(!mark_starting(&mut blocked, "home", false));
+        assert_eq!(blocked.state, State::Blocked);
     }
 
     #[test]
