@@ -101,6 +101,14 @@ if ($code -ne 0) { "경고: 차단은 풀었지만 디스크에 저장하지 못
 if ($unknown) { "차단은 풀렸지만 끝내지 않은 homevpn 프로세스($($unknown.Id -join ', '))가 보호 없는 연결을 유지하고 있을 수 있음. Windows를 다시 시작하고, 그 뒤에도 막혀 있으면 연결하지 말고 이 스크립트를 다시 실행할 것" }
 
 if ($StateDir) {
+    # 지우기만 하면 곧바로 전원이 끊겼을 때 되살아나 막힌 것으로 보인다. 해제됨 표시(homevpn의 RELEASED와 같은 값)를 덮어써 디스크에 내린 뒤 지운다
+    $path = Join-Path $StateDir 'state.json'
+    if (Test-Path -LiteralPath $path) {
+        try {
+            $file = [IO.File]::Open((Convert-Path -LiteralPath $path), 'Truncate', 'Write')
+            try { $mark = [Text.Encoding]::ASCII.GetBytes('RELEASED'); $file.Write($mark, 0, $mark.Length); $file.Flush($true) } finally { $file.Dispose() }
+        } catch { "경고: 해제한 것을 상태 파일에 저장하지 못함($_). 곧바로 PC가 꺼지면 다시 켰을 때 막힌 것으로 보일 수 있음. 그때는 homevpn disconnect를 실행할 것" }
+    }
     foreach ($name in 'state.json', 'state.tmp') {
         $path = Join-Path $StateDir $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
