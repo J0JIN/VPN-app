@@ -108,7 +108,7 @@ fn socket_address(address: SocketAddrV4) -> SOCKADDR_IN {
 
 const FAULT_ATTEMPTS: usize = 5;
 
-/// 소켓을 가로채는 보안 프로그램이 있는 PC에서 connect가 가끔 10014로 실패하고, 같은 소켓으로 바로 다시 하면 된다(이 개발 PC에서 확인).
+/// 소켓을 가로채는 보안 프로그램이 있는 PC에서 TCP의 bind와 connect가 가끔 10014로 실패하고, 같은 소켓으로 바로 다시 하면 된다(이 개발 PC에서 확인).
 /// 아무것도 보내기 전의 실패라 다시 해도 요청이 두 번 가지 않는다. 다른 오류는 다시 하지 않는다.
 fn retry_fault(mut call: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     for _ in 1..FAULT_ATTEMPTS {
@@ -131,9 +131,12 @@ fn start_connect(local: Ipv4Addr, address: SocketAddrV4) -> std::io::Result<TcpS
     stream.set_nonblocking(true)?;
     let size = size_of::<SOCKADDR_IN>() as i32;
     let local = socket_address(SocketAddrV4::new(local, 0));
-    if unsafe { bind(raw, (&local as *const SOCKADDR_IN).cast(), size) } != 0 {
-        return Err(last_error());
-    }
+    retry_fault(
+        || match unsafe { bind(raw, (&local as *const SOCKADDR_IN).cast(), size) } {
+            0 => Ok(()),
+            _ => Err(last_error()),
+        },
+    )?;
     let remote = socket_address(address);
     retry_fault(|| {
         if unsafe { connect(raw, (&remote as *const SOCKADDR_IN).cast(), size) } == 0 {
