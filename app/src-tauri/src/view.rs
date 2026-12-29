@@ -83,6 +83,11 @@ const RELEASE_SHOWS_LEAVING_AT_ONCE: bool = true;
 /// 서비스가 연결을 시작하는 중(pending: connect)이 이만큼 이어지면 취소 버튼을 보인다(명세 15.10절의 4).
 /// 평소의 몇 초 동안 떴다가 연결 중 화면의 같은 버튼으로 바뀌는 것을 피한다.
 const START_CANCEL_AFTER_SECONDS: u64 = 10;
+/// "해제하는 중"이 이만큼 이어지면 "곧 끝납니다"라고 말하지 않는다. 늦은 취소 버튼과 같은 값이다.
+const LEAVING_LONG_AFTER_SECONDS: u64 = 10;
+/// 손 복구를 가리키는 끝 문장. 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고
+/// 이 문장이 쓰이는 화면은 그 상태인지 모른다. 다시 시작한 뒤 앱의 해제를 먼저 권한다.
+const BY_HAND_AFTER_RESTART: &str = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
 const START_CANCEL_HINT: &str = "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분쯤 걸립니다.";
 
 const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니다";
@@ -1032,23 +1037,23 @@ fn main(
             band: "보호 여부 알 수 없음".into(),
             band_icon: "ask",
             todo: Some(Notice {
-                text: "사용 설명서의 설치 절차를 따라 서비스를 설치한 뒤 \"다시 확인\"을 누르세요. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.".into(),
+                // 서비스가 없으면 앱에서 해제할 길이 없다. 그 구절을 뺀다.
+                text: "사용 설명서의 설치 절차를 따라 서비스를 설치한 뒤 \"다시 확인\"을 누르세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 사용 설명서의 손 복구 절차를 따르세요.".into(),
                 ..Notice::default()
             }),
             actions: vec![action("다시 확인", "recheck", "pri")],
             ..View::default()
         },
         Screen::Unknown(reach) => {
-            let manual = "인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
             let (state, todo, actions) = match reach {
                 Reach::Stopped => (
                     "멈춰 있습니다",
-                    format!("\"서비스 시작\"으로 켜세요. 켜지지 않으면 PC를 다시 시작하세요. {manual}"),
+                    format!("\"서비스 시작\"으로 켜세요. 켜지지 않으면 PC를 다시 시작하세요. {BY_HAND_AFTER_RESTART}"),
                     vec![action("서비스 시작", "start", "pri")],
                 ),
                 _ => (
                     "응답하지 않습니다",
-                    format!("PC를 다시 시작하세요. {manual}"),
+                    format!("PC를 다시 시작하세요. {BY_HAND_AFTER_RESTART}"),
                     Vec::new(),
                 ),
             };
@@ -1094,6 +1099,10 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
     // 서울 연결의 취소는 진행 중인 검증이 끝나야 끝난다.
     let slow = cancel && exit.is_some_and(|exit| !exit.home);
     let late = late(memory, now);
+    let long = memory
+        .leaving
+        .as_ref()
+        .is_some_and(|leaving| now.saturating_sub(leaving.since) >= LEAVING_LONG_AFTER_SECONDS);
     let (band, band_icon) = if open {
         (LEAKING_BAND, "warn")
     } else if late {
@@ -1114,7 +1123,9 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
             band: band.into(),
             band_icon,
             todo: Some(Notice {
-                text: "조금 더 기다려도 끝나지 않으면 PC를 다시 시작하세요. 인터넷이 막힌 채면 사용 설명서의 손 복구 절차를 따르세요.".into(),
+                text: format!(
+                    "조금 더 기다려도 끝나지 않으면 PC를 다시 시작하세요. {BY_HAND_AFTER_RESTART}"
+                ),
                 ..Notice::default()
             }),
             // 해제하는 중에 다시 보낸 해제는 서비스가 바로 거부한다. 그래서 "다시 해제" 버튼을 두지 않는다.
@@ -1138,9 +1149,12 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
                 "서비스가 연결 시작을 마치는 대로 취소합니다.".into()
             }
             (true, Some(seconds)) => {
-                format!("진행 중인 확인이 끝나야 취소됩니다. 최대 {seconds}초 걸립니다.")
+                format!("진행 중인 확인(최대 {seconds}초)이 끝난 뒤에 취소됩니다.")
             }
-            (true, None) => "진행 중인 확인이 끝나야 취소됩니다.".into(),
+            (true, None) => "진행 중인 확인이 끝난 뒤에 취소됩니다.".into(),
+            (false, _) if long => {
+                "평소보다 오래 걸리고 있습니다. 끝날 때까지 기다려 주세요.".into()
+            }
             (false, _) => "곧 끝납니다.".into(),
         })],
         band: band.into(),
@@ -1175,7 +1189,7 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
 
 fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
     let shown = "지금 상태는 이 화면에 보이는 대로입니다.";
-    let by_hand = "인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+    let by_hand = "인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
     let (title, text) = match failure.kind {
         FailureKind::ConnectStopped => (
             "연결되지 않았습니다".into(),
@@ -2553,6 +2567,63 @@ mod tests {
     }
 
     #[test]
+    fn 손_복구는_다시_시작하고_앱에서_해제해_본_뒤에_권한다() {
+        // 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고, 이 화면들은 그 상태인지 모른다.
+        let after_restart = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+        let todo = |observed: &Observed, memory: &Memory, now| {
+            view(observed, memory, now).todo.unwrap().text
+        };
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let mut leaving = memory();
+        leaving.pressed_disconnect(&connected, NOW);
+        assert_eq!(
+            todo(&connected, &leaving, NOW + late_seconds(&leaving) + 1),
+            format!("조금 더 기다려도 끝나지 않으면 PC를 다시 시작하세요. {after_restart}")
+        );
+        assert_eq!(
+            todo(&Observed::Unreachable(Reach::Stopped), &memory(), NOW),
+            format!(
+                "\"서비스 시작\"으로 켜세요. 켜지지 않으면 PC를 다시 시작하세요. {after_restart}"
+            )
+        );
+        assert_eq!(
+            todo(&Observed::Unreachable(Reach::Hung), &memory(), NOW),
+            format!("PC를 다시 시작하세요. {after_restart}")
+        );
+        // 서비스가 없으면 앱에서 해제할 길이 없다.
+        assert_eq!(
+            todo(&Observed::Unreachable(Reach::NotInstalled), &memory(), NOW),
+            "사용 설명서의 설치 절차를 따라 서비스를 설치한 뒤 \"다시 확인\"을 누르세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 사용 설명서의 손 복구 절차를 따르세요."
+        );
+    }
+
+    #[test]
+    fn 해제하는_중이_길어지면_곧_끝난다고_말하지_않는다() {
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        let mut memory = memory();
+        memory.pressed_disconnect(&connected, NOW);
+        let said = |view: View| {
+            view.sub
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let sub = |now| said(view(&connected, &memory, now));
+        assert_eq!(sub(NOW + LEAVING_LONG_AFTER_SECONDS - 1), "곧 끝납니다.");
+        assert_eq!(
+            sub(NOW + LEAVING_LONG_AFTER_SECONDS),
+            "평소보다 오래 걸리고 있습니다. 끝날 때까지 기다려 주세요."
+        );
+        // 서울 연결의 취소는 확인의 한도만 말한다. 취소 전체가 그 안에 끝난다고 읽히지 않게.
+        let (observed, mut memory) = pending("seoul", true, false, NOW);
+        memory.connect_timeout_seconds = Some(15);
+        assert_eq!(
+            said(view(&observed, &memory, NOW + 30)),
+            "진행 중인 확인(최대 15초)이 끝난 뒤에 취소됩니다."
+        );
+    }
+
+    #[test]
     fn 해제를_누르면_서비스가_알리기_전에도_보호_중이라고_말하지_않는다() {
         let connected = Observed::Active(active("home", ActiveState::Connected));
         let mut memory = memory();
@@ -2622,10 +2693,10 @@ mod tests {
             .contains("어느 출구"));
         let (title, body) = text(FailureKind::Cancel, unsent, &blocked);
         assert_eq!(title, "취소하지 못했습니다");
-        assert_eq!(body, "서비스에 닿지 못해 취소 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(body, "서비스에 닿지 못해 취소 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         let (title, body) = text(FailureKind::Release, unanswered, &blocked);
         assert_eq!(title, "해제 명령의 답을 받지 못했습니다");
-        assert_eq!(body, "해제되지 않았을 수 있습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 다시 해제하세요. 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(body, "해제되지 않았을 수 있습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 다시 해제하세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         assert_eq!(
             text(FailureKind::Cancel, unanswered, &blocked).0,
             "취소 명령의 답을 받지 못했습니다"
@@ -2641,6 +2712,16 @@ mod tests {
         assert!(text(FailureKind::Release, None, &unconfigured(false))
             .1
             .starts_with("보호되지 않는 상태 그대로입니다."));
+        // 안전하게 끌 수 없어 멈춘 해제: 막힌 꺼짐(설정을 못 읽어도)은 막혔다고 말하고,
+        // 차단과 연결 프로세스가 함께 있는 화면은 막혔다고 말하지 않는다(명세 15.15절).
+        let held = FailureKind::NotHeld(Stopped::Release);
+        let no_config = Observed::OffBlocked(Config::Missing, Vpn::Off);
+        assert!(text(held, None, &no_config)
+            .1
+            .contains(" 인터넷은 막혀 있습니다. "));
+        assert!(text(held, None, &unconfigured(true))
+            .1
+            .contains(" 지금 상태는 이 화면에 보이는 대로입니다. "));
         let stopped = Observed::Unreachable(Reach::Stopped);
         let (title, _) = text(FailureKind::Start, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
