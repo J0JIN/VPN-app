@@ -242,7 +242,11 @@ impl Commands {
         let (mut child, recorded) = start(&load_config()?, exit)?;
         let settled = match recorded {
             Ok(()) => self.wait_until_settled(&config, &mut child),
-            Err(error) => Err(stop_unrecorded(&child, &error)),
+            Err(error) => Err(stop_unrecorded(
+                &child,
+                &error,
+                net::tunnel_holds_driver_alone(),
+            )),
         };
         // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
@@ -595,8 +599,14 @@ fn start(config: &Config, exit: &str) -> Result<(Child, Result<(), String>), Str
 
 /// 기록하지 못한 연결은 명령줄의 해제나 다시 시작한 서비스가 찾지 못해 해제한 뒤에 연결될 수 있다. 끝내고 실패의 이유를 돌려준다.
 /// 상태를 차단보다 먼저 쓰므로 그 사이 차단이 걸렸으면 막힌 것으로 보이고 해제로 풀린다.
-fn stop_unrecorded(child: &Child, error: &str) -> String {
-    match end(child.id(), child.as_raw_handle(), EXIT_GRACE) {
+/// 그 프로세스의 터널만 드라이버를 쥐고 있으면(unsafe_to_end) 끝내지 않는다. 드라이버가 내려가 Windows가 멈출 수 있다.
+fn stop_unrecorded(child: &Child, error: &str, unsafe_to_end: bool) -> String {
+    let ended = if unsafe_to_end {
+        Err("WireGuard 드라이버를 안전하게 내리지 못함".into())
+    } else {
+        end(child.id(), child.as_raw_handle(), EXIT_GRACE)
+    };
+    match ended {
         Ok(_) => format!(
             "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: {error}"
         ),
@@ -849,7 +859,10 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        let answer = stop_unrecorded(&child, "디스크 가득 참");
+        let answer = stop_unrecorded(&child, "디스크 가득 참", true);
+        assert!(answer.contains("끝내지 못해 연결될 수 있음"));
+        assert_eq!(child.try_wait().unwrap(), None);
+        let answer = stop_unrecorded(&child, "디스크 가득 참", false);
         assert_eq!(
             answer,
             "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: 디스크 가득 참"
