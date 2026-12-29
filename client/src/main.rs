@@ -412,11 +412,12 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
         Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
         Err(error) => block(config, &mut saved, Event::VerificationFailed, error)?,
     }
-    if let Err(error) = store(config, &saved) {
-        #[cfg(windows)]
+    let stored = store(config, &saved);
+    #[cfg(windows)]
+    if stored.is_err() {
         close_tunnel(config, &mut saved)?;
-        return Err(error);
     }
+    stored?;
     match &saved.error {
         None => {
             log(&format!("{name}: CONNECTED"));
