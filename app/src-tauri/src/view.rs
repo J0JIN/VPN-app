@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::memory::{Failure, FailureKind, Lost, Memory, Unresolved};
+use crate::memory::{Failure, FailureKind, Lost, Memory, Stopped, Unresolved};
 use crate::service::{Active, ActiveState, Kind, Path};
 
 /// 서비스가 답하지 않을 때의 네 모습.
@@ -1248,6 +1248,20 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             }
             .to_string()),
             }
+        }
+        // 손 복구와 "다시 해 보고"를 권하지 않는다. 가운데 문장은 다시 조회한 상태로 고른다.
+        FailureKind::NotHeld(stopped) => {
+            let (title, first) = match stopped {
+                Stopped::Release => ("해제하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다."),
+                Stopped::Cancel => ("취소하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다."),
+                Stopped::ReleaseThenConnect => ("해제하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."),
+                Stopped::Connect => ("연결을 시작하지 못했습니다", "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."),
+            };
+            let now = match screen {
+                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다.",
+                _ => shown,
+            };
+            (title.into(), format!("{first} {now} PC를 다시 시작한 뒤 다시 해 보세요."))
         }
         FailureKind::Busy => (
             "지금은 할 수 없습니다".into(),

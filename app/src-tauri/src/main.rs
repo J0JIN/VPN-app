@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use memory::{Failure, FailureKind, Lost, Memory};
+use memory::{Failure, FailureKind, Lost, Memory, Stopped};
 use service::{ActiveState, Exits, Health, Refused, Reply, Unreachable};
 use view::{Config, Observed, Reach, View, Vpn};
 
@@ -37,6 +37,15 @@ const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
 /// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(60초)보다 길다.
 /// 연결의 답을 기다리는 시간과 같게 둔다(같은 시작을 기다린다).
 const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 75;
+
+/// 실패한 해제가 어떤 해제였는지.
+#[derive(Clone, Copy, PartialEq)]
+enum Release {
+    Plain,
+    Cancel,
+    /// "해제 후 다시 연결"의 해제.
+    ThenConnect,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
@@ -205,7 +214,7 @@ struct Worker {
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
     reconnecting: bool,
     /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
-    deferred: Vec<(Sent, Refused, bool, Pressed)>,
+    deferred: Vec<(Sent, Refused, Release, Pressed)>,
     /// 명령을 보낼 때의 증거. 명령의 결과와 함께 간다.
     command_pressed: Pressed,
     release_pressed: Pressed,
@@ -386,7 +395,12 @@ impl Worker {
             if sent != Sent::Disconnect && self.releasing {
                 continue;
             }
-            let cancel = sent == Sent::Disconnect && self.release_is_cancel;
+            // 실패하면 예약이 지워진다(forget). 그 전에 어떤 해제였는지 적어 둔다.
+            let release = match sent {
+                Sent::Disconnect if self.release_is_cancel => Release::Cancel,
+                Sent::Disconnect if self.then_connect.is_some() => Release::ThenConnect,
+                _ => Release::Plain,
+            };
             match &result {
                 // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
                 // (끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다).
@@ -410,7 +424,7 @@ impl Worker {
                 }
             }
             if let Err(refused) = result {
-                refusals.push((sent, refused, cancel, pressed));
+                refusals.push((sent, refused, release, pressed));
             }
         }
         self.seen(asked);
@@ -418,19 +432,25 @@ impl Worker {
         // (서비스가 죽었다 다시 떠 그대로이면 명령이 되지 않은 것을 알려야 한다).
         let mut waiting = std::mem::take(&mut self.deferred);
         waiting.extend(refusals);
-        for (sent, refused, cancel, pressed) in waiting {
+        for (sent, refused, release, pressed) in waiting {
             if !self.memory.unanswered || sent == Sent::Start {
-                self.refused(sent, refused, cancel, &pressed);
+                self.refused(sent, refused, release, &pressed);
             } else {
-                self.deferred.push((sent, refused, cancel, pressed));
+                self.deferred.push((sent, refused, release, pressed));
             }
         }
         true
     }
 
-    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed: &Pressed) {
+    fn refused(&mut self, sent: Sent, refused: Refused, release: Release, pressed: &Pressed) {
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
+            (Refused::NotHeld(_), Sent::Connect) => FailureKind::NotHeld(Stopped::Connect),
+            (Refused::NotHeld(_), Sent::Disconnect) => FailureKind::NotHeld(match release {
+                Release::Plain => Stopped::Release,
+                Release::Cancel => Stopped::Cancel,
+                Release::ThenConnect => Stopped::ReleaseThenConnect,
+            }),
             // "해제 후 다시 연결"의 연결이 거부됐다. 해제는 끝났으니 "상태는 그대로"가 아니다. 버려진 다시 연결처럼 말한다(명세 15.12절).
             (Refused::Failed(_) | Refused::NoConfig(_) | Refused::Stale(_), Sent::Connect)
                 if self.reconnecting =>
@@ -439,7 +459,7 @@ impl Worker {
             }
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
             (_, Sent::Connect) => FailureKind::Connect,
-            (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
+            (_, Sent::Disconnect) if release == Release::Cancel => FailureKind::Cancel,
             (_, Sent::Disconnect) => FailureKind::Release,
             (Refused::Disabled(_), Sent::Start) => FailureKind::StartDisabled,
             (_, Sent::Start) => FailureKind::Start,
@@ -496,6 +516,7 @@ impl Worker {
                 kind,
                 detail: match refused {
                     Refused::Failed(detail)
+                    | Refused::NotHeld(detail)
                     | Refused::Disabled(detail)
                     | Refused::Stale(detail)
                     | Refused::NoConfig(detail) => detail,

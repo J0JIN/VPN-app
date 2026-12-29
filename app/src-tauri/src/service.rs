@@ -106,6 +106,8 @@ pub enum Refused {
     Stale(String),
     /// 서비스가 "사용 안 함"으로 설정돼 시작되지 않았다(Windows의 실패 번호 1058). Windows가 알린 문장.
     Disabled(String),
+    /// 서비스가 WireGuard 드라이버를 안전하게 내릴 수 없어 멈췄다(driver_not_held). 서비스가 알린 문장.
+    NotHeld(String),
     /// 다른 연결이나 해제를 처리하는 중이다. 다시 조회해 그 화면을 보이면 된다.
     Busy,
 }

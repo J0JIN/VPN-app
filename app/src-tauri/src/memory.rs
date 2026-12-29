@@ -50,6 +50,18 @@ pub enum FailureKind {
     StartDisabled,
     /// 서비스가 다른 연결이나 해제를 처리하는 중이라 거부했다.
     Busy,
+    /// 서비스가 VPN을 안전하게 끌 수 없어 멈췄다(driver_not_held). 손 복구를 권하지 않는다.
+    NotHeld(Stopped),
+}
+
+/// driver_not_held로 멈춘 명령.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Release,
+    Cancel,
+    /// "해제 후 다시 연결"의 해제. 연결은 보내지 않았다.
+    ReleaseThenConnect,
+    Connect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

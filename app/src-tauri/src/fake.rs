@@ -20,6 +20,7 @@
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 //!   fail disabled                          다음 서비스 시작이 "사용 안 함"으로 실패한다
+//!   fail held                              다음 연결이나 해제가 driver_not_held로 실패하고 차단됨으로 남는다
 //!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
@@ -211,6 +212,16 @@ impl Fake {
         self.service.is_empty() || self.service == "ok"
     }
 
+    /// 드라이버를 내리지 못한 서비스는 차단을 둔 채 멈춘다.
+    fn not_held(&mut self) -> Refused {
+        if let Some(active) = &mut self.active {
+            active.state = ActiveState::Blocked;
+        }
+        Refused::NotHeld(
+            "WireGuard 드라이버를 안전하게 내릴 수 없음. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것".into(),
+        )
+    }
+
     fn failing(&mut self, command: &str) -> bool {
         if self.fail.as_deref() == Some(command) {
             self.fail = None;
@@ -319,6 +330,9 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
         if fake.lose.take_if(|lose| lose == "connect").is_some() {
             return Err(Refused::Unknown);
         }
+        if fake.failing("held") {
+            return Err(fake.not_held());
+        }
         if fake.failing("connect") {
             return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
         }
@@ -357,6 +371,9 @@ pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refu
         }
         if fake.lose.take_if(|lose| lose == "disconnect").is_some() {
             return Err(Refused::Unknown);
+        }
+        if fake.failing("held") {
+            return Err(fake.not_held());
         }
         if fake.failing("disconnect") {
             return Err(Refused::Failed("차단표 삭제 실패".into()));

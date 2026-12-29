@@ -565,3 +565,95 @@ fn 창이_앞에_없을_때_뜬_실패_상자는_한_번_알린다() {
     assert_eq!(flow.toasts.len(), 2);
     assert_eq!(flow.toasts[1], "지금은 할 수 없습니다");
 }
+
+const NOT_HELD_END: &str = "PC를 다시 시작한 뒤 다시 해 보세요.";
+
+fn not_held() -> Refused {
+    Refused::NotHeld("드라이버를 내릴 수 없음".into())
+}
+
+#[test]
+fn 안전하게_끌_수_없어_멈춘_해제는_다시_시작을_권한다() {
+    // driver_not_held(WS-06). 손 복구와 "다시 해 보고"를 권하지 않는다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(not_held()));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {NOT_HELD_END}")
+    );
+    assert!(failure.detail.unwrap().ends_with("드라이버를 내릴 수 없음"));
+    assert_eq!(failure.action, None);
+    // 알림은 처음 차단됨이 된 것과 그 상자의 것, 둘이다. 한 번에 하나씩 나간다.
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert_eq!(flow.toasts.len(), 2, "{:?}", flow.toasts);
+    assert_eq!(flow.toasts[1], "해제하지 못했습니다");
+    // 여느 실패 상자처럼 다음 조작에 사라진다.
+    flow.act("disconnect", None);
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 안전하게_끌_수_없어_멈춘_취소는_보이는_상태를_가리킨다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connecting));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(not_held()));
+    flow.poll(Svc::On(ActiveState::Connecting));
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("취소하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다. 지금 상태는 이 화면에 보이는 대로입니다. {NOT_HELD_END}")
+    );
+}
+
+#[test]
+fn 안전하게_끌_수_없어_멈춘_해제_후_다시_연결은_상자_하나로_말하고_연결을_보내지_않는다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Err(not_held()));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 인터넷은 막혀 있습니다. {NOT_HELD_END}")
+    );
+    // 뒤에 꺼짐을 봐도 예약한 연결은 나가지 않고, 버려진 다시 연결의 상자도 뜨지 않는다.
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.commanding);
+    assert_ne!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
+    assert!(
+        flow.toasts
+            .iter()
+            .all(|title| title != "다시 연결하지 못했습니다"),
+        "{:?}",
+        flow.toasts
+    );
+}
+
+#[test]
+fn 막힘에서_안전하게_정리할_수_없어_멈춘_다시_연결은_다시_시작을_권한다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Err(not_held()));
+    flow.poll(Svc::On(ActiveState::Blocked));
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다. 인터넷은 막혀 있습니다. {NOT_HELD_END}")
+    );
+    assert_eq!(
+        flow.toasts.last().map(String::as_str),
+        Some("연결을 시작하지 못했습니다")
+    );
+}
