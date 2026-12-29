@@ -40,6 +40,7 @@ mod turn;
 use config::{Config, Exit};
 use plan::{Event, PathMode, Saved, State};
 use std::fs;
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,7 +53,8 @@ const USAGE: &str =
 const USAGE: &str = "사용법: homevpn connect <출구 이름> [--path auto|direct|relay] | status [--json] | disconnect | service install <사용자 SID> | service uninstall";
 
 fn log(message: &str) {
-    eprintln!("homevpn: {message}");
+    // eprintln은 쓰지 못하면 패닉한다. 디스크가 차 기록 파일에 못 써도 연결 프로세스가 끝나면 안 된다.
+    let _ = writeln!(std::io::stderr(), "homevpn: {message}");
 }
 
 fn now_unix() -> u64 {
@@ -247,11 +249,16 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
     if net::tunnel_unheld() {
-        lower_when_blocked(
-            net::killswitch_present,
-            net::restore_home_killswitch,
-            net::lower_tunnel,
-        );
+        let lower = || {
+            lower_when_blocked(
+                net::killswitch_present,
+                net::restore_home_killswitch,
+                net::lower_tunnel,
+            )
+        };
+        if let Err(error) = lower() {
+            log(&error);
+        }
         let cause = saved.error.take();
         // 상태를 쓰지 못해도 기다린다. 그동안 조회는 터널이 응답하지 않는 것으로 본다.
         let record = |saved: &mut Saved, error: String| {
@@ -271,6 +278,12 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
             },
         );
         net::wait_until_held();
+        // 앞에서 걸지 못했거나, 기다리는 사이 다른 프로그램이 차단을 지웠을 수 있다.
+        keep_until_blocked(
+            || lower().is_ok(),
+            net::disconnect_requested,
+            Duration::from_secs(1),
+        );
         net::remove_tunnel()?;
         record(
             saved,
@@ -281,23 +294,35 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
     net::remove_tunnel()
 }
 
+/// 막힘으로 끝날 때는 차단이 걸린 것을 확인할 때까지 터널을 지우지 않는다. 지우면 터널로 가던 것이 평문으로 나간다.
+/// 해제를 요청받았으면 기다리지 않는다. 차단이 풀리는 것이 뜻한 결과다.
+#[cfg(windows)]
+fn keep_until_blocked(
+    mut lower: impl FnMut() -> bool,
+    released: impl Fn() -> bool,
+    interval: Duration,
+) {
+    while !released() && !lower() {
+        std::thread::sleep(interval);
+    }
+}
+
 /// 차단이 걸린 것을 확인한 뒤에만 터널을 내린다. 다른 프로그램이 지웠으면 다시 걸고, 걸지 못하면 터널을 둔다.
 #[cfg(windows)]
 fn lower_when_blocked(
     blocked: impl Fn() -> bool,
     restore: impl FnOnce() -> Result<(), String>,
     lower: impl FnOnce(),
-) {
+) -> Result<(), String> {
+    let restored = if blocked() { Ok(()) } else { restore() };
     if !blocked() {
-        if let Err(error) = restore() {
-            log(&format!("차단표가 없어 다시 걸다가 실패: {error}"));
-        }
+        let cause = restored.err().unwrap_or_default();
+        return Err(format!(
+            "차단을 확인하지 못해 터널을 내리지 않음. 지금 내리면 보호되지 않은 채 나감. {cause}"
+        ));
     }
-    if blocked() {
-        lower();
-    } else {
-        log("차단을 확인하지 못해 터널을 내리지 않음. 지금 내리면 보호되지 않은 채 나감");
-    }
+    lower();
+    Ok(())
 }
 
 fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
@@ -696,7 +721,7 @@ mod tests {
         ] {
             let blocked = std::cell::Cell::new(present);
             let done = std::cell::RefCell::new(Vec::new());
-            lower_when_blocked(
+            let lowered = lower_when_blocked(
                 || blocked.get(),
                 || {
                     done.borrow_mut().push("다시 걺");
@@ -706,6 +731,25 @@ mod tests {
                 || done.borrow_mut().push("내림"),
             );
             assert_eq!(done.into_inner(), expected);
+            assert_eq!(lowered.is_ok(), expected.contains(&"내림"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_tunnel_until_blocked_or_released() {
+        // (몇 번째에 차단이 걸리는지, 몇 번 해 본 뒤 해제를 요청받는지) -> 해 본 횟수
+        for (blocked_at, released_after, expected) in [(1, 9, 1), (3, 9, 3), (9, 2, 2), (9, 0, 0)] {
+            let tried = std::cell::Cell::new(0);
+            keep_until_blocked(
+                || {
+                    tried.set(tried.get() + 1);
+                    tried.get() >= blocked_at
+                },
+                || tried.get() >= released_after,
+                Duration::ZERO,
+            );
+            assert_eq!(tried.get(), expected);
         }
     }
 

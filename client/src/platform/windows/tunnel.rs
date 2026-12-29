@@ -189,11 +189,15 @@ pub fn remove_leftover(guid: &GUID) -> Result<(), String> {
     }
 }
 
-/// 이 GUID의 어댑터가 살아 있는지. wireguard.dll을 부르지 않아 드라이버를 올리거나 내리지 않는다.
-pub fn present(guid: &GUID) -> bool {
+/// 이 GUID의 어댑터가 살아 있는지. 확인하지 못하면 None. wireguard.dll을 부르지 않아 드라이버를 올리거나 내리지 않는다.
+pub fn present(guid: &GUID) -> Option<bool> {
     let id = wide(&device_id(guid));
     let mut device = 0;
-    unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS }
+    match unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
+        CR_SUCCESS => Some(true),
+        CR_NO_SUCH_DEVNODE => Some(false),
+        _ => None,
+    }
 }
 
 fn leftover_error(action: &str, code: u32) -> String {

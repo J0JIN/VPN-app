@@ -326,7 +326,7 @@ pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
 
 /// 연결의 어댑터가 살아 있고, 쥐는 프로세스가 있지만 아직 쥐지 못했는지.
 fn hold_pending() -> bool {
-    tunnel::present(&ADAPTER_GUID) && matches!(driver_holder(), Ok(Some(false)))
+    tunnel::present(&ADAPTER_GUID) != Some(false) && matches!(driver_holder(), Ok(Some(false)))
 }
 
 /// 연결 프로세스가 자기 어댑터를 바로 지울지. 명령줄로만 연결했으면 쥐는 프로세스가 없는 것이 보통이라 전처럼 지운다.
@@ -340,8 +340,9 @@ fn may_remove_now(holder: &Result<Option<bool>, String>, by_service: bool) -> bo
 }
 
 /// 연결의 어댑터가 살아 있고 드라이버를 쥔 프로세스가 없는지. 이때 연결 프로세스를 끝내면 드라이버가 내려간다.
+/// 어댑터를 확인하지 못하면 살아 있는 것으로 본다.
 pub fn tunnel_holds_driver_alone() -> bool {
-    tunnel::present(&ADAPTER_GUID) && !matches!(driver_holder(), Ok(Some(true)))
+    tunnel::present(&ADAPTER_GUID) != Some(false) && !matches!(driver_holder(), Ok(Some(true)))
 }
 
 /// 이 프로세스가 지금 터널을 지우면 드라이버가 내려가는지.
@@ -405,7 +406,7 @@ fn wait_for_tunnel(error: String) -> Result<(), String> {
     let failed = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        if tunnel::present(&ADAPTER_GUID) {
+        if tunnel::present(&ADAPTER_GUID) == Some(true) {
             return Ok(());
         }
         if failed.elapsed() >= HOLD_IDLE && holder_missing() {

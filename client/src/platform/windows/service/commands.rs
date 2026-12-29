@@ -31,6 +31,8 @@ const START_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 /// 드라이버를 쥐는 프로세스를 연결이 기다려 주는 시간.
 const KEEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 새로 띄운 쥐는 프로세스가 이름을 차지할 때까지 해제가 기다리는 시간.
+const HOLDER_START: Duration = Duration::from_secs(1);
 /// 해제가 끝난 뒤 연결 프로세스가 사라지기를 기다리는 시간. 소유권 이름이 먼저 사라진다.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -299,8 +301,14 @@ impl Commands {
         let observed = self.observe().ok();
         let observed = observed.as_ref().map(|(observed, _)| observed);
         let seen_checked = requests::check_disconnect(observed, seen)?;
-        // 누가 끝냈으면 연결 프로세스가 어댑터를 지우지 못하고 기다린다.
-        replace_missing_driver_holder();
+        // 누가 끝냈으면 연결 프로세스가 어댑터를 지우지 못하고 기다린다. 명령줄로 띄운 연결은 쥐는 프로세스가 없으면
+        // 바로 지우므로, 새 프로세스가 드라이버를 올리는 때와 겹치지 않게 이름을 차지할 때까지 본다.
+        if replace_missing_driver_holder() {
+            let deadline = Instant::now() + HOLDER_START;
+            while net::driver_holder() == Ok(None) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
         let Ok(config) = load_config() else {
             release().map_err(disconnect_failure)?;
@@ -335,11 +343,22 @@ pub fn keep_running_connection() {
     }
 }
 
-/// 연결이 떠 있는데 드라이버를 쥐는 프로세스가 사라졌으면 다시 띄운다. 쥐기를 기다리지는 않는다.
-fn replace_missing_driver_holder() {
-    if net::driver_holder() == Ok(None) && !net::holder_missing() {
-        let _ = spawn_driver_holder();
+/// 연결이 떠 있는데 드라이버를 쥐는 프로세스가 사라졌으면 다시 띄운다. 띄웠으면 true. 쥐기를 기다리지는 않는다.
+fn replace_missing_driver_holder() -> bool {
+    if net::driver_holder() != Ok(None) || net::holder_missing() {
+        return false;
     }
+    let Err(error) = spawn_driver_holder() else {
+        return true;
+    };
+    if let Ok(config) = load_config() {
+        note_holder_failure(&log_path(&config, "service"), &error);
+    }
+    false
+}
+
+fn note_holder_failure(log: &Path, error: &str) {
+    let _ = std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n"));
 }
 
 /// 쥐지 못해도 연결은 계속한다. 기록은 마지막 실패 하나만 남고, 쥐면 지운다.
@@ -347,10 +366,10 @@ fn keep_driver_loaded(config: &Config) {
     let log = log_path(config, "service");
     // 설치한 뒤 첫 연결이면 상태 폴더가 아직 없다.
     let _ = std::fs::create_dir_all(&config.state_dir);
-    let _ = match wait_for_driver_holder(net::driver_holder, spawn_driver_holder) {
-        Ok(()) => std::fs::remove_file(log),
-        Err(error) => std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n")),
-    };
+    match wait_for_driver_holder(net::driver_holder, spawn_driver_holder) {
+        Ok(()) => drop(std::fs::remove_file(log)),
+        Err(error) => note_holder_failure(&log, &error),
+    }
 }
 
 /// 없으면 띄우고, 쥘 때까지 기다린다. 늦어도 끝내지 않는다. 만들던 어댑터가 사라지며 드라이버가 내려갈 수 있다.
@@ -738,6 +757,14 @@ mod tests {
         let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
         assert_eq!(answer["kind"], "driver_not_held");
         assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
+    }
+
+    #[test]
+    fn processes_know_that_the_service_started_them() {
+        let command = command(&["connect"]).unwrap();
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == net::STARTED_BY_SERVICE && value.is_some()));
     }
 
     fn long_process() -> Child {
