@@ -480,14 +480,15 @@ fn request_disconnect() -> Result<(), String> {
 /// 드라이버를 쥐지 못한 연결은 쥘 때까지 끝나지 않으므로 HOLD_WAIT만큼 더 기다린다.
 pub fn stop_holder(timeout: Duration) -> Result<(), String> {
     let started = Instant::now();
+    let mut limit = timeout;
     while !claim()? {
         with_holder(request_disconnect)?.transpose()?;
-        if started.elapsed() >= timeout {
+        // 한 번 늘린 한도는 쥔 뒤에도 그대로 둔다. 연결 프로세스는 쥔 것을 본 뒤에야 정리하고 끝난다.
+        if limit == timeout && started.elapsed() >= limit && hold_pending() {
+            limit += HOLD_WAIT;
+        }
+        if started.elapsed() >= limit {
             if hold_pending() {
-                if started.elapsed() < timeout + HOLD_WAIT {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
                 return Err(DRIVER_NOT_HELD.into());
             }
             return Err(
