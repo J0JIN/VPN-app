@@ -244,10 +244,8 @@ impl Commands {
         };
         // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
-        // 위의 기다림이 끝난 뒤 연결이 시작되기 전에 끝났을 수 있다. 연결이 떠 있을 때만 다시 띄운다.
-        if net::driver_holder() == Ok(None) && !net::holder_missing() {
-            let _ = spawn_driver_holder();
-        }
+        // 위의 기다림이 끝난 뒤 연결이 시작되기 전에 끝났을 수 있다.
+        replace_missing_driver_holder();
         settled?;
         Ok(json!({}))
     }
@@ -301,6 +299,8 @@ impl Commands {
         let observed = self.observe().ok();
         let observed = observed.as_ref().map(|(observed, _)| observed);
         let seen_checked = requests::check_disconnect(observed, seen)?;
+        // 누가 끝냈으면 연결 프로세스가 어댑터를 지우지 못하고 기다린다.
+        replace_missing_driver_holder();
         // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
         let Ok(config) = load_config() else {
             release().map_err(disconnect_failure)?;
@@ -332,6 +332,13 @@ pub fn keep_running_connection() {
     }
     if let Ok(config) = load_config() {
         keep_driver_loaded(&config);
+    }
+}
+
+/// 연결이 떠 있는데 드라이버를 쥐는 프로세스가 사라졌으면 다시 띄운다. 쥐기를 기다리지는 않는다.
+fn replace_missing_driver_holder() {
+    if net::driver_holder() == Ok(None) && !net::holder_missing() {
+        let _ = spawn_driver_holder();
     }
 }
 
@@ -464,6 +471,7 @@ fn command(arguments: &[&str]) -> Result<Command, String> {
     let mut command = Command::new(program);
     command
         .args(arguments)
+        .env(net::STARTED_BY_SERVICE, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);

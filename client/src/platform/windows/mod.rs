@@ -58,6 +58,8 @@ const ADMIN_ONLY: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const HOLD_WAIT: Duration = Duration::from_secs(20);
 /// 쥐지 못한 프로세스가 연결이 시작되기를 기다리는 시간.
 const HOLD_IDLE: Duration = Duration::from_secs(60);
+/// 서비스가 띄운 연결 프로세스에만 있는 환경 변수. 이 연결에는 드라이버를 쥐는 프로세스가 있어야 한다.
+pub const STARTED_BY_SERVICE: &str = "HOMEVPN_STARTED_BY_SERVICE";
 pub const DRIVER_NOT_HELD: &str = "WireGuard 드라이버를 안전하게 내리지 못해 해제를 멈춤. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것";
 
 /// 터널과 그 허용 필터. 필드는 적힌 순서로 놓이므로 허용이 먼저 사라진다.
@@ -327,10 +329,14 @@ fn hold_pending() -> bool {
     tunnel::present(&ADAPTER_GUID) && matches!(driver_holder(), Ok(Some(false)))
 }
 
-/// 연결 프로세스가 자기 어댑터를 바로 지울지. 쥐는 프로세스가 아예 없으면 서비스 없이 명령줄로만 연결한 것이라 전처럼 지운다.
-/// 확인하지 못하면 쥐지 못한 것으로 본다.
-fn may_remove_now(holder: &Result<Option<bool>, String>) -> bool {
-    matches!(holder, Ok(None | Some(true)))
+/// 연결 프로세스가 자기 어댑터를 바로 지울지. 명령줄로만 연결했으면 쥐는 프로세스가 없는 것이 보통이라 전처럼 지운다.
+/// 서비스가 띄운 연결에서 없으면 사라진 것이다. 확인하지 못해도 쥐지 못한 것으로 본다.
+fn may_remove_now(holder: &Result<Option<bool>, String>, by_service: bool) -> bool {
+    match holder {
+        Ok(Some(held)) => *held,
+        Ok(None) => !by_service,
+        Err(_) => false,
+    }
 }
 
 /// 연결의 어댑터가 살아 있고 드라이버를 쥔 프로세스가 없는지. 이때 연결 프로세스를 끝내면 드라이버가 내려간다.
@@ -340,7 +346,8 @@ pub fn tunnel_holds_driver_alone() -> bool {
 
 /// 이 프로세스가 지금 터널을 지우면 드라이버가 내려가는지.
 pub fn tunnel_unheld() -> bool {
-    tunnel().is_some() && !may_remove_now(&driver_holder())
+    let by_service = std::env::var_os(STARTED_BY_SERVICE).is_some();
+    tunnel().is_some() && !may_remove_now(&driver_holder(), by_service)
 }
 
 /// 어댑터는 두고 트래픽만 끊는다. 차단이 걸린 것을 확인한 뒤에만 부른다. 차단이 없으면 터널로 가던 것이 평문으로 나간다.
@@ -356,7 +363,7 @@ pub fn lower_tunnel() {
 }
 
 /// 드라이버를 쥔 것을 확인할 때까지 기다린다. 어댑터가 남아 있어 쥐는 프로세스는 계속 다시 해 본다.
-/// 그 프로세스가 사라졌으면 다시 연결할 때 서비스가 새로 띄운다.
+/// 그 프로세스가 사라졌으면 해제하거나 다시 연결할 때 서비스가 새로 띄운다.
 pub fn wait_until_held() {
     wait_for_hold(driver_holder);
 }
@@ -575,11 +582,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removes_the_tunnel_only_when_held_or_without_a_holder() {
-        assert!(may_remove_now(&Ok(Some(true))));
-        assert!(may_remove_now(&Ok(None)));
-        assert!(!may_remove_now(&Ok(Some(false))));
-        assert!(!may_remove_now(&Err("확인 실패".into())));
+    fn removes_the_tunnel_only_when_held_or_without_the_service() {
+        for by_service in [true, false] {
+            assert!(may_remove_now(&Ok(Some(true)), by_service));
+            assert!(!may_remove_now(&Ok(Some(false)), by_service));
+            assert!(!may_remove_now(&Err("확인 실패".into()), by_service));
+        }
+        assert!(may_remove_now(&Ok(None), false));
+        assert!(!may_remove_now(&Ok(None), true));
     }
 
     /// 기다리는 중에 쥐는 프로세스가 사라지거나 확인하지 못해도 지우러 가지 않는다.
