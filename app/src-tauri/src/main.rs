@@ -209,6 +209,8 @@ struct Worker {
     releasing: bool,
     /// 보낸 해제가 연결의 취소였다. 답이 오기 전에 상태가 바뀌어도 상자의 말("취소하지 못했습니다")이 바뀌지 않게 보낼 때 정한다.
     release_is_cancel: bool,
+    /// 마지막으로 화면 값을 낼 때 메인 화면이 앞에 보이고 있었는지.
+    foreground: bool,
     /// 보낸 연결의 출구. 거부됐는데 이미 그 출구로 연결돼 있으면 알리지 않는다.
     connect_exit: String,
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
@@ -241,6 +243,7 @@ impl Worker {
             commanding: false,
             releasing: false,
             release_is_cancel: false,
+            foreground: false,
             connect_exit: String::new(),
             reconnecting: false,
             deferred: Vec::new(),
@@ -328,8 +331,8 @@ impl Worker {
                 let _ = app.emit("view", &*latest);
             }
         }
-        let foreground = shell::foreground(app);
-        if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
+        self.foreground = shell::foreground(app);
+        if let Some(toast) = view::toast(observed, &mut self.memory, self.foreground, now) {
             shell::notify(app, &toast);
         }
     }
@@ -483,7 +486,7 @@ impl Worker {
             pressed,
             self.memory.starting,
             &self.connect_exit,
-        );
+        ) || self.busy_unseen(sent, &refused);
         if tell && refused == Refused::Unknown {
             // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
             // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
@@ -526,6 +529,15 @@ impl Worker {
                 lost,
             });
         }
+    }
+
+    /// 바빠서 거부된 연결인데 "해제하는 중" 화면이 말해 주지 못한다(C2-R6). 메인 화면이 보이지 않으면
+    /// 누른 사람은 연결되는 줄 안다. 보이고 있으면 그 화면이 스스로 말한다.
+    fn busy_unseen(&self, sent: Sent, refused: &Refused) -> bool {
+        sent == Sent::Connect
+            && *refused == Refused::Busy
+            && !self.foreground
+            && self.observed == Some(Observed::Pending)
     }
 
     /// 되지 않은 명령을 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).

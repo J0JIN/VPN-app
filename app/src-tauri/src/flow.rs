@@ -566,6 +566,39 @@ fn 창이_앞에_없을_때_뜬_실패_상자는_한_번_알린다() {
     assert_eq!(flow.toasts[1], "지금은 할 수 없습니다");
 }
 
+#[test]
+fn 메인_화면이_보이지_않을_때_바빠서_거부된_연결은_해제하는_중이어도_알린다() {
+    // C2-R6. 누른 사람은 연결되는 줄 알고, 끝은 보호 없는 꺼짐이다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Err(Refused::Busy));
+    flow.poll(Svc::Pending);
+    assert_eq!(flow.failure().as_deref(), Some("지금은 할 수 없습니다"));
+    assert_eq!(flow.toasts, ["지금은 할 수 없습니다"]);
+    // 여느 상자처럼 상태가 바뀌면 지워진다.
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure(), None);
+
+    // 메인 화면이 보이고 있으면 "해제하는 중" 화면이 스스로 말한다.
+    let mut flow = self::flow();
+    flow.worker.foreground = true;
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Err(Refused::Busy));
+    flow.poll(Svc::Pending);
+    assert_eq!(flow.failure(), None);
+
+    // 바빠서 거부된 해제는 그대로다. 진행 중인 해제가 바라던 결과다.
+    let mut flow = self::flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Busy));
+    flow.poll(Svc::Pending);
+    assert_eq!(flow.failure(), None);
+    assert!(flow.toasts.is_empty(), "{:?}", flow.toasts);
+}
+
 const NOT_HELD_END: &str = "PC를 다시 시작한 뒤 다시 해 보세요.";
 
 fn not_held() -> Refused {
