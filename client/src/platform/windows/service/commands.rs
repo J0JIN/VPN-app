@@ -171,18 +171,20 @@ impl Commands {
     /// 서비스가 띄운 연결 프로세스가 살아 있으면 그 출구. 서비스가 다시 시작했으면 기록에서 찾는다.
     fn running_connection(&self, config: &Config) -> Option<String> {
         if let Some((exit, child)) = lock(&self.connection).as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
+            if !gone(child) {
                 return Some(exit.clone());
             }
         }
-        recorded_connection(config).map(|(started, _)| started.exit)
+        recorded_connection(config)
+            .filter(|(_, process)| !exiting(process.as_raw_handle()))
+            .map(|(started, _)| started.exit)
     }
 
     /// 해제한 뒤에도 연결 프로세스가 살아 있으면 다시 연결할 수 있으므로 해제했다고 답하지 않는다.
     fn check_connection_ended(&self) -> Result<(), String> {
         let deadline = Instant::now() + EXIT_GRACE;
         while let Some((_, child)) = lock(&self.connection).as_mut() {
-            if !matches!(child.try_wait(), Ok(None)) {
+            if gone(child) {
                 break;
             }
             if Instant::now() >= deadline {
@@ -539,7 +541,7 @@ fn start(config: &Config, exit: &str) -> Result<Child, String> {
         let text = serde_json::to_string(&started).expect("기록은 항상 JSON으로 바뀜");
         crate::write_durable(config, &started_path(config), &text)
     });
-    // 기록하지 못해도 연결은 계속한다. 나중에 응답이 없거나 해제할 때 끝내지 못하고 이유를 알린다.
+    // 기록하지 못해도 연결은 계속한다. 이 서비스가 도는 동안은 핸들로 알지만, 명령줄의 해제나 다시 시작한 서비스는 시작하던 프로세스를 찾지 못한다.
     if recorded.is_err() {
         let _ = std::fs::remove_file(started_path(config));
     }
@@ -597,20 +599,28 @@ fn recorded_connection(config: &Config) -> Option<(Started, OwnedHandle)> {
 fn end(started: &Started, matched: &OwnedHandle, limit: Duration) -> Result<bool, String> {
     let accepted = terminate(started.pid);
     let milliseconds = limit.as_millis() as u32;
-    if unsafe { WaitForSingleObject(matched.as_raw_handle(), milliseconds) } == WAIT_OBJECT_0 {
-        return Ok(true);
-    }
-    // 끝나는 중이어도, 보안 제품이 막아도 같은 "액세스 거부"다. 종료 코드가 정해졌는지로 가른다.
-    if exiting(matched) {
-        return Ok(false);
+    let process = matched.as_raw_handle();
+    let gone = unsafe { WaitForSingleObject(process, milliseconds) } == WAIT_OBJECT_0;
+    end_result(gone, exiting(process), accepted)
+}
+
+/// 끝나는 중이어도, 보안 제품이 막아도 같은 "액세스 거부"다. 종료 코드가 정해졌는지로 가른다.
+fn end_result(gone: bool, exiting: bool, accepted: Result<(), String>) -> Result<bool, String> {
+    if gone || exiting {
+        return Ok(gone);
     }
     accepted.map(|()| false)
 }
 
+/// 끝났거나 끝나는 중이라 더 실행되지 않는다. 확인하지 못하면 살아 있는 것으로 본다.
+fn gone(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_))) || exiting(child.as_raw_handle())
+}
+
 /// 종료 코드가 정해졌으면 끝났거나 끝나는 중이라 더 실행되지 않는다. 읽지 못하면 살아 있는 것으로 본다.
-fn exiting(process: &OwnedHandle) -> bool {
+fn exiting(process: std::os::windows::io::RawHandle) -> bool {
     let mut code = 0;
-    let read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0;
+    let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
     read && code != STILL_ACTIVE as u32
 }
 
@@ -634,7 +644,7 @@ pub fn stop_starting(config: &Config) -> Result<(), String> {
         return Ok(());
     };
     let ended = end(&started, &process, Duration::from_secs(5)).map_err(|error| {
-        format!("시작하던 연결 프로세스를 끝내지 못함(차단은 바꾸지 않음). HomeVPN 서비스가 실행 중일 때 앱에서 연결을 취소할 것: {error}")
+        format!("시작하던 연결 프로세스를 끝내지 못함(차단은 바꾸지 않음). HomeVPN 서비스가 실행 중일 때 앱에서 연결을 취소하고, 되풀이되면 Windows를 다시 시작한 뒤 해제할 것: {error}")
     })?;
     if !ended {
         // 끝내기를 받아들인 프로세스는 더 실행되지 않아 다시 연결하지 못한다. 막힌 채 두지 않고 계속 푼다.
@@ -699,15 +709,28 @@ mod tests {
         assert!(open_started(&started, &program).is_none());
         started.created -= 1;
         let process = open_started(&started, &program).unwrap();
-        assert!(!exiting(&process));
+        assert!(!exiting(process.as_raw_handle()));
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
         // 대조한 뒤 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
         assert!(terminate(started.pid).is_err());
-        assert!(exiting(&process));
+        assert!(exiting(process.as_raw_handle()));
         assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
         // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
         assert!(open_started(&started, &program).is_none());
         assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn only_a_live_process_that_refuses_to_end_is_an_error() {
+        let refused = || Err("거부".to_string());
+        assert_eq!(end_result(true, true, refused()), Ok(true));
+        assert_eq!(end_result(false, true, refused()), Ok(false));
+        assert_eq!(end_result(false, true, Ok(())), Ok(false));
+        assert_eq!(end_result(false, false, Ok(())), Ok(false));
+        assert_eq!(
+            end_result(false, false, refused()),
+            refused().map(|()| false)
+        );
     }
 
     #[test]
