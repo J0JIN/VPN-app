@@ -85,15 +85,15 @@ fn state_path(config: &Config) -> PathBuf {
     config.state_dir.join("state.json")
 }
 
-/// 해제할 때 지우기 전에 상태 파일에 덮어쓰는 표시. 전원이 끊겨 지운 파일이 되살아나도 해제된 것으로 읽는다.
+/// 해제할 때 지우기 전에 상태 파일의 앞부분에 덮어쓰는 표시. 뒤에는 옛 내용이 남는다. 전원이 끊겨 지운 파일이 되살아나도 해제된 것으로 읽는다.
 /// scripts/windows-unblock.ps1도 같은 값을 쓴다.
 const RELEASED: &str = "RELEASED";
 
 fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
     let path = state_path(config);
-    match fs::read_to_string(&path) {
-        Ok(text) if text == RELEASED => Ok(None),
-        Ok(text) => serde_json::from_str(&text)
+    match fs::read(&path) {
+        Ok(bytes) if bytes.starts_with(RELEASED.as_bytes()) => Ok(None),
+        Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| format!("상태 파일 {} 해석 실패: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -117,13 +117,10 @@ fn store(config: &Config, saved: &Saved) -> Result<(), String> {
     write_durable(config, &state_path(config), &text)
 }
 
-/// 있던 파일에 덮어쓰고 디스크에 내린다. 새 파일로 바꿔 넣으면 바꾼 이름이 디스크에 남는다는 보장이 없다.
+/// 있던 파일에 덮어쓰고 디스크에 내린다. 비우고 쓰면 도중에 전원이 끊겼을 때 빈 파일이 남을 수 있다. 새 파일로 바꿔 넣으면 바꾼 이름이 디스크에 남는다는 보장이 없다.
 #[cfg(windows)]
 fn mark_released(path: &Path) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)?;
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
     std::io::Write::write_all(&mut file, RELEASED.as_bytes())?;
     file.sync_all()
 }
@@ -992,8 +989,9 @@ mod tests {
         assert_eq!(read(&text), Ok(Some(saved)));
         #[cfg(windows)]
         {
-            for length in 0..RELEASED.len() {
-                assert!(read(&RELEASED.as_bytes()[..length]).is_err());
+            for length in 1..RELEASED.len() {
+                let half = [&RELEASED.as_bytes()[..length], &text[length..]].concat();
+                assert!(read(&half).is_err(), "표시를 {length}바이트만 씀");
             }
             read(&text).unwrap();
             mark_released(&state_path(&config)).unwrap();
