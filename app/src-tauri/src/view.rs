@@ -1211,12 +1211,12 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             ),
             None => (
                 "연결을 시작하지 못했습니다".into(),
-                "상태는 그대로입니다. 다시 해 보세요.".into(),
+                format!("{shown} 다시 해 보세요."),
             ),
         },
         FailureKind::ConnectConfig => (
             "연결을 시작하지 못했습니다".into(),
-            "상태는 그대로입니다. 설정 파일을 확인한 뒤 다시 해 보세요.".to_string(),
+            format!("{shown} 설정 파일을 확인한 뒤 다시 해 보세요."),
         ),
         FailureKind::ConnectNoExit => (
             "연결을 시작하지 못했습니다".into(),
@@ -2675,12 +2675,17 @@ mod tests {
         };
         let blocked = Observed::Active(active("home", ActiveState::Blocked));
         let (unsent, unanswered) = (Some(Lost::Unsent), Some(Lost::Unanswered));
-        assert!(text(FailureKind::ConnectConfig, None, &Observed::Off)
-            .1
-            .contains("설정 파일"));
-        assert!(!text(FailureKind::Connect, None, &Observed::Off)
-            .1
-            .contains("설정 파일"));
+        assert_eq!(
+            text(FailureKind::ConnectConfig, None, &Observed::Off).1,
+            "지금 상태는 이 화면에 보이는 대로입니다. 설정 파일을 확인한 뒤 다시 해 보세요."
+        );
+        // 실패한 연결이 막힘을 남길 수 있어 "상태는 그대로"라고 말하지 않는다.
+        for observed in [&Observed::Off, &blocked] {
+            assert_eq!(
+                text(FailureKind::Connect, None, observed).1,
+                "지금 상태는 이 화면에 보이는 대로입니다. 다시 해 보세요."
+            );
+        }
         // 보내지 못한 것과 답을 받지 못한 것은 다른 말이다(명세 15.12절).
         let (title, body) = text(FailureKind::Connect, unsent, &Observed::Off);
         assert_eq!(title, "연결을 시작하지 못했습니다");
