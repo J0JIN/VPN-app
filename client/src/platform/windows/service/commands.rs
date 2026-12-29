@@ -9,15 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
@@ -26,11 +26,13 @@ use windows_sys::Win32::System::Threading::{
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// 이보다 새 결과는 다시 쓴다. 여러 화면이 물어도 조회 프로세스가 늘지 않는다.
 const STATUS_FRESH: Duration = Duration::from_millis(500);
-/// 연결 프로세스가 이 안에 상태를 쓰지 않으면 읽은 상태를 그대로 알린다.
+/// connect 요청은 이 안에 답한다. 그 뒤에도 연결 프로세스가 상태를 쓰지 않았으면 조회가 시작하는 중으로 알린다.
 const START_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 /// 드라이버를 쥐는 프로세스를 연결이 기다려 주는 시간.
 const KEEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 해제가 끝난 뒤 연결 프로세스가 사라지기를 기다리는 시간. 소유권 이름이 먼저 사라진다.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 type Report = Result<(Observed, Value), Failure>;
 
@@ -44,6 +46,8 @@ pub struct Commands {
     last: Mutex<Option<(Instant, Report)>>,
     /// 집 터널이 응답하지 않는 것을 처음 본 때.
     unresponsive: Mutex<Option<requests::Unresponsive>>,
+    /// 이 서비스가 마지막으로 띄운 연결 프로세스와 출구. 기록 파일을 쓰지 못했을 때도 살아 있는지 안다.
+    connection: Mutex<Option<(String, Child)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,6 +85,15 @@ fn failed(failure: &Failure, killswitch: impl FnOnce() -> Result<bool, String>) 
     response
 }
 
+/// 차단이 없는 CONNECTING은 화면에 차단이 사라진 것으로 보인다. 아직 걸지 않은 것은 pending으로 구분해 준다.
+fn status_answer(observed: &Observed, status: Value) -> Value {
+    if observed.starting && !observed.killswitch_active {
+        let pending = json!({"command": "connect", "exit": observed.exit});
+        return json!({"pending": pending, "status": null});
+    }
+    json!({"pending": null, "status": status})
+}
+
 impl Commands {
     pub fn answer(&self, line: &[u8]) -> String {
         let mut response = self
@@ -110,8 +123,8 @@ impl Commands {
         if let Some(pending) = report.as_ref().err().cloned().or_else(pending) {
             return Ok(json!({"pending": pending, "status": null}));
         }
-        let (_, status) = report.expect("하고 있는 일이 있으면 위에서 답함")?;
-        Ok(json!({"pending": null, "status": status}))
+        let (observed, status) = report.expect("하고 있는 일이 있으면 위에서 답함")?;
+        Ok(status_answer(&observed, status))
     }
 
     /// 기다리는 사이 받아들여진 일이 있으면 조회하지 않고 그것을 Err로 준다.
@@ -131,10 +144,19 @@ impl Commands {
         Ok(report)
     }
 
-    /// 조회하고, 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
+    /// 조회하고, 아직 시작하지 못한 연결 프로세스가 있는지와 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
     fn observe(&self) -> Report {
         let config = load_config()?;
+        // 조회보다 먼저 본다. 나중에 보면 그 사이 끝난 연결을 시작하는 중으로, 막 소유권을 얻은 연결을 앞 연결의 상태로 알린다.
+        let holder_missing = net::holder_missing();
         let (mut observed, mut status) = run_status()?;
+        if let Some(exit) = self.running_connection(&config) {
+            if requests::mark_starting(&mut observed, &exit, holder_missing) {
+                status["state"] = json!(observed.state);
+                status["exit"] = json!(observed.exit);
+                status["error"] = Value::Null;
+            }
+        }
         let unresponsive = observed.state == State::Blocked && recovers_by_itself(&config);
         let waiting = requests::awaiting_recovery(
             &mut lock(&self.unresponsive),
@@ -144,6 +166,35 @@ impl Commands {
         observed.awaiting_recovery = waiting;
         status["awaiting_recovery"] = waiting.into();
         Ok((observed, status))
+    }
+
+    /// 서비스가 띄운 연결 프로세스가 살아 있으면 그 출구. 서비스가 다시 시작했으면 기록에서 찾는다.
+    fn running_connection(&self, config: &Config) -> Option<String> {
+        if let Some((exit, child)) = lock(&self.connection).as_mut() {
+            if !gone(child) {
+                return Some(exit.clone());
+            }
+        }
+        recorded_connection(config)
+            .filter(|(_, process)| !exiting(process.as_raw_handle()))
+            .map(|(started, _)| started.exit)
+    }
+
+    /// 해제한 뒤에도 연결 프로세스가 살아 있으면 다시 연결할 수 있으므로 해제했다고 답하지 않는다.
+    fn check_connection_ended(&self) -> Result<(), String> {
+        let deadline = Instant::now() + EXIT_GRACE;
+        while let Some((_, child)) = lock(&self.connection).as_mut() {
+            if gone(child) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "차단은 풀었지만 시작하던 연결 프로세스가 남아 있어 다시 연결될 수 있음. 사라지지 않으면 Windows를 다시 시작할 것".into(),
+                );
+            }
+            std::thread::sleep(POLL);
+        }
+        Ok(())
     }
 
     /// 앞의 결과를 쓰지 않고 새로 조회한다.
@@ -183,8 +234,14 @@ impl Commands {
             stop_unresponsive(&config)?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
-        let mut child = start(&load_config()?, exit)?;
-        self.wait_until_settled(&config, &mut child)?;
+        let (mut child, recorded) = start(&load_config()?, exit)?;
+        let settled = match recorded {
+            Ok(()) => self.wait_until_settled(&config, &mut child),
+            Err(error) => Err(stop_unrecorded(&child, &error)),
+        };
+        // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
+        *lock(&self.connection) = Some((exit.to_string(), child));
+        settled?;
         Ok(json!({}))
     }
 
@@ -205,7 +262,9 @@ impl Commands {
             }
             if let Ok((observed, _)) = self.refresh() {
                 // 상태를 쓰기 전에는 차단이 없는 것이 당연하므로 쓴 뒤부터 센다.
-                let waited = if observed.killswitch_active || observed.state == State::Disconnected
+                let waited = if observed.killswitch_active
+                    || observed.starting
+                    || observed.state == State::Disconnected
                 {
                     unprotected_since = None;
                     Duration::ZERO
@@ -238,12 +297,14 @@ impl Commands {
         // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
         let Ok(config) = load_config() else {
             release()?;
+            self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
         let log = log_path(&config, "disconnect");
         let Ok(mut child) = homevpn(&["disconnect"], &log) else {
             // 다른 프로그램이 기록 파일을 열어 두어도 풀 수 있어야 한다.
             run(&["disconnect"])?;
+            self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
         let status = child
@@ -252,6 +313,7 @@ impl Commands {
         if !status.success() {
             return Err(last_line(&log).into());
         }
+        self.check_connection_ended()?;
         Ok(json!({"seen_checked": seen_checked}))
     }
 }
@@ -463,30 +525,44 @@ fn run_status() -> Report {
 struct Started {
     pid: u32,
     created: u64,
+    /// 이 항목을 쓰지 않던 판의 기록에는 없다.
+    #[serde(default)]
+    exit: String,
 }
 
 fn started_path(config: &Config) -> PathBuf {
     config.state_dir.join("service-connect.json")
 }
 
-fn start(config: &Config, exit: &str) -> Result<Child, String> {
+/// 띄운 프로세스와 기록한 결과.
+fn start(config: &Config, exit: &str) -> Result<(Child, Result<(), String>), String> {
     let child = homevpn(&["connect", exit], &log_path(config, "connect"))?;
     let recorded = created(child.as_raw_handle()).and_then(|created| {
         let started = Started {
             pid: child.id(),
             created,
+            exit: exit.into(),
         };
         let text = serde_json::to_string(&started).expect("기록은 항상 JSON으로 바뀜");
         crate::write_durable(config, &started_path(config), &text)
     });
-    // 기록하지 못해도 연결은 계속한다. 나중에 응답이 없을 때 서비스가 끝내지 못하고 이유를 알린다.
-    if recorded.is_err() {
-        let _ = std::fs::remove_file(started_path(config));
-    }
-    Ok(child)
+    Ok((child, recorded))
 }
 
-fn created(process: std::os::windows::io::RawHandle) -> Result<u64, String> {
+/// 기록하지 못한 연결은 명령줄의 해제나 다시 시작한 서비스가 찾지 못해 해제한 뒤에 연결될 수 있다. 끝내고 실패의 이유를 돌려준다.
+/// 상태를 차단보다 먼저 쓰므로 그 사이 차단이 걸렸으면 막힌 것으로 보이고 해제로 풀린다.
+fn stop_unrecorded(child: &Child, error: &str) -> String {
+    match end(child.id(), child.as_raw_handle(), EXIT_GRACE) {
+        Ok(_) => format!(
+            "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: {error}"
+        ),
+        Err(refused) => format!(
+            "연결을 기록하지 못했고({error}) 띄운 프로세스도 끝내지 못해 연결될 수 있음. 앱에서 해제할 것: {refused}"
+        ),
+    }
+}
+
+fn created(process: RawHandle) -> Result<u64, String> {
     let mut times = [FILETIME::default(); 4];
     let [creation, exit, kernel, user] = &mut times;
     if unsafe { GetProcessTimes(process, creation, exit, kernel, user) } == 0 {
@@ -498,7 +574,7 @@ fn created(process: std::os::windows::io::RawHandle) -> Result<u64, String> {
     Ok(u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
 }
 
-fn image(process: std::os::windows::io::RawHandle) -> Option<PathBuf> {
+fn image(process: RawHandle) -> Option<PathBuf> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     let read =
@@ -506,29 +582,93 @@ fn image(process: std::os::windows::io::RawHandle) -> Option<PathBuf> {
     read.then(|| String::from_utf16_lossy(&buffer[..length as usize]).into())
 }
 
-/// 기록이 가리키는 프로세스가 아직 그 프로세스일 때만 연다.
+/// 기록이 가리키는 프로세스가 아직 그 프로세스이고 끝나지 않았을 때만 연다. 끝낼 권한은 따로 연다.
+/// 한꺼번에 열면 권한이 없는 것을 프로세스가 없는 것으로 보게 된다.
 fn open_started(started: &Started, program: &Path) -> Option<OwnedHandle> {
-    let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     let process = unsafe { OpenProcess(access, 0, started.pid) };
     if process.is_null() {
         return None;
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // 끝난 프로세스도 누가 핸들을 쥐고 있으면 열린다.
+    let running = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_OBJECT_0;
     let same = created(process.as_raw_handle()) == Ok(started.created)
         && image(process.as_raw_handle())
             .is_some_and(|image| image.as_os_str().eq_ignore_ascii_case(program.as_os_str()));
-    same.then_some(process)
+    (running && same).then_some(process)
+}
+
+/// 서비스가 띄운 연결 프로세스가 살아 있으면 그 기록과 핸들.
+fn recorded_connection(config: &Config) -> Option<(Started, OwnedHandle)> {
+    let program = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(started_path(config)).ok()?;
+    let started = serde_json::from_str::<Started>(&text).ok()?;
+    let process = open_started(&started, &program)?;
+    Some((started, process))
+}
+
+/// process는 부르는 쪽이 쥔, pid의 핸들이다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
+/// 끝내기를 받아들였거나 이미 끝나는 중이지만 limit 안에 사라지지 않으면 false.
+fn end(pid: u32, process: RawHandle, limit: Duration) -> Result<bool, String> {
+    let accepted = terminate(pid);
+    let milliseconds = limit.as_millis() as u32;
+    let gone = unsafe { WaitForSingleObject(process, milliseconds) } == WAIT_OBJECT_0;
+    end_result(gone, exiting(process), accepted)
+}
+
+/// 끝나는 중이어도, 보안 제품이 막아도 같은 "액세스 거부"다. 종료 코드가 정해졌는지로 가른다.
+fn end_result(gone: bool, exiting: bool, accepted: Result<(), String>) -> Result<bool, String> {
+    if gone || exiting {
+        return Ok(gone);
+    }
+    accepted.map(|()| false)
+}
+
+/// 끝났거나 끝나는 중이라 더 실행되지 않는다. 확인하지 못하면 살아 있는 것으로 본다.
+fn gone(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_))) || exiting(child.as_raw_handle())
+}
+
+/// 종료 코드가 정해졌으면 끝났거나 끝나는 중이라 더 실행되지 않는다. 읽지 못하면 살아 있는 것으로 본다.
+fn exiting(process: RawHandle) -> bool {
+    let mut code = 0;
+    let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+    read && code != STILL_ACTIVE as u32
+}
+
+fn terminate(pid: u32) -> Result<(), String> {
+    let failed = |step| format!("{step}: {}", std::io::Error::last_os_error());
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() {
+        return Err(failed("끝낼 권한 얻기 실패"));
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+        return Err(failed("끝내기 실패"));
+    }
+    Ok(())
+}
+
+/// 소유권을 얻지 못한 채 남은 연결 프로세스를 끝낸다. 두면 해제한 뒤에 연결한다.
+/// 부르는 쪽이 소유권을 쥔 채 불러야 한다. 그래야 그 프로세스가 차단이나 어댑터를 만들기 전이다.
+pub fn stop_starting(config: &Config) -> Result<(), String> {
+    let Some((started, process)) = recorded_connection(config) else {
+        return Ok(());
+    };
+    let ended = end(started.pid, process.as_raw_handle(), Duration::from_secs(5)).map_err(|error| {
+        format!("시작하던 연결 프로세스를 끝내지 못함(차단은 바꾸지 않음). HomeVPN 서비스가 실행 중일 때 앱에서 연결을 취소하고, 되풀이되면 Windows를 다시 시작한 뒤 해제할 것: {error}")
+    })?;
+    if !ended {
+        // 끝내기를 받아들인 프로세스는 더 실행되지 않아 다시 연결하지 못한다. 막힌 채 두지 않고 계속 푼다.
+        crate::log("시작하던 연결 프로세스가 끝나는 중인 채로 남음. 해제는 계속함");
+    }
+    Ok(())
 }
 
 /// 응답 없는 연결 프로세스를 끝낸다. 터널과 바깥 허용은 그 프로세스와 함께 사라지고 영구 차단표는 남는다.
 fn stop_unresponsive(config: &Config) -> Result<(), String> {
-    let program =
-        std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
-    let process = std::fs::read_to_string(started_path(config))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Started>(&text).ok())
-        .and_then(|started| open_started(&started, &program));
-    let Some(process) = process else {
+    let Some((started, process)) = recorded_connection(config) else {
         // 그 사이 스스로 끝났으면 끝낼 것이 없다.
         if net::holder_missing() {
             return Ok(());
@@ -537,10 +677,12 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
             "응답 없는 연결을 이 서비스가 띄우지 않아 끝내지 않음. 먼저 해제해야 함".into(),
         );
     };
-    let ended = unsafe {
-        TerminateProcess(process.as_raw_handle(), 1);
-        WaitForSingleObject(process.as_raw_handle(), 10_000) == WAIT_OBJECT_0
-    };
+    let ended = end(
+        started.pid,
+        process.as_raw_handle(),
+        Duration::from_secs(10),
+    )
+    .map_err(|error| format!("응답 없는 연결 프로세스를 끝내지 못함(차단은 유지): {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while ended && Instant::now() < deadline {
         if net::holder_missing() {
@@ -548,7 +690,7 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
         }
         std::thread::sleep(POLL);
     }
-    Err("응답 없는 연결 프로세스를 끝내지 못함(차단은 유지)".into())
+    Err("응답 없는 연결 프로세스가 끝나지 않음(차단은 유지)".into())
 }
 
 #[cfg(test)]
@@ -566,7 +708,6 @@ mod tests {
 
     #[test]
     fn opens_only_the_recorded_process() {
-        // 끝낼 대상을 고르는 부분만 본다. 끝내지는 않는다.
         let mut child = Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
@@ -577,13 +718,96 @@ mod tests {
         let mut started = Started {
             pid: child.id(),
             created: created(child.as_raw_handle()).unwrap(),
+            exit: "home".into(),
         };
         assert!(open_started(&started, &program).is_some());
         assert!(open_started(&started, Path::new(r"C:\other\homevpn.exe")).is_none());
         started.created += 1;
         assert!(open_started(&started, &program).is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
+        started.created -= 1;
+        let process = open_started(&started, &program).unwrap();
+        assert!(!exiting(process.as_raw_handle()));
+        assert_eq!(
+            end(started.pid, process.as_raw_handle(), Duration::from_secs(5)),
+            Ok(true)
+        );
+        // 대조한 뒤 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
+        assert!(terminate(started.pid).is_err());
+        assert!(exiting(process.as_raw_handle()));
+        assert_eq!(
+            end(started.pid, process.as_raw_handle(), Duration::from_secs(5)),
+            Ok(true)
+        );
+        // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
+        assert!(open_started(&started, &program).is_none());
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn only_a_live_process_that_refuses_to_end_is_an_error() {
+        let refused = || Err("거부".to_string());
+        assert_eq!(end_result(true, true, refused()), Ok(true));
+        assert_eq!(end_result(false, true, refused()), Ok(false));
+        assert_eq!(end_result(false, true, Ok(())), Ok(false));
+        assert_eq!(end_result(false, false, Ok(())), Ok(false));
+        assert_eq!(
+            end_result(false, false, refused()),
+            refused().map(|()| false)
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_connection_is_ended() {
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let answer = stop_unrecorded(&child, "디스크 가득 참");
+        assert_eq!(
+            answer,
+            "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: 디스크 가득 참"
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn a_connection_left_after_the_release_is_an_error() {
+        let commands = Commands::default();
+        assert!(commands.check_connection_ended().is_ok());
+        let child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        *lock(&commands.connection) = Some(("home".into(), child));
+        assert!(commands.check_connection_ended().is_err());
+        if let Some((_, child)) = lock(&commands.connection).as_mut() {
+            child.kill().unwrap();
+        }
+        assert!(commands.check_connection_ended().is_ok());
+    }
+
+    #[test]
+    fn a_starting_connection_is_pending_until_it_is_blocked() {
+        let status = json!({"state": "CONNECTING", "exit": "home", "killswitch_active": false});
+        let mut observed = Observed::deserialize(&status).unwrap();
+        assert_eq!(status_answer(&observed, status.clone())["status"], status);
+        observed.starting = true;
+        assert_eq!(
+            status_answer(&observed, status.clone()),
+            json!({"pending": {"command": "connect", "exit": "home"}, "status": null})
+        );
+        observed.killswitch_active = true;
+        assert_eq!(status_answer(&observed, status.clone())["status"], status);
+    }
+
+    #[test]
+    fn records_without_an_exit_are_still_read() {
+        let started: Started = serde_json::from_str(r#"{"pid":1,"created":2}"#).unwrap();
+        assert_eq!(started.exit, "");
     }
 
     #[test]
