@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -237,7 +237,7 @@ impl Commands {
         let (mut child, recorded) = start(&load_config()?, exit)?;
         let settled = match recorded {
             Ok(()) => self.wait_until_settled(&config, &mut child),
-            Err(error) => Err(stop_unrecorded(&mut child, &error)),
+            Err(error) => Err(stop_unrecorded(&child, &error)),
         };
         // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
@@ -551,23 +551,18 @@ fn start(config: &Config, exit: &str) -> Result<(Child, Result<(), String>), Str
 
 /// 기록하지 못한 연결은 명령줄의 해제나 다시 시작한 서비스가 찾지 못해 해제한 뒤에 연결될 수 있다. 끝내고 실패의 이유를 돌려준다.
 /// 상태를 차단보다 먼저 쓰므로 그 사이 차단이 걸렸으면 막힌 것으로 보이고 해제로 풀린다.
-fn stop_unrecorded(child: &mut Child, error: &str) -> String {
-    let killed = child.kill();
-    let deadline = Instant::now() + EXIT_GRACE;
-    while !gone(child) {
-        if Instant::now() >= deadline {
-            let cause = killed.err().map(|error| format!(": {error}"));
-            return format!(
-                "연결을 기록하지 못했고({error}) 띄운 프로세스도 끝내지 못해 연결될 수 있음. 앱에서 해제할 것{}",
-                cause.unwrap_or_default()
-            );
-        }
-        std::thread::sleep(POLL);
+fn stop_unrecorded(child: &Child, error: &str) -> String {
+    match end(child.id(), child.as_raw_handle(), EXIT_GRACE) {
+        Ok(_) => format!(
+            "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: {error}"
+        ),
+        Err(refused) => format!(
+            "연결을 기록하지 못했고({error}) 띄운 프로세스도 끝내지 못해 연결될 수 있음. 앱에서 해제할 것: {refused}"
+        ),
     }
-    format!("연결을 기록하지 못해 시작하지 않음: {error}")
 }
 
-fn created(process: std::os::windows::io::RawHandle) -> Result<u64, String> {
+fn created(process: RawHandle) -> Result<u64, String> {
     let mut times = [FILETIME::default(); 4];
     let [creation, exit, kernel, user] = &mut times;
     if unsafe { GetProcessTimes(process, creation, exit, kernel, user) } == 0 {
@@ -579,7 +574,7 @@ fn created(process: std::os::windows::io::RawHandle) -> Result<u64, String> {
     Ok(u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
 }
 
-fn image(process: std::os::windows::io::RawHandle) -> Option<PathBuf> {
+fn image(process: RawHandle) -> Option<PathBuf> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     let read =
@@ -613,12 +608,11 @@ fn recorded_connection(config: &Config) -> Option<(Started, OwnedHandle)> {
     Some((started, process))
 }
 
-/// 대조한 핸들을 쥔 채 끝낸다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
+/// process는 부르는 쪽이 쥔, pid의 핸들이다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
 /// 끝내기를 받아들였거나 이미 끝나는 중이지만 limit 안에 사라지지 않으면 false.
-fn end(started: &Started, matched: &OwnedHandle, limit: Duration) -> Result<bool, String> {
-    let accepted = terminate(started.pid);
+fn end(pid: u32, process: RawHandle, limit: Duration) -> Result<bool, String> {
+    let accepted = terminate(pid);
     let milliseconds = limit.as_millis() as u32;
-    let process = matched.as_raw_handle();
     let gone = unsafe { WaitForSingleObject(process, milliseconds) } == WAIT_OBJECT_0;
     end_result(gone, exiting(process), accepted)
 }
@@ -637,7 +631,7 @@ fn gone(child: &mut Child) -> bool {
 }
 
 /// 종료 코드가 정해졌으면 끝났거나 끝나는 중이라 더 실행되지 않는다. 읽지 못하면 살아 있는 것으로 본다.
-fn exiting(process: std::os::windows::io::RawHandle) -> bool {
+fn exiting(process: RawHandle) -> bool {
     let mut code = 0;
     let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
     read && code != STILL_ACTIVE as u32
@@ -662,7 +656,7 @@ pub fn stop_starting(config: &Config) -> Result<(), String> {
     let Some((started, process)) = recorded_connection(config) else {
         return Ok(());
     };
-    let ended = end(&started, &process, Duration::from_secs(5)).map_err(|error| {
+    let ended = end(started.pid, process.as_raw_handle(), Duration::from_secs(5)).map_err(|error| {
         format!("시작하던 연결 프로세스를 끝내지 못함(차단은 바꾸지 않음). HomeVPN 서비스가 실행 중일 때 앱에서 연결을 취소하고, 되풀이되면 Windows를 다시 시작한 뒤 해제할 것: {error}")
     })?;
     if !ended {
@@ -683,8 +677,12 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
             "응답 없는 연결을 이 서비스가 띄우지 않아 끝내지 않음. 먼저 해제해야 함".into(),
         );
     };
-    let ended = end(&started, &process, Duration::from_secs(10))
-        .map_err(|error| format!("응답 없는 연결 프로세스를 끝내지 못함(차단은 유지): {error}"))?;
+    let ended = end(
+        started.pid,
+        process.as_raw_handle(),
+        Duration::from_secs(10),
+    )
+    .map_err(|error| format!("응답 없는 연결 프로세스를 끝내지 못함(차단은 유지): {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while ended && Instant::now() < deadline {
         if net::holder_missing() {
@@ -729,11 +727,17 @@ mod tests {
         started.created -= 1;
         let process = open_started(&started, &program).unwrap();
         assert!(!exiting(process.as_raw_handle()));
-        assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
+        assert_eq!(
+            end(started.pid, process.as_raw_handle(), Duration::from_secs(5)),
+            Ok(true)
+        );
         // 대조한 뒤 끝난 프로세스는 끝내기를 거부해도 실패가 아니다.
         assert!(terminate(started.pid).is_err());
         assert!(exiting(process.as_raw_handle()));
-        assert_eq!(end(&started, &process, Duration::from_secs(5)), Ok(true));
+        assert_eq!(
+            end(started.pid, process.as_raw_handle(), Duration::from_secs(5)),
+            Ok(true)
+        );
         // child가 핸들을 쥐고 있어 번호로는 아직 열린다. 끝난 것은 살아 있는 것으로 보지 않는다.
         assert!(open_started(&started, &program).is_none());
         assert_eq!(child.wait().unwrap().code(), Some(1));
@@ -760,8 +764,11 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        let answer = stop_unrecorded(&mut child, "디스크 가득 참");
-        assert_eq!(answer, "연결을 기록하지 못해 시작하지 않음: 디스크 가득 참");
+        let answer = stop_unrecorded(&child, "디스크 가득 참");
+        assert_eq!(
+            answer,
+            "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: 디스크 가득 참"
+        );
         assert_eq!(child.wait().unwrap().code(), Some(1));
     }
 
