@@ -249,6 +249,7 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
     if net::tunnel_unheld() {
+        // 어느 출구든 바깥 허용이 없는 차단을 건다. 곧 내릴 터널이라 클라우드 출구의 게이트웨이 허용도 필요 없다.
         let lower = || {
             lower_when_blocked(
                 net::killswitch_present,
