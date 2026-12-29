@@ -234,8 +234,12 @@ impl Commands {
             stop_unresponsive(&config)?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
-        let mut child = start(&load_config()?, exit)?;
-        let settled = self.wait_until_settled(&config, &mut child);
+        let (mut child, recorded) = start(&load_config()?, exit)?;
+        let settled = match recorded {
+            Ok(()) => self.wait_until_settled(&config, &mut child),
+            Err(error) => Err(stop_unrecorded(&mut child, &error)),
+        };
+        // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
         settled?;
         Ok(json!({}))
@@ -530,7 +534,8 @@ fn started_path(config: &Config) -> PathBuf {
     config.state_dir.join("service-connect.json")
 }
 
-fn start(config: &Config, exit: &str) -> Result<Child, String> {
+/// 띄운 프로세스와 기록한 결과.
+fn start(config: &Config, exit: &str) -> Result<(Child, Result<(), String>), String> {
     let child = homevpn(&["connect", exit], &log_path(config, "connect"))?;
     let recorded = created(child.as_raw_handle()).and_then(|created| {
         let started = Started {
@@ -541,11 +546,25 @@ fn start(config: &Config, exit: &str) -> Result<Child, String> {
         let text = serde_json::to_string(&started).expect("기록은 항상 JSON으로 바뀜");
         crate::write_durable(config, &started_path(config), &text)
     });
-    // 기록하지 못해도 연결은 계속한다. 이 서비스가 도는 동안은 핸들로 알지만, 명령줄의 해제나 다시 시작한 서비스는 시작하던 프로세스를 찾지 못한다.
-    if recorded.is_err() {
-        let _ = std::fs::remove_file(started_path(config));
+    Ok((child, recorded))
+}
+
+/// 기록하지 못한 연결은 명령줄의 해제나 다시 시작한 서비스가 찾지 못해 해제한 뒤에 연결될 수 있다. 끝내고 실패의 이유를 돌려준다.
+/// 상태를 차단보다 먼저 쓰므로 그 사이 차단이 걸렸으면 막힌 것으로 보이고 해제로 풀린다.
+fn stop_unrecorded(child: &mut Child, error: &str) -> String {
+    let killed = child.kill();
+    let deadline = Instant::now() + EXIT_GRACE;
+    while !gone(child) {
+        if Instant::now() >= deadline {
+            let cause = killed.err().map(|error| format!(": {error}"));
+            return format!(
+                "연결을 기록하지 못했고({error}) 띄운 프로세스도 끝내지 못해 연결될 수 있음. 앱에서 해제할 것{}",
+                cause.unwrap_or_default()
+            );
+        }
+        std::thread::sleep(POLL);
     }
-    Ok(child)
+    format!("연결을 기록하지 못해 시작하지 않음: {error}")
 }
 
 fn created(process: std::os::windows::io::RawHandle) -> Result<u64, String> {
@@ -731,6 +750,19 @@ mod tests {
             end_result(false, false, refused()),
             refused().map(|()| false)
         );
+    }
+
+    #[test]
+    fn an_unrecorded_connection_is_ended() {
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let answer = stop_unrecorded(&mut child, "디스크 가득 참");
+        assert_eq!(answer, "연결을 기록하지 못해 시작하지 않음: 디스크 가득 참");
+        assert_eq!(child.wait().unwrap().code(), Some(1));
     }
 
     #[test]
