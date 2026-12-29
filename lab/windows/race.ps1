@@ -10,7 +10,7 @@ Copy-Item "$Share\old\homevpn.exe" $Old -Force
 '== disconnect와 connect의 경합'
 # disconnect를 띄운 뒤 임의의 시점에 멈춰 세우고, 그동안 connect를 끝까지 돌린 다음 disconnect를 마저 돌린다.
 # 끝난 뒤에는 상태 파일과 차단표가 둘 다 있거나 둘 다 없어야 한다. 상태 파일만 남으면 BLOCKED라면서 평문이 나간다.
-# 차단표는 필터 엔진에 묻는 status로 본다. BFE의 레지스트리는 몇 초 늦게 바뀌어 여기에 쓸 수 없다.
+# 차단표는 필터 엔진에 묻는 status로 본다. 레지스트리를 읽어 셌을 때 어긋난 일이 있었다(까닭 모름).
 Add-Type -Namespace N -Name Process -MemberDefinition '[DllImport("ntdll")] public static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll")] public static extern int NtResumeProcess(IntPtr h);'
 function Measure-Race([string]$Program, [int]$Rounds) {
     $env:HOMEVPN_CONFIG = $Config
