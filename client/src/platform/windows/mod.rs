@@ -262,7 +262,7 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     Ok(())
 }
 
-/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 지우므로 터널을 내린 뒤에만 부른다.
+/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 함께 지우므로 터널을 내렸거나 곧 내릴 때만 부른다.
 pub fn restore_home_killswitch() -> Result<(), String> {
     wfp::apply(&rules::base_rules())
 }
@@ -367,6 +367,10 @@ pub fn lower_tunnel() {
 /// 그 프로세스가 사라졌으면 해제하거나 다시 연결할 때 서비스가 새로 띄운다.
 pub fn wait_until_held() {
     wait_for_hold(driver_holder);
+}
+
+pub fn driver_held() -> bool {
+    driver_holder() == Ok(Some(true))
 }
 
 fn wait_for_hold(mut holder: impl FnMut() -> Result<Option<bool>, String>) {
