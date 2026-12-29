@@ -1149,9 +1149,9 @@ fn leaving(exit: Option<&Words>, memory: &Memory, now: u64) -> View {
                 "서비스가 연결 시작을 마치는 대로 취소합니다.".into()
             }
             (true, Some(seconds)) => {
-                format!("진행 중인 확인(최대 {seconds}초)이 끝난 뒤에 취소됩니다.")
+                format!("진행 중인 확인(최대 {seconds}초)이 있으면 끝난 뒤에 취소됩니다.")
             }
-            (true, None) => "진행 중인 확인이 끝난 뒤에 취소됩니다.".into(),
+            (true, None) => "진행 중인 확인이 있으면 끝난 뒤에 취소됩니다.".into(),
             (false, _) if long => {
                 "평소보다 오래 걸리고 있습니다. 끝날 때까지 기다려 주세요.".into()
             }
@@ -2619,7 +2619,13 @@ mod tests {
         memory.connect_timeout_seconds = Some(15);
         assert_eq!(
             said(view(&observed, &memory, NOW + 30)),
-            "진행 중인 확인(최대 15초)이 끝난 뒤에 취소됩니다."
+            "진행 중인 확인(최대 15초)이 있으면 끝난 뒤에 취소됩니다."
+        );
+        // 시작하지 못하고 멈춘 연결의 취소는 확인을 기다리는 것이 아니다. 확인이 있다고 잘라 말하지 않는다.
+        memory.connect_timeout_seconds = None;
+        assert_eq!(
+            said(view(&observed, &memory, NOW + 30)),
+            "진행 중인 확인이 있으면 끝난 뒤에 취소됩니다."
         );
     }
 
