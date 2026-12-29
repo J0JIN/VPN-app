@@ -25,6 +25,9 @@ public static class HomeVpnWfp {
     [DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
     [DllImport("fwpuclnt.dll")] public static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
     [DllImport("fwpuclnt.dll")] public static extern uint FwpmProviderDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern uint RegOpenKeyExW(IntPtr key, string path, uint options, uint access, out IntPtr opened);
+    [DllImport("advapi32.dll")] public static extern uint RegFlushKey(IntPtr key);
+    [DllImport("advapi32.dll")] public static extern uint RegCloseKey(IntPtr key);
 }
 '@
 
@@ -80,6 +83,14 @@ try {
     [void][HomeVpnWfp]::FwpmEngineClose0($engine)
 }
 "HomeVPN WFP 필터 ${deleted}개와 sublayer, provider를 지움(없던 것은 건너뜀)"
+# 디스크에 바로 내려쓴다. 그러지 않으면 곧바로 전원이 끊겼을 때 푼 차단이 되살아날 수 있다
+$store = [IntPtr]::Zero
+$code = [HomeVpnWfp]::RegOpenKeyExW([IntPtr]([int]0x80000002), 'SYSTEM\CurrentControlSet\Services\BFE\Parameters\Policy', 0, 1, [ref]$store)   # HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE
+if ($code -eq 0) {
+    $code = [HomeVpnWfp]::RegFlushKey($store)
+    [void][HomeVpnWfp]::RegCloseKey($store)
+}
+if ($code -ne 0) { "경고: 차단은 풀었지만 디스크에 저장하지 못함(오류 $code). 곧바로 PC가 꺼지면 다시 켰을 때 막혀 있을 수 있음. 그때는 이 스크립트를 다시 실행할 것" }
 if ($unknown) { "차단은 풀렸지만 끝내지 않은 homevpn 프로세스($($unknown.Id -join ', '))가 보호 없는 연결을 유지하고 있을 수 있음. Windows를 다시 시작하고, 그 뒤에도 막혀 있으면 연결하지 말고 이 스크립트를 다시 실행할 것" }
 
 if ($StateDir) {

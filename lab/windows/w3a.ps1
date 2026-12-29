@@ -133,6 +133,13 @@ Reset-Connection '6'
 foreach ($round in 1..3) { # 죽은 직후에는 BFE가 세션을 아직 정리하지 않았을 수 있다
     Start-Connect $Good
     Wait-Connect
+    $connected = -not $holder.HasExited -and $log -match '(?<!DIS)CONNECTED'
+    Check "6 죽인 직후 해제 $($round)회차의 앞 연결" $connected
+    if (-not $connected) {
+        "만들지 못함  6 죽인 직후 disconnect $round"
+        Invoke-HomeVpn $Good disconnect
+        continue
+    }
     Stop-Process -Id $holder.Id -Force
     Invoke-HomeVpn $Good disconnect
     Check "6 죽인 직후 disconnect $round" ($code -eq 0 -and (Get-OwnFilterCount) -eq 0)
