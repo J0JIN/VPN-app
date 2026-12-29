@@ -279,11 +279,7 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
         );
         net::wait_until_held();
         // 앞에서 걸지 못했거나, 기다리는 사이 다른 프로그램이 차단을 지웠을 수 있다.
-        keep_until_blocked(
-            || lower().is_ok(),
-            net::disconnect_requested,
-            Duration::from_secs(1),
-        );
+        keep_until_lowered(lower, Duration::from_secs(1));
         net::remove_tunnel()?;
         record(
             saved,
@@ -294,15 +290,16 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
     net::remove_tunnel()
 }
 
-/// 막힘으로 끝날 때는 차단이 걸린 것을 확인할 때까지 터널을 지우지 않는다. 지우면 터널로 가던 것이 평문으로 나간다.
-/// 해제를 요청받았으면 기다리지 않는다. 차단이 풀리는 것이 뜻한 결과다.
+/// 차단을 확인해 내릴 때까지 되풀이한다. 그 전에 지우면 터널로 가던 것이 평문으로 나간다.
+/// 해제를 요청받았어도 같다. 요청은 해제가 실패로 끝난 뒤에도 남고, 차단을 걸 수 없으면 해제도 차단을 지우지 못한다.
 #[cfg(windows)]
-fn keep_until_blocked(
-    mut lower: impl FnMut() -> bool,
-    released: impl Fn() -> bool,
-    interval: Duration,
-) {
-    while !released() && !lower() {
+fn keep_until_lowered(mut lower: impl FnMut() -> Result<(), String>, interval: Duration) {
+    let mut told = false;
+    while let Err(error) = lower() {
+        if !told {
+            log(&error);
+            told = true;
+        }
         std::thread::sleep(interval);
     }
 }
@@ -320,6 +317,10 @@ fn lower_when_blocked(
         return Err(format!(
             "차단을 확인하지 못해 터널을 내리지 않음. 지금 내리면 보호되지 않은 채 나감. {cause}"
         ));
+    }
+    // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
+    if let Err(error) = restored {
+        log(&error);
     }
     lower();
     Ok(())
@@ -737,20 +738,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn keeps_the_tunnel_until_blocked_or_released() {
-        // (몇 번째에 차단이 걸리는지, 몇 번 해 본 뒤 해제를 요청받는지) -> 해 본 횟수
-        for (blocked_at, released_after, expected) in [(1, 9, 1), (3, 9, 3), (9, 2, 2), (9, 0, 0)] {
-            let tried = std::cell::Cell::new(0);
-            keep_until_blocked(
-                || {
-                    tried.set(tried.get() + 1);
-                    tried.get() >= blocked_at
-                },
-                || tried.get() >= released_after,
-                Duration::ZERO,
-            );
-            assert_eq!(tried.get(), expected);
-        }
+    fn keeps_the_tunnel_until_the_block_is_back() {
+        let mut tried = 0;
+        let lower = || {
+            tried += 1;
+            (tried == 3).then_some(()).ok_or("차단 없음".into())
+        };
+        keep_until_lowered(lower, Duration::ZERO);
+        assert_eq!(tried, 3);
     }
 
     /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
