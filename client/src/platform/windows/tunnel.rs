@@ -136,8 +136,13 @@ fn load() -> Result<Library, String> {
 }
 
 fn library() -> Result<&'static Library, String> {
-    static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
-    LIBRARY.get_or_init(load).as_ref().map_err(Clone::clone)
+    // 실패는 남기지 않는다. 드라이버를 쥐는 프로세스는 오래 떠 있으면서 다시 해 본다.
+    static LIBRARY: OnceLock<Library> = OnceLock::new();
+    if let Some(library) = LIBRARY.get() {
+        return Ok(library);
+    }
+    let library = load()?;
+    Ok(LIBRARY.get_or_init(|| library))
 }
 
 /// WireGuardNT 어댑터 핸들. 놓으면 닫힌다. 만든 핸들을 닫으면 어댑터가 지워지고, 연 핸들은 놓기만 한다.

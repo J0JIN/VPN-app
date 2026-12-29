@@ -244,6 +244,10 @@ impl Commands {
         };
         // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
+        // 위의 기다림이 끝난 뒤 연결이 시작되기 전에 끝났을 수 있다. 연결이 떠 있을 때만 다시 띄운다.
+        if net::driver_holder() == Ok(None) && !net::holder_missing() {
+            let _ = spawn_driver_holder();
+        }
         settled?;
         Ok(json!({}))
     }
@@ -336,21 +340,26 @@ fn keep_driver_loaded(config: &Config) {
     let log = log_path(config, "service");
     // 설치한 뒤 첫 연결이면 상태 폴더가 아직 없다.
     let _ = std::fs::create_dir_all(&config.state_dir);
-    let _ = match wait_for_driver_holder() {
+    let _ = match wait_for_driver_holder(net::driver_holder, spawn_driver_holder) {
         Ok(()) => std::fs::remove_file(log),
         Err(error) => std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n")),
     };
 }
 
 /// 없으면 띄우고, 쥘 때까지 기다린다. 늦어도 끝내지 않는다. 만들던 어댑터가 사라지며 드라이버가 내려갈 수 있다.
-fn wait_for_driver_holder() -> Result<(), String> {
+fn wait_for_driver_holder(
+    mut holder: impl FnMut() -> Result<Option<bool>, String>,
+    mut spawn: impl FnMut() -> Result<Child, String>,
+) -> Result<(), String> {
     let deadline = Instant::now() + KEEP_TIMEOUT;
-    let mut child = match net::driver_holder()? {
-        Some(true) => return Ok(()),
-        Some(false) => None,
-        None => Some(spawn_driver_holder()?),
-    };
-    while net::driver_holder()? != Some(true) {
+    let mut child: Option<Child> = None;
+    loop {
+        match holder()? {
+            Some(true) => return Ok(()),
+            // 쥐지 못한 채 쉬던 프로세스가 기다리는 사이 끝날 수 있다.
+            None if child.is_none() => child = Some(spawn()?),
+            _ => {}
+        }
         if let Some(ended) = &mut child {
             let status = ended
                 .try_wait()
@@ -375,7 +384,6 @@ fn wait_for_driver_holder() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Windows가 끝날 때까지 남으므로 파일이나 폴더를 붙들지 않게 한다. 기록 파일 대신 파이프를 넘기고, 현재 폴더는 드라이브의 맨 위로 둔다.
@@ -724,14 +732,38 @@ mod tests {
         assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
     }
 
-    #[test]
-    fn opens_only_the_recorded_process() {
-        let mut child = Command::new("ping")
+    fn long_process() -> Child {
+        Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// 쥐지 못한 채 있던 프로세스가 기다리는 사이 끝나면 한 번만 새로 띄운다.
+    #[test]
+    fn starts_a_new_holder_when_the_waiting_one_ends() {
+        let mut seen = vec![Some(true), None, None, Some(false), Some(false)];
+        let mut spawned = Vec::new();
+        let waited = wait_for_driver_holder(
+            || Ok(seen.pop().unwrap()),
+            || {
+                let child = long_process();
+                spawned.push(child.id());
+                Ok(child)
+            },
+        );
+        for pid in &spawned {
+            terminate(*pid).unwrap();
+        }
+        assert_eq!(waited, Ok(()));
+        assert_eq!(spawned.len(), 1);
+    }
+
+    #[test]
+    fn opens_only_the_recorded_process() {
+        let mut child = long_process();
         let program = image(child.as_raw_handle()).unwrap();
         let mut started = Started {
             pid: child.id(),

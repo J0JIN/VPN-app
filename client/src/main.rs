@@ -246,7 +246,12 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 /// 그 전에 지우면 드라이버가 내려가 Windows가 멈출 수 있다. 끝내 쥐지 못하면 돌아오지 않고, 해제는 시간이 지나 실패한다.
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
-    if net::lower_unheld_tunnel() {
+    if net::tunnel_unheld() {
+        lower_when_blocked(
+            net::killswitch_present,
+            net::restore_home_killswitch,
+            net::lower_tunnel,
+        );
         let cause = saved.error.take();
         // 상태를 쓰지 못해도 기다린다. 그동안 조회는 터널이 응답하지 않는 것으로 본다.
         let record = |saved: &mut Saved, error: String| {
@@ -265,12 +270,6 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
                 None => waiting.into(),
             },
         );
-        // 이 뒤로 오래 기다릴 수 있다. 다른 프로그램이 차단 필터를 지웠으면 지금 다시 건다.
-        if !net::killswitch_present() {
-            if let Err(error) = net::restore_home_killswitch() {
-                log(&format!("차단표가 없어 다시 걸다가 실패: {error}"));
-            }
-        }
         net::wait_until_held();
         net::remove_tunnel()?;
         record(
@@ -280,6 +279,25 @@ fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
         return Ok(());
     }
     net::remove_tunnel()
+}
+
+/// 차단이 걸린 것을 확인한 뒤에만 터널을 내린다. 다른 프로그램이 지웠으면 다시 걸고, 걸지 못하면 터널을 둔다.
+#[cfg(windows)]
+fn lower_when_blocked(
+    blocked: impl Fn() -> bool,
+    restore: impl FnOnce() -> Result<(), String>,
+    lower: impl FnOnce(),
+) {
+    if !blocked() {
+        if let Err(error) = restore() {
+            log(&format!("차단표가 없어 다시 걸다가 실패: {error}"));
+        }
+    }
+    if blocked() {
+        lower();
+    } else {
+        log("차단을 확인하지 못해 터널을 내리지 않음. 지금 내리면 보호되지 않은 채 나감");
+    }
 }
 
 fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
@@ -344,6 +362,7 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
         Err(error) => block(config, &mut saved, Event::VerificationFailed, error)?,
     }
     if let Err(error) = store(config, &saved) {
+        #[cfg(windows)]
         close_tunnel(config, &mut saved)?;
         return Err(error);
     }
@@ -664,6 +683,30 @@ mod tests {
         assert!(check(Ipv4Addr::new(10, 99, 0, 1))
             .unwrap_err()
             .contains("터널 밖으로 이어짐"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lowers_the_tunnel_only_after_the_block_is_confirmed() {
+        // (처음 차단이 있는지, 다시 걸기가 되는지) -> 한 일의 차례
+        for (present, restorable, expected) in [
+            (true, true, &["내림"][..]),
+            (false, true, &["다시 걺", "내림"][..]),
+            (false, false, &["다시 걺"][..]),
+        ] {
+            let blocked = std::cell::Cell::new(present);
+            let done = std::cell::RefCell::new(Vec::new());
+            lower_when_blocked(
+                || blocked.get(),
+                || {
+                    done.borrow_mut().push("다시 걺");
+                    blocked.set(restorable);
+                    restorable.then_some(()).ok_or("실패".into())
+                },
+                || done.borrow_mut().push("내림"),
+            );
+            assert_eq!(done.into_inner(), expected);
+        }
     }
 
     /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
