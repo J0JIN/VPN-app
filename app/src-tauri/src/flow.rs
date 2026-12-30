@@ -21,6 +21,8 @@ enum Svc {
     OffBlocked,
     /// 답은 했지만 상태를 주지 못했다.
     Unstated,
+    /// 설정 파일이 없는 꺼짐. 차단도 연결 프로세스도 없다.
+    NoConfig,
 }
 
 struct Flow {
@@ -105,6 +107,11 @@ fn asked(service: Svc) -> Asked {
             killswitch_active: matches!(service, Svc::OffBlocked),
         }),
         Svc::Unstated => Ok(Reply::Unstated("상태를 확인하지 못함".into())),
+        Svc::NoConfig => Ok(Reply::Unconfigured {
+            unreadable: None,
+            killswitch_active: false,
+            connection_process: false,
+        }),
         Svc::Starting => Ok(Reply::Starting),
         Svc::Pending => Ok(Reply::Pending),
         Svc::On(_) | Svc::Exposed => Ok(Reply::Active(Active {
@@ -974,4 +981,63 @@ fn 먼저_버려진_다시_연결의_상자를_뒤늦은_해제의_실패가_덮
     flow.poll(Svc::Off);
     assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
     assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
+}
+
+#[test]
+fn 정리를_마치지_못한_상자는_꺼짐을_확인한_까닭_없는_실패에만_뜬다() {
+    // 리뷰 3회차. 디자인 잠정안 3.12의 가장자리.
+    const UNTIDY: &str = "해제는 됐지만 정리를 마치지 못했습니다";
+    let failed = || Refused::Failed("연결 프로세스가 남아 있음".into());
+    let released = |refused: Refused, after: &[Svc]| {
+        let mut flow = flow();
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.act("disconnect", None);
+        flow.worker.done(Sent::Disconnect, Err(refused));
+        for service in after {
+            flow.poll(*service);
+        }
+        flow.failure()
+    };
+    // 설정 파일이 없는 꺼짐도 꺼짐이다.
+    assert_eq!(
+        released(failed(), &[Svc::NoConfig]).as_deref(),
+        Some(UNTIDY)
+    );
+    // 닿지 않는 동안 미뤄진 실패는 처음 닿은 조회의 상태로 가른다.
+    assert_eq!(released(failed(), &[RUNNING]), None);
+    assert_eq!(
+        released(failed(), &[RUNNING, Svc::Off]).as_deref(),
+        Some(UNTIDY)
+    );
+    // 서비스가 스스로 멈춘 까닭을 말한 실패는 꺼졌으면 바라던 결과다.
+    assert_eq!(
+        released(Refused::NotHeld("드라이버를 쥐지 못함".into()), &[Svc::Off]),
+        None
+    );
+    assert_eq!(
+        released(
+            Refused::NotConfirmed("차단을 확인하지 못함".into()),
+            &[Svc::Off]
+        ),
+        None
+    );
+    // 연결을 시작하는 중의 꺼짐은 꺼진 것이 아니다. 누른 것은 취소이고 되지 않았다.
+    // 취소가 실패로 답했는데 꺼졌으면 취소는 됐다고 말한다.
+    let cancelled = |after: Svc| {
+        let mut flow = flow();
+        flow.poll(Svc::Off);
+        flow.poll(Svc::Starting);
+        flow.act("disconnect", None);
+        flow.worker.done(Sent::Disconnect, Err(failed()));
+        flow.poll(after);
+        flow.failure()
+    };
+    assert_eq!(
+        cancelled(Svc::Starting).as_deref(),
+        Some("취소하지 못했습니다")
+    );
+    assert_eq!(
+        cancelled(Svc::Off).as_deref(),
+        Some("취소는 됐지만 정리를 마치지 못했습니다")
+    );
 }
