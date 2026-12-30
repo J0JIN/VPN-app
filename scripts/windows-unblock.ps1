@@ -52,7 +52,8 @@ function Get-Distrust([string]$Path) {
         $owner = $acl.GetOwner($sid).Value
         if ($owner -notin $admins) { return "${place}: 소유자가 $owner" }
         $upper = $place -ne $Path
-        $forbidden = if ($upper) { 0x100D0040 } else { 0x500D0156 }   # 위쪽 폴더는 바꿔치기할 수 있는지만 본다
+        # 위쪽 폴더는 아래를 바꿔치기할 수 있는지만 본다. 드라이브 최상위는 DELETE를 뺀다
+        $forbidden = if (-not $upper) { 0x500D0156 } elseif ($place -match '^[a-z]:\\$') { 0x100C0040 } else { 0x100D0040 }
         foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
             if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in ($admins + 'S-1-3-0')) { continue }
             if ($upper -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }

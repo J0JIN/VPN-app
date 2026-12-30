@@ -407,11 +407,12 @@ nft delete table inet homevpn
    마지막 줄은 개인키를 `C:\ProgramData\HomeVPN\private.key`에 만들고 공개키만 출력한다. 그 공개키를 게이트웨이에 등록한다.
 3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다(예: `"state_dir": "C:\\ProgramData\\HomeVPN\\state"`. 폴더는 연결할 때 생긴다). 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
    - `state_dir`이 관리자만 바꿀 수 있는 폴더가 아니면 `connect`가 시스템을 바꾸기 전에 거부한다(`관리자만 바꿀 수 있어야 씀`, 종료 코드 2). 연결이 쓰는 파일(`state.json`, `state.tmp`, `relay_bytes`)이 이미 있으면 그것도 본다. 상대 경로와 `..`이 든 경로도 거부한다. `status`와 `disconnect`는 그대로 된다.
-   - Windows가 없는 드라이브(`D:` 등)에 두면 그 드라이브 최상위의 권한도 본다. 최상위의 기본 권한 때문에 거부될 수 있으니 위의 폴더를 쓴다. 서비스가 보는 프로그램과 키의 폴더도 같다.
-   - 전에 다른 폴더를 쓰고 있었으면: 지금 설정으로 먼저 `homevpn disconnect` → 위 2번대로 폴더를 만듦 → 설정과 키, 인증서를 새 폴더로 **복사** → 설정의 `state_dir`과 파일 경로를 새 폴더로 고침 → 다시 `connect`.
+   - Windows가 없는 드라이브(`D:` 등)에 두면 그 드라이브 최상위의 권한도 본다. 최상위의 권한을 바꾼 드라이브나 권한이 없는 파일 시스템(FAT 등)에서는 거부될 수 있다. 그때는 드라이브의 권한을 바꾸지 말고 위의 폴더로 옮긴다. 서비스가 보는 프로그램과 키의 폴더도 같다.
+   - 전에 다른 폴더를 쓰고 있었으면: 지금 설정으로 먼저 `homevpn disconnect` → 위 2번대로 폴더를 만듦(이미 2번대로 만들어 설정과 키를 두었으면 `state_dir`만 고치고 끝) → 설정과 키, 인증서를 새 폴더로 **복사** → 설정의 `state_dir`과 파일 경로를 새 폴더로 고침 → 다시 `connect`.
 4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다. 소유자는 여기에 나오지 않으므로 따로 본다. 모두 `BUILTIN\Administrators`(또는 `NT AUTHORITY\SYSTEM`)여야 한다.
 
    ```
+   Get-Acl C:\ProgramData\HomeVPN | Format-Table PSChildName, Owner
    Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force | Get-Acl | Format-Table PSChildName, Owner
    ```
 
