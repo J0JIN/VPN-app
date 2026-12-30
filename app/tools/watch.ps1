@@ -8,7 +8,8 @@
 #   watch.ps1 -Seconds 30                 화면이 바뀔 때마다 한 줄
 #   watch.ps1 -Press '집으로 연결' -Seconds 90    버튼을 누르고 본다(aria-label이 있으면 그것, 없으면 글이 같은 버튼)
 #   watch.ps1 -Press '연결 취소' -WaitForButton -Seconds 30   그 버튼이 나올 때까지 보다가 나오면 누른다
-param([int]$Seconds = 30, [string]$Press, [switch]$WaitForButton, [int]$Port = 9333, [int]$StepMilliseconds = 250)
+#   watch.ps1 -Ask home -Seconds 10       알림의 버튼을 누른 때 앱이 페이지에 보내는 신호(ask)를 대신 보낸다(창을 띄우지는 않는다)
+param([int]$Seconds = 30, [string]$Press, [string]$Ask, [switch]$WaitForButton, [int]$Port = 9333, [int]$StepMilliseconds = 250)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
@@ -19,9 +20,9 @@ $none = [Threading.CancellationToken]::None
 $socket.ConnectAsync([Uri]$page.webSocketDebuggerUrl, $none).Wait()
 $asked = 0
 
-function Invoke-Page([string]$Expression) {
+function Invoke-Page([string]$Expression, [switch]$Await) {
     $script:asked++
-    $request = @{ id = $script:asked; method = 'Runtime.evaluate'; params = @{ expression = $Expression; returnByValue = $true } } | ConvertTo-Json -Depth 4 -Compress
+    $request = @{ id = $script:asked; method = 'Runtime.evaluate'; params = @{ expression = $Expression; returnByValue = $true; awaitPromise = [bool]$Await } } | ConvertTo-Json -Depth 4 -Compress
     $bytes = [Text.Encoding]::UTF8.GetBytes($request)
     $socket.SendAsync((New-Object ArraySegment[byte] (, $bytes)), 'Text', $true, $none).Wait()
     $buffer = New-Object byte[] 65536
@@ -50,6 +51,7 @@ function Invoke-Press {
     if (-not $script:pressing) { Write-Line ">> 누름 `"$Press`": $found" }
 }
 
+if ($Ask) { Write-Line ">> 신호 ask `"$Ask`": $(Invoke-Page "window.__TAURI__.event.emit('ask', $($Ask | ConvertTo-Json)).then(() => 'sent')" -Await)" }
 $pressing = [bool]$Press
 if ($pressing) { Invoke-Press }
 $last = $null
