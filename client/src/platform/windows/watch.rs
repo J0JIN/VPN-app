@@ -81,7 +81,7 @@ pub fn turn<G>(
         return Ok(());
     }
     let mut held = hold();
-    // 여기서 그만두면 끝내기가 차단을 확인하고, 다시 걸면 적는다.
+    // 여기서 그만두면 터널이 있을 때는 끝내기가 차단을 확인하고, 다시 걸면 적는다.
     if off.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -89,7 +89,7 @@ pub fn turn<G>(
     if !there && present() == Ok(true) {
         owed.store(true, Ordering::Relaxed);
         note(&format!(
-            "차단이 사라졌다가 되돌리기 전에 다른 쪽이 먼저 다시 걸었음(UTC {}). 그 사이 보호되지 않았을 수 있음",
+            "차단이 사라졌다가 되돌리기 전에 이미 다시 걸려 있었음(UTC {}). 그 사이 보호되지 않았을 수 있음",
             utc_clock()
         ));
     }
@@ -321,6 +321,20 @@ mod tests {
             assert_eq!(fake.turn_with(|| Ok(false), hold), Ok(()));
             assert_eq!(fake.took(), []);
         }
+    }
+
+    /// 잠그는 사이 차단이 다시 걸리고 끝내기도 시작했으면 허용을 되돌릴 것으로 남기지 않고, 적지도 않는다.
+    #[test]
+    fn owes_nothing_once_turned_off() {
+        let fake = Fake::default();
+        let hold = || {
+            fake.block();
+            fake.off.store(true, Ordering::SeqCst);
+        };
+        assert_eq!(fake.turn_with(|| Ok(fake.blocked.get()), hold), Ok(()));
+        assert!(!fake.owed.load(Ordering::Relaxed));
+        assert_eq!(fake.took(), []);
+        assert!(fake.notes.take().is_empty());
     }
 
     /// 서비스는 다른 프로세스라 잠금과 상관없이 어느 단계 앞뒤에서든 새로 걸어 허용까지 지울 수 있다.

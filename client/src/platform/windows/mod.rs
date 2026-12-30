@@ -357,7 +357,7 @@ pub fn when_blocked<T>(
             .err()
             .unwrap_or_else(|| "다시 걸었지만 확인되지 않음".into()));
     }
-    crate::log("차단이 사라져 다시 걸었음. 그 사이 보호되지 않았을 수 있음");
+    crate::log("차단이 없거나 확인하지 못해 다시 걸었음. 그 사이 보호되지 않았을 수 있음");
     // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
     if let Err(error) = restored {
         crate::log(&error);
