@@ -135,6 +135,27 @@ pub fn check_admin_only(path: &Path) -> Result<(), String> {
         .try_for_each(|parent| check(parent, REPLACING, false))
 }
 
+/// 연결이 상태와 기록을 쓸 폴더. 아직 없으면 있는 가장 가까운 위 폴더에서 권한을 물려받아 생긴다.
+pub fn check_state_dir(directory: &Path) -> Result<(), String> {
+    let parent = |part| part == std::path::Component::ParentDir;
+    if !directory.is_absolute() || directory.components().any(parent) {
+        return Err(format!(
+            "state_dir {}는 ..이 없는 절대 경로여야 함",
+            directory.display()
+        ));
+    }
+    let missing = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    let place = directory
+        .ancestors()
+        .find(|path| !missing(path))
+        .unwrap_or(directory);
+    check_admin_only(place)?;
+    if place == directory {
+        check_contents(directory)?;
+    }
+    Ok(())
+}
+
 /// 폴더 안에 이미 있는 것도 모두 관리자만 바꿀 수 있는지. 옮겨 온 파일은 옛 권한을 그대로 가진다.
 pub fn check_contents(directory: &Path) -> Result<(), String> {
     let failed = |error| format!("{} 읽기 실패: {error}", directory.display());
@@ -156,7 +177,7 @@ pub fn check_contents(directory: &Path) -> Result<(), String> {
 fn check(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
     let refused = |reason: String| {
         Err(format!(
-            "{}를 관리자만 바꿀 수 있어야 서비스가 씀: {reason}. 관리자만 쓰는 폴더(예: C:\\ProgramData\\HomeVPN)로 복사하고 설정의 경로를 고치거나, 소유자를 Administrators로 바꾸고 다른 계정의 권한을 읽기까지 모두 지울 것(docs/usage.md의 Windows 준비)",
+            "{}를 관리자만 바꿀 수 있어야 씀: {reason}. 관리자만 쓰는 폴더(예: C:\\ProgramData\\HomeVPN)로 복사하고 설정의 경로를 고치거나, 소유자를 Administrators로 바꾸고 다른 계정의 권한을 읽기까지 모두 지울 것(docs/usage.md의 Windows 준비)",
             path.display()
         ))
     };
@@ -275,6 +296,37 @@ mod tests {
         assert!(check_admin_only(&program_data).is_err());
         assert!(check_admin_only(&std::env::temp_dir()).is_err());
         assert!(check_admin_only(Path::new(r"C:\없는 폴더")).is_err());
+    }
+
+    #[test]
+    fn a_state_dir_is_accepted_only_where_it_stays_trusted() {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let trusted = system.join(r"System32\drivers\etc");
+        assert_eq!(check_state_dir(&trusted), Ok(()));
+        // 폴더는 괜찮아도 안에 일반 사용자가 바꿀 수 있는 것(Temp 등)이 있으면 거부한다.
+        assert_eq!(check_admin_only(&system), Ok(()));
+        assert!(check_state_dir(&system).is_err());
+        // 아직 없으면 위 폴더를 본다.
+        assert_eq!(check_state_dir(&trusted.join(r"없음\state")), Ok(()));
+        let program_data = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap());
+        assert!(check_state_dir(&program_data.join("homevpn-없음")).is_err());
+        assert!(check_state_dir(&std::env::temp_dir()).is_err());
+        for refused in [Path::new("state"), &trusted.join(r"..\etc")] {
+            let error = check_state_dir(refused).unwrap_err();
+            assert!(error.contains("절대 경로"), "{error}");
+        }
+    }
+
+    /// 복구 스크립트도 같은 계정과 권한으로 가린다.
+    #[test]
+    fn the_unblock_script_uses_the_same_rules() {
+        let script = include_str!("../../../../../scripts/windows-unblock.ps1");
+        for sid in ADMINISTRATORS.iter().chain([&CREATOR_OWNER]) {
+            assert!(script.contains(&format!("'{sid}'")), "{sid}");
+        }
+        for mask in [WRITING, REPLACING] {
+            assert!(script.contains(&format!("0x{mask:X}")), "0x{mask:X}");
+        }
     }
 
     #[test]

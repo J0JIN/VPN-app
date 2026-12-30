@@ -41,6 +41,25 @@ function Assert-Code([string]$Call, [uint32]$Code, [uint32]$Missing = 0) {
     }
 }
 
+# 관리자만 바꿀 수 있는 파일이면 아무것도 돌려주지 않고, 아니면 까닭을 돌려준다. client/src/platform/windows/service/access.rs와 같은 규칙이다(그 파일의 테스트가 값을 확인한다)
+function Get-Distrust([string]$Path) {
+    $admins = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $sid = [Security.Principal.SecurityIdentifier]
+    for ($place = $Path; $place -and ($place -eq $Path -or (Split-Path $place)); $place = Split-Path $place) {
+        if ((Get-Item -LiteralPath $place -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return "${place}: 다른 곳을 가리키는 링크" }
+        $acl = Get-Acl -LiteralPath $place
+        $owner = $acl.GetOwner($sid).Value
+        if ($owner -notin $admins) { return "${place}: 소유자가 $owner" }
+        $upper = $place -ne $Path
+        $forbidden = if ($upper) { 0x100D0040 } else { 0x500D0156 }   # 위쪽 폴더는 바꿔치기할 수 있는지만 본다
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+            if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in ($admins + 'S-1-3-0')) { continue }
+            if ($upper -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+            if ([int]$rule.FileSystemRights -band $forbidden) { return "${place}: $($rule.IdentityReference.Value)가 바꿀 수 있음" }
+        }
+    }
+}
+
 $processes = @(Get-Process homevpn -ErrorAction SilentlyContinue)
 $commandLines = @{}
 try { Get-CimInstance Win32_Process -Filter "Name='homevpn.exe'" -OperationTimeoutSec 10 | ForEach-Object { $commandLines[[int]$_.ProcessId] = $_.CommandLine } } catch { }   # 못 읽은 것은 아래에서 끝내지 않는다
@@ -101,17 +120,18 @@ if ($code -ne 0) { "경고: 차단은 풀었지만 디스크에 저장하지 못
 if ($unknown) { "차단은 풀렸지만 끝내지 않은 homevpn 프로세스($($unknown.Id -join ', '))가 보호 없는 연결을 유지하고 있을 수 있음. Windows를 다시 시작하고, 그 뒤에도 막혀 있으면 연결하지 말고 이 스크립트를 다시 실행할 것" }
 
 if ($StateDir) {
-    # 지우기만 하면 곧바로 전원이 끊겼을 때 되살아나 막힌 것으로 보인다. 해제됨 표시(homevpn의 RELEASED와 같은 값)를 앞부분에 덮어써 디스크에 내린 뒤 지운다
+    # 지우기만 하면 곧바로 전원이 끊겼을 때 되살아나 막힌 것으로 보인다. 해제됨 표시(homevpn의 RELEASED와 같은 값)를 앞부분에 덮어써 디스크에 내린 뒤 지운다. 관리자 권한으로 쓰므로 관리자만 바꿀 수 있는 파일에만 쓴다
     $path = Join-Path $StateDir 'state.json'
     if (Test-Path -LiteralPath $path) {
         try {
+            if ($distrust = Get-Distrust (Convert-Path -LiteralPath $path)) { throw "관리자만 바꿀 수 있는 파일이 아님: $distrust" }
             $file = [IO.File]::Open((Convert-Path -LiteralPath $path), 'Open', 'Write', 'ReadWrite, Delete')
             try { $mark = [Text.Encoding]::ASCII.GetBytes('RELEASED'); $file.Write($mark, 0, $mark.Length); $file.Flush($true) } finally { $file.Dispose() }
         } catch { "경고: 해제한 것을 상태 파일에 저장하지 못함($_). 곧바로 PC가 꺼지면 다시 켰을 때 막힌 것으로 보일 수 있음. 그때는 homevpn disconnect를 실행할 것" }
     }
-    foreach ($name in 'state.json', 'state.tmp') {
+    $removed = foreach ($name in 'state.json', 'state.tmp') {
         $path = Join-Path $StateDir $name
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force; $name }
     }
-    "상태 파일을 지움: $StateDir"
+    if ($removed) { "상태 파일을 지움: $StateDir ($($removed -join ', '))" } else { "지울 상태 파일이 없음: $StateDir. 설정의 state_dir과 같은지 볼 것" }
 }
