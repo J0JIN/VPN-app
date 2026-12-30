@@ -161,9 +161,11 @@ mod piped {
     const BUSY_RETRY: Duration = Duration::from_millis(200);
     const QUERY_BUSY_WAIT: Duration = Duration::from_secs(2);
     const COMMAND_BUSY_WAIT: Duration = Duration::from_secs(6);
-    /// 기다리는 시간. 서비스의 제한(조회 10초, 연결의 답 60초)보다 길다. 연결은 규격의 제안값이다.
+    /// 기다리는 시간. 서비스의 제한(조회 10초, 연결의 답 80초)보다 길다.
+    /// 80초는 막힘에서 다시 연결할 때 차단을 다시 확인하는 서비스(WS-07)의 가장 긴 시간이고, 그 앞의 서비스는 60초다.
+    /// 잰 값이 아니라 서비스 코드에서 센 값이다.
     const QUERY_WAIT: Duration = Duration::from_secs(12);
-    const CONNECT_WAIT: Duration = Duration::from_secs(75);
+    const CONNECT_WAIT: Duration = Duration::from_secs(95);
     /// 응답은 보통 1KB 안팎이다. 이보다 길면 서비스가 아닌 것으로 보고 읽기를 그만둔다.
     const READ_LIMIT: u64 = 64 * 1024;
 

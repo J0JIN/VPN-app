@@ -66,14 +66,15 @@ const CONNECTING_BLOCKS: bool = true;
 
 // 취소와 해제는 누른 때부터 연결 제한 시간 + 이 여유를 넘기면 "끝나지 않음"으로 보인다.
 // 서비스가 해제에 답하기까지의 가장 긴 시간(제한 시간 + 73초: 드라이버를 늦게 쥐어 성공하는 해제)에
-// 답 뒤의 조회 한 번(10초까지), 조회 간격 1초, 여유 6초를 더했다. 실패의 답이 와도 그 조회가 답할 때까지
+// 답 뒤의 조회 한 번(11초까지), 조회 간격 1초, 파이프가 바쁠 때 여는 데 쓰는 6초, 여유 4초를 더했다. 실패의 답이 와도 그 조회가 답할 때까지
 // 화면은 "해제하는 중"이다. 답보다 먼저 "끝나지 않음"을 말하지 않으려는 값이고, 늦게 아는 것은 받아들인다.
 // 73초와 10초는 잰 값이 아니라 서비스 코드에서 센 값이다(시간 제한이 없는 호출은 0으로 셌다).
-// 여유 6초는 서비스 쪽 셈의 작은 변화를 받아내려는 것이다.
-const LATE_MARGIN_SECONDS: u64 = 90;
-/// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록은 어느 상태에서나 답하므로 설정을 읽지 못할 때만 쓰인다.
-/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(60초)보다 10초 길게 둔다.
-const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 70;
+// 여유 4초는 서비스 쪽 셈의 작은 변화를 받아내려는 것이다.
+const LATE_MARGIN_SECONDS: u64 = 95;
+/// 서비스에게서 연결 제한 시간을 받지 못했을 때 쓰는 값. 출구 목록을 받지 못한 때(설정을 읽지 못하거나,
+/// 서비스가 상태를 주지 못하는 화면만 본 때)에 쓰인다.
+/// 서비스가 연결의 답을 주기까지의 가장 긴 시간(80초)보다 10초 길게 둔다.
+const UNKNOWN_CONNECT_TIMEOUT_SECONDS: u64 = 90;
 /// Windows 방화벽 알림 안내 둘. 서비스로 연결할 때 그 알림이 뜨는지 확인되지 않았다. 뜨지 않으면 끈다.
 const SHOW_FIREWALL_NOTES: bool = true;
 /// 취소·해제를 누르면 서비스가 알리기 전에도 곧바로 "하는 중"을 보일지(누른 뒤 "보호 중", "막힘"을 말하지 않게).
@@ -88,7 +89,8 @@ const LEAVING_LONG_AFTER_SECONDS: u64 = 10;
 /// 손 복구를 가리키는 끝 문장. 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고
 /// 이 문장이 쓰이는 화면은 그 상태인지 모른다. 다시 시작한 뒤 앱의 해제를 먼저 권한다.
 const BY_HAND_AFTER_RESTART: &str = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
-const START_CANCEL_HINT: &str = "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분쯤 걸립니다.";
+const START_CANCEL_HINT: &str =
+    "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분 반쯤 걸립니다.";
 
 const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니다";
 const BLOCKED_BAND: &str = "인터넷 막힘 · 아래에서 풀 방법을 고르세요";
@@ -2586,8 +2588,9 @@ mod tests {
             let late = view(&observed, &memory, NOW + 1);
             assert_eq!(late.title, "취소가 끝나지 않았습니다");
             assert!(late.actions.is_empty());
-            // 서비스의 가장 긴 해제(제한 시간 + 73초)에 답 뒤의 조회 10초와 조회 간격 1초, 2초를 더한 때(제한 시간 + 86초)에도 아직이다.
-            let (observed, mut memory) = pending(exit, true, false, NOW - (15 + 73 + 10 + 1 + 2));
+            // 파이프를 여는 대기 6초, 서비스의 가장 긴 해제(제한 시간 + 73초), 답 뒤의 조회 11초, 조회 간격 1초가
+            // 모두 겹친 때(제한 시간 + 91초)에도 아직이다.
+            let (observed, mut memory) = pending(exit, true, false, NOW - (15 + 6 + 73 + 11 + 1));
             memory.connect_timeout_seconds = Some(15);
             assert_eq!(view(&observed, &memory, NOW).title, "연결을 취소하는 중");
         }
@@ -2925,7 +2928,10 @@ mod tests {
         assert_eq!(off.actions[0].label, "연결 취소");
         assert_eq!(off.actions[0].act, "disconnect");
         assert!(!off.actions[0].disabled);
-        assert_eq!(off.hint.as_deref(), Some(START_CANCEL_HINT));
+        assert_eq!(
+            off.hint.as_deref(),
+            Some("서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분 반쯤 걸립니다.")
+        );
         let unseen = view(&checking, &starting(10), NOW);
         assert_eq!(unseen.actions[0].label, "연결 취소…");
         assert_eq!(unseen.actions[0].act, "askCancel");
