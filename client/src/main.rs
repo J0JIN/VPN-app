@@ -85,10 +85,15 @@ fn state_path(config: &Config) -> PathBuf {
     config.state_dir.join("state.json")
 }
 
+/// 해제할 때 지우기 전에 상태 파일의 앞부분에 덮어쓰는 표시. 뒤에는 옛 내용이 남는다. 전원이 끊겨 지운 파일이 되살아나도 해제된 것으로 읽는다.
+/// scripts/windows-unblock.ps1도 같은 값을 쓴다.
+const RELEASED: &str = "RELEASED";
+
 fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
     let path = state_path(config);
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
+    match fs::read(&path) {
+        Ok(bytes) if bytes.starts_with(RELEASED.as_bytes()) => Ok(None),
+        Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| format!("상태 파일 {} 해석 실패: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -110,6 +115,14 @@ fn write_durable(config: &Config, path: &Path, text: &str) -> Result<(), String>
 fn store(config: &Config, saved: &Saved) -> Result<(), String> {
     let text = serde_json::to_string_pretty(saved).expect("상태는 항상 JSON으로 바뀜");
     write_durable(config, &state_path(config), &text)
+}
+
+/// 있던 파일에 덮어쓰고 디스크에 내린다. 비우고 쓰면 도중에 전원이 끊겼을 때 빈 파일이 남을 수 있다. 새 파일로 바꿔 넣으면 바꾼 이름이 디스크에 남는다는 보장이 없다.
+#[cfg(windows)]
+fn mark_released(path: &Path) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    std::io::Write::write_all(&mut file, RELEASED.as_bytes())?;
+    file.sync_all()
 }
 
 fn read_private_key(path: &Path) -> Result<[u8; 32], String> {
@@ -548,6 +561,11 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     #[cfg(target_os = "linux")]
     restore_dns(config)?;
     net::remove_killswitch()?;
+    #[cfg(windows)]
+    match mark_released(&state_path(config)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => log(&format!("경고: 해제한 것을 상태 파일에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 막힌 것으로 보일 수 있음. 그때는 homevpn disconnect")),
+        _ => {}
+    }
     match fs::remove_file(state_path(config)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             return Err(format!("상태 파일 삭제 실패: {error}"))
@@ -940,12 +958,10 @@ mod tests {
         assert_eq!(stop_sending(&seoul_config(), "home", failing), Ok(()));
     }
 
-    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
-    #[test]
-    fn damaged_state_file_is_never_read_as_disconnected() {
+    fn state_fixture(name: &str) -> (Config, Saved) {
         let config = Config {
             private_key_file: PathBuf::new(),
-            state_dir: std::env::temp_dir().join(format!("homevpn-state-{}", std::process::id())),
+            state_dir: std::env::temp_dir().join(format!("homevpn-{name}-{}", std::process::id())),
             connect_timeout_seconds: 1,
             exits: Default::default(),
             homes: Default::default(),
@@ -959,6 +975,13 @@ mod tests {
             error: None,
             path: None,
         };
+        (config, saved)
+    }
+
+    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
+    #[test]
+    fn damaged_state_file_is_never_read_as_disconnected() {
+        let (config, saved) = state_fixture("state");
         let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
         let read = |bytes: &[u8]| {
             fs::write(state_path(&config), bytes).unwrap();
@@ -976,5 +999,31 @@ mod tests {
         assert!(report.killswitch_active);
         let report = plan::unreadable("깨짐".into(), false);
         assert!(report.error.unwrap().contains(plan::UNPROTECTED));
+    }
+
+    /// 표시는 파일을 비우지 않고 앞부분에만 쓴다. 다 쓰인 표시만 해제된 것이고, 쓰다 만 표시는 읽기 실패다.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_complete_mark_is_read_as_released() {
+        let (config, saved) = state_fixture("released");
+        let path = state_path(&config);
+        let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
+        for length in 1..RELEASED.len() {
+            let half = [&RELEASED.as_bytes()[..length], &text[length..]].concat();
+            fs::write(&path, half).unwrap();
+            assert!(load_saved(&config).is_err(), "표시를 {length}바이트만 씀");
+        }
+        fs::write(&path, &text).unwrap();
+        mark_released(&path).unwrap();
+        assert_eq!(load_saved(&config), Ok(None));
+        let rest = &text[RELEASED.len()..];
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [RELEASED.as_bytes(), rest].concat()
+        );
+        fs::remove_dir_all(&config.state_dir).unwrap();
+
+        let script = include_str!("../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&format!("'{RELEASED}'")));
     }
 }
