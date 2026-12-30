@@ -2,10 +2,12 @@
 //! 따로 도는 스레드에서 본다. 전달 고리에서 보면 필터 엔진이 바쁠 때 패킷이 멈춘다.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const INTERVAL: Duration = Duration::from_secs(1);
+/// 한 연결에서 적는 줄 수. 다른 프로그램이 계속 지우면 매초 적게 된다.
+const LINES: usize = 200;
 const STOPPED: &str =
     "감시가 멈춤. 차단이 사라져도 스스로 다시 걸지 않음(상태 조회는 계속 맞는 값을 답함)";
 
@@ -17,36 +19,51 @@ pub enum Step {
     HomePermits,
 }
 
-/// 되돌린 것이 있으면 그 설명. 터널과 허용의 잠금을 쥔 채 부른다. 차단을 확인하지 못하면 아무것도 바꾸지 않고 실패한다.
+/// 차단이 사라졌으면 다시 걸고 허용을 되돌린다. 터널과 허용의 잠금을 쥔 채 부른다. 차단을 확인하지 못하면 아무것도 바꾸지 않고 실패한다.
 /// owed는 차단만 걸고 허용을 다 넣지 못했다는 표시다. 그러면 다음에는 허용만 넣는다.
+/// 차단이 사라졌던 것은 화면에 나오지 않아 note가 유일한 흔적이다. 허용을 넣기 전에 적는다.
 pub fn repair(
     owed: &AtomicBool,
     present: impl Fn() -> Result<bool, String>,
     mut act: impl FnMut(Step) -> Result<(), String>,
-) -> Result<Option<&'static str>, String> {
-    let mut done = "허용을 다시 넣음";
-    if !present()? {
+    mut note: impl FnMut(&str),
+) -> Result<(), String> {
+    let unreadable = |error| format!("차단이 있는지 확인하지 못함: {error}");
+    if !present().map_err(unreadable)? {
+        let (found, started) = (utc_clock(), Instant::now());
         let restored = act(Step::Block);
         let confirmed = present();
         if confirmed == Ok(false) {
-            return Err(restored
+            let cause = restored
                 .err()
-                .unwrap_or_else(|| "다시 걸었지만 확인되지 않음".into()));
+                .unwrap_or_else(|| "걸었지만 확인되지 않음".into());
+            return Err(format!(
+                "차단이 없음. 보호되지 않음. 다시 걸지 못함: {cause}"
+            ));
         }
         owed.store(true, Ordering::Relaxed);
-        confirmed?;
-        // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
+        let result = match (&confirmed, &restored) {
+            (Ok(_), _) => "다시 걸었음. 그 사이 보호되지 않았을 수 있음",
+            (Err(_), Ok(())) => "다시 걸었지만 확인하지 못함. 보호되지 않을 수 있음",
+            (Err(_), Err(_)) => "다시 걸었는지 알 수 없음. 보호되지 않을 수 있음",
+        };
+        note(&format!(
+            "차단이 사라진 것을 UTC {found}에 알고 {}ms 만에 {result}",
+            started.elapsed().as_millis()
+        ));
+        // 확인됐으면 차단은 걸었지만 디스크에 저장하지 못한 것이다.
         if let Err(error) = restored {
-            crate::log(&error);
+            note(&error);
         }
-        done = "차단이 사라져 다시 걸었음. 그 사이 보호되지 않았을 수 있음";
+        confirmed.map_err(unreadable)?;
     } else if !owed.load(Ordering::Relaxed) {
-        return Ok(None);
+        return Ok(());
     }
-    act(Step::TunnelPermit)?;
-    act(Step::HomePermits)?;
+    act(Step::TunnelPermit)
+        .and_then(|()| act(Step::HomePermits))
+        .map_err(|error| format!("차단은 있지만 허용을 다시 넣지 못함: {error}"))?;
     owed.store(false, Ordering::Relaxed);
-    Ok(Some(done))
+    Ok(())
 }
 
 /// 평소의 확인은 잠금 없이 한다. 필터 엔진이 답하지 않아 여기서 멈춰도 끝내기가 잠금을 얻는다.
@@ -57,46 +74,60 @@ pub fn turn<G>(
     present: impl Fn() -> Result<bool, String>,
     hold: impl FnOnce() -> G,
     mut act: impl FnMut(&mut G, Step) -> Result<(), String>,
-) -> Result<Option<&'static str>, String> {
-    if present()? && !owed.load(Ordering::Relaxed) {
-        return Ok(None);
+    note: impl FnMut(&str),
+) -> Result<(), String> {
+    let there = present().map_err(|error| format!("차단이 있는지 확인하지 못함: {error}"))?;
+    if there && !owed.load(Ordering::Relaxed) {
+        return Ok(());
     }
     let mut held = hold();
     if off.load(Ordering::SeqCst) {
-        return Ok(None);
+        return Ok(());
     }
-    repair(owed, present, |step| act(&mut held, step))
+    repair(owed, present, |step| act(&mut held, step), note)
 }
 
-/// off가 설 때까지 되풀이한다. 같은 결과가 이어지면 한 번만 적는다. 패닉으로 끝나도 연결은 그대로 둔다.
+/// off가 설 때까지 되풀이한다. 같은 실패가 이어지면 한 번만 적고, 풀리면 풀렸다고 적는다. 패닉으로 끝나도 연결은 그대로 둔다.
+/// 감시가 멈췄다는 것은 줄 수의 한도가 없는 log로 적는다.
 pub fn run(
     off: &AtomicBool,
     interval: Duration,
-    mut turn: impl FnMut() -> Result<Option<&'static str>, String>,
+    mut turn: impl FnMut() -> Result<(), String>,
+    mut note: impl FnMut(&str),
     mut log: impl FnMut(&str),
 ) {
     let watched = catch_unwind(AssertUnwindSafe(|| {
-        let mut told = None;
+        let mut failing = None;
         loop {
             std::thread::sleep(interval);
             if off.load(Ordering::SeqCst) {
                 return;
             }
-            let (clock, started) = (utc_clock(), Instant::now());
-            let outcome = turn().transpose();
-            if outcome != told {
-                let took = started.elapsed().as_millis();
-                match &outcome {
-                    Some(Ok(done)) => log(&format!("감시: {done}(UTC {clock}에 보기 시작해 {took}ms 뒤 끝남)")),
-                    Some(Err(error)) => log(&format!("감시: 차단을 확인하거나 되돌리지 못함(UTC {clock}). 계속 다시 해 봄: {error}")),
-                    None => {}
-                }
+            let failure = turn().err();
+            // 보는 사이에 끝내기가 시작됐으면 풀린 것이 아니다.
+            if off.load(Ordering::SeqCst) {
+                return;
             }
-            told = outcome;
+            if failure != failing {
+                note(&match &failure {
+                    Some(error) => format!("{error}. 계속 다시 해 봄(UTC {})", utc_clock()),
+                    None => format!("앞의 실패가 풀림. 차단과 허용이 있음(UTC {})", utc_clock()),
+                });
+                failing = failure;
+            }
         }
     }));
     if watched.is_err() {
         log(STOPPED);
+    }
+}
+
+/// 한 연결에서 LINES줄까지만 적는다. written은 지금까지 적으려 한 줄 수다.
+pub fn note(written: &AtomicUsize, text: &str, log: impl FnOnce(&str)) {
+    match written.fetch_add(1, Ordering::Relaxed) {
+        before if before < LINES => log(&format!("감시: {text}")),
+        LINES => log("감시: 기록이 많아 이 연결에서는 더 적지 않음"),
+        _ => {}
     }
 }
 
@@ -122,33 +153,56 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::sync::{mpsc, Mutex};
 
-    /// 차단이 있는지와 한 일의 차례를 흉내 낸다. failing은 실패할 단계다.
+    /// 차단과 두 허용을 흉내 낸다. 차단을 걸면 진짜처럼 허용이 모두 지워진다. failing은 실패할 단계다.
     #[derive(Default)]
     struct Fake {
         blocked: Cell<bool>,
+        permits: Cell<[bool; 2]>,
         failing: Cell<Option<Step>>,
         done: RefCell<Vec<Step>>,
+        notes: RefCell<Vec<String>>,
+        off: AtomicBool,
+        owed: AtomicBool,
     }
 
     impl Fake {
+        fn block(&self) {
+            self.blocked.set(true);
+            self.permits.set([false; 2]);
+        }
+
         fn act(&self, step: Step) -> Result<(), String> {
             self.done.borrow_mut().push(step);
+            assert!(step == Block || self.blocked.get(), "차단 없이 허용을 엶");
             if self.failing.get() == Some(step) {
                 return Err("실패".into());
             }
-            if step == Block {
-                self.blocked.set(true);
+            let [tunnel, home] = self.permits.get();
+            match step {
+                Block => self.block(),
+                TunnelPermit => self.permits.set([true, home]),
+                HomePermits => self.permits.set([tunnel, true]),
             }
             Ok(())
         }
 
-        fn turn(
+        fn note(&self, text: &str) {
+            self.notes.borrow_mut().push(text.into());
+        }
+
+        fn turn(&self) -> Result<(), String> {
+            self.turn_with(|| Ok(self.blocked.get()), || ())
+        }
+
+        fn turn_with(
             &self,
-            off: &AtomicBool,
-            owed: &AtomicBool,
-        ) -> Result<Option<&'static str>, String> {
-            let present = || Ok(self.blocked.get());
-            turn(off, owed, present, || (), |(), step| self.act(step))
+            present: impl Fn() -> Result<bool, String>,
+            hold: impl FnOnce(),
+        ) -> Result<(), String> {
+            let act = |(): &mut (), step| self.act(step);
+            turn(&self.off, &self.owed, present, hold, act, |text| {
+                self.note(text)
+            })
         }
 
         fn took(&self) -> Vec<Step> {
@@ -156,79 +210,93 @@ mod tests {
         }
     }
 
-    /// 서지 않은 표시
-    fn clear() -> AtomicBool {
-        AtomicBool::new(false)
-    }
-
     #[test]
     fn does_nothing_while_the_block_is_there_or_unreadable() {
         let fake = Fake::default();
         fake.blocked.set(true);
-        assert_eq!(fake.turn(&clear(), &clear()), Ok(None));
+        assert_eq!(fake.turn(), Ok(()));
         for owed in [false, true] {
-            let unreadable = || Err("잠김".to_string());
-            let result = turn(
-                &clear(),
-                &owed.into(),
-                unreadable,
-                || (),
-                |(), step| fake.act(step),
-            );
-            assert_eq!(result, Err("잠김".into()));
+            fake.owed.store(owed, Ordering::Relaxed);
+            let error = fake.turn_with(|| Err("잠김".into()), || ()).unwrap_err();
+            assert!(error.contains("확인하지 못함") && !error.contains("차단이 없음"));
         }
         assert_eq!(fake.took(), []);
+        assert!(fake.notes.take().is_empty());
     }
 
     #[test]
     fn restores_the_block_before_the_permits() {
-        let (fake, owed) = (Fake::default(), AtomicBool::new(false));
-        assert!(fake.turn(&clear(), &owed).unwrap().is_some());
+        let fake = Fake::default();
+        assert_eq!(fake.turn(), Ok(()));
         assert_eq!(fake.took(), [Block, TunnelPermit, HomePermits]);
-        assert_eq!(fake.turn(&clear(), &owed), Ok(None));
+        assert_eq!(fake.turn(), Ok(()));
         assert_eq!(fake.took(), []);
     }
 
     /// 차단을 걸지 못했으면 허용을 열지 않는다. 허용을 넣지 못했으면 다음 차례에 허용만 다시 넣는다.
     #[test]
     fn retries_only_what_failed() {
-        let (fake, owed) = (Fake::default(), AtomicBool::new(false));
+        let fake = Fake::default();
         fake.failing.set(Some(Block));
-        assert!(fake.turn(&clear(), &owed).is_err());
+        assert!(fake.turn().unwrap_err().contains("차단이 없음"));
         assert_eq!(fake.took(), [Block]);
-        assert!(!owed.load(Ordering::Relaxed));
+        assert!(!fake.owed.load(Ordering::Relaxed));
         for (failing, expected) in [
             (TunnelPermit, &[Block, TunnelPermit][..]),
             (HomePermits, &[TunnelPermit, HomePermits][..]),
         ] {
             fake.failing.set(Some(failing));
-            assert!(fake.turn(&clear(), &owed).is_err());
+            assert!(fake.turn().unwrap_err().contains("차단은 있지만"));
             assert_eq!(fake.took(), expected);
         }
         fake.failing.set(None);
-        assert!(fake.turn(&clear(), &owed).unwrap().is_some());
+        assert_eq!(fake.turn(), Ok(()));
         assert_eq!(fake.took(), [TunnelPermit, HomePermits]);
-        assert_eq!(fake.turn(&clear(), &owed), Ok(None));
+        assert_eq!(fake.turn(), Ok(()));
+        assert_eq!(fake.took(), []);
+    }
+
+    /// 사라졌던 것은 허용을 넣지 못했거나 다시 건 뒤 확인하지 못했어도 적힌다.
+    #[test]
+    fn notes_the_loss_even_when_the_rest_fails() {
+        let fake = Fake::default();
+        fake.failing.set(Some(TunnelPermit));
+        assert!(fake.turn().is_err());
+        let notes = fake.notes.take();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("사라진 것을") && notes[0].contains("다시 걸었음"));
+
+        let fake = Fake::default();
+        let present = || match fake.blocked.get() {
+            true => Err("잠김".into()),
+            false => Ok(false),
+        };
+        assert!(fake.turn_with(present, || ()).is_err());
+        assert_eq!(fake.took(), [Block]);
+        assert!(fake.owed.load(Ordering::Relaxed));
+        let notes = fake.notes.take();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("확인하지 못함"));
     }
 
     /// 걸었지만 디스크에 저장하지 못한 것은 차단이 있는 것이다. 허용까지 되돌린다.
     #[test]
     fn restores_the_permits_when_only_the_disk_failed() {
-        let (fake, owed) = (Fake::default(), AtomicBool::new(false));
-        let result = repair(
-            &owed,
-            || Ok(fake.blocked.get()),
-            |step| {
-                fake.act(step)?;
-                if step == Block {
-                    Err("저장 실패".into())
-                } else {
-                    Ok(())
-                }
-            },
+        let fake = Fake::default();
+        let act = |step| {
+            fake.act(step)?;
+            if step == Block {
+                return Err("저장 실패".into());
+            }
+            Ok(())
+        };
+        let present = || Ok(fake.blocked.get());
+        assert_eq!(
+            repair(&fake.owed, present, act, |text| fake.note(text)),
+            Ok(())
         );
-        assert!(result.unwrap().is_some());
         assert_eq!(fake.took(), [Block, TunnelPermit, HomePermits]);
+        assert_eq!(fake.notes.take()[1], "저장 실패");
     }
 
     /// 끝내기가 확인 앞에 시작했든, 없음을 본 뒤 잠그기 전에 시작했든 되돌리지 않는다.
@@ -236,55 +304,43 @@ mod tests {
     fn leaves_everything_once_turned_off() {
         for during_check in [false, true] {
             let fake = Fake::default();
-            let off = AtomicBool::new(!during_check);
-            let hold = || off.store(true, Ordering::SeqCst);
-            let result = turn(
-                &off,
-                &clear(),
-                || Ok(false),
-                hold,
-                |(), step| fake.act(step),
-            );
-            assert_eq!(result, Ok(None));
+            fake.off.store(!during_check, Ordering::SeqCst);
+            let hold = || fake.off.store(true, Ordering::SeqCst);
+            assert_eq!(fake.turn_with(|| Ok(false), hold), Ok(()));
             assert_eq!(fake.took(), []);
         }
     }
 
-    /// 잠그는 사이 서비스가 다시 걸었으면 걸지 않는다.
-    #[test]
-    fn looks_again_after_locking() {
-        let fake = Fake::default();
-        let present = || Ok(fake.blocked.get());
-        let hold = || fake.blocked.set(true);
-        assert_eq!(
-            turn(&clear(), &clear(), present, hold, |(), step| fake.act(step)),
-            Ok(None)
-        );
-        assert_eq!(fake.took(), []);
-    }
-
-    /// 서비스는 다른 프로세스라 잠금과 상관없이 어느 단계 앞뒤에서든 새로 걸 수 있다. 끝에는 늘 차단이 있다.
+    /// 서비스는 다른 프로세스라 잠금과 상관없이 어느 단계 앞뒤에서든 새로 걸어 허용까지 지울 수 있다.
+    /// 끝에는 늘 차단이 있고, 차단 없이 허용을 여는 때가 없다. 허용은 서비스가 건 뒤의 단계만큼만 남는다.
     #[test]
     fn ends_blocked_however_the_service_interleaves() {
-        for at in 0..4 {
-            let (fake, owed) = (Fake::default(), AtomicBool::new(false));
+        for (at, permits) in [
+            // 감시가 잠그는 사이: 차단이 있으므로 아무것도 하지 않는다.
+            (0, [false, false]),
+            (1, [true, true]),
+            (2, [true, true]),
+            (3, [false, true]),
+            (4, [true, true]),
+        ] {
+            let fake = Fake::default();
             let count = Cell::new(0);
             let service = || {
                 if count.replace(count.get() + 1) == at {
-                    fake.blocked.set(true);
+                    fake.block();
                 }
             };
-            let _ = turn(
-                &clear(),
-                &owed,
-                || Ok(fake.blocked.get()),
-                service,
-                |(), step| {
-                    service();
-                    fake.act(step)
-                },
+            let act = |(): &mut (), step| {
+                service();
+                fake.act(step)
+            };
+            let present = || Ok(fake.blocked.get());
+            assert_eq!(
+                turn(&fake.off, &fake.owed, present, service, act, |_| ()),
+                Ok(())
             );
-            assert!(fake.blocked.get());
+            assert!(fake.blocked.get(), "{at}");
+            assert_eq!(fake.permits.get(), permits, "{at}");
         }
     }
 
@@ -302,7 +358,8 @@ mod tests {
                     let _ = released.recv();
                     Ok(true)
                 };
-                turn(&clear(), &clear(), present, || held.lock(), |_, _| Ok(()))
+                let (off, owed) = (AtomicBool::new(false), AtomicBool::new(false));
+                turn(&off, &owed, present, || held.lock(), |_, _| Ok(()), |_| ())
             });
             started.recv().unwrap();
             assert!(held.try_lock().is_ok());
@@ -311,31 +368,64 @@ mod tests {
     }
 
     #[test]
-    fn records_changes_once_and_survives_a_panic() {
+    fn notes_changes_once_and_survives_a_panic() {
+        let failure = |text: &str| Err(text.to_string());
         let mut outcomes = [
-            Ok(None),
-            Ok(Some("다시 걺")),
-            Ok(Some("다시 걺")),
-            Err("잠김".to_string()),
-            Err("잠김".to_string()),
-            Ok(None),
-            Ok(Some("다시 걺")),
+            Ok(()),
+            failure("차단이 없음"),
+            failure("차단이 없음"),
+            failure("잠김"),
+            Ok(()),
+            Ok(()),
         ]
         .into_iter();
-        let lines = RefCell::new(Vec::new());
-        let next = || outcomes.next().expect("시험이 일부러 내는 패닉");
-        run(&clear(), Duration::ZERO, next, |line| {
-            lines.borrow_mut().push(line.to_string())
-        });
-        let lines = lines.into_inner();
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(lines[1].contains("잠김"));
-        assert_eq!(lines[3], STOPPED);
+        let (notes, logs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         run(
-            &true.into(),
+            &AtomicBool::new(false),
             Duration::ZERO,
-            || panic!("끈 뒤에 봄"),
-            |_| panic!("끈 뒤에 적음"),
+            || outcomes.next().expect("시험이 일부러 내는 패닉"),
+            |text| notes.borrow_mut().push(text.to_string()),
+            |text| logs.borrow_mut().push(text.to_string()),
         );
+        let notes = notes.into_inner();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].contains("차단이 없음"));
+        assert!(notes[1].contains("잠김"));
+        assert!(notes[2].contains("풀림"));
+        assert_eq!(logs.into_inner(), [STOPPED]);
+    }
+
+    /// 보는 사이에 끄면 실패가 풀렸다고 적지 않는다.
+    #[test]
+    fn says_nothing_once_turned_off() {
+        let off = AtomicBool::new(false);
+        let mut turns = 0;
+        let mut notes = 0;
+        run(
+            &off,
+            Duration::ZERO,
+            || {
+                turns += 1;
+                if turns == 1 {
+                    return Err("잠김".into());
+                }
+                off.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| notes += 1,
+            |_| panic!("감시가 멈췄다고 적음"),
+        );
+        assert_eq!((turns, notes), (2, 1));
+    }
+
+    #[test]
+    fn stops_noting_after_the_limit() {
+        let written = AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        for _ in 0..LINES + 5 {
+            note(&written, "지움", |line| lines.push(line.to_string()));
+        }
+        assert_eq!(lines.len(), LINES + 1);
+        assert!(lines[LINES].contains("더 적지 않음"));
     }
 }
