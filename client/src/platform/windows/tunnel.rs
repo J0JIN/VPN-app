@@ -30,6 +30,7 @@ const PEER_HAS_PUBLIC_KEY: u32 = 1 << 0;
 const PEER_HAS_PERSISTENT_KEEPALIVE: u32 = 1 << 2;
 const PEER_HAS_ENDPOINT: u32 = 1 << 3;
 const PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
+const ADAPTER_STATE_DOWN: i32 = 0;
 const ADAPTER_STATE_UP: i32 = 1;
 const PERSISTENT_KEEPALIVE_SECONDS: u16 = 25;
 /// 강제로 끝낸 프로세스의 어댑터가 사라지기를 기다리는 시간. 가상 머신에서 최대 4.54초 남았다.
@@ -135,8 +136,13 @@ fn load() -> Result<Library, String> {
 }
 
 fn library() -> Result<&'static Library, String> {
-    static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
-    LIBRARY.get_or_init(load).as_ref().map_err(Clone::clone)
+    // 실패는 남기지 않는다. 드라이버를 쥐는 프로세스는 오래 떠 있으면서 다시 해 본다.
+    static LIBRARY: OnceLock<Library> = OnceLock::new();
+    if let Some(library) = LIBRARY.get() {
+        return Ok(library);
+    }
+    let library = load()?;
+    Ok(LIBRARY.get_or_init(|| library))
 }
 
 /// WireGuardNT 어댑터 핸들. 놓으면 닫힌다. 만든 핸들을 닫으면 어댑터가 지워지고, 연 핸들은 놓기만 한다.
@@ -180,6 +186,17 @@ pub fn remove_leftover(guid: &GUID) -> Result<(), String> {
     match unsafe { CM_Uninstall_DevNode(device, 0) } {
         CR_SUCCESS | CR_NO_SUCH_DEVNODE => Ok(()),
         code => Err(leftover_error("지우기", code)),
+    }
+}
+
+/// 이 GUID의 어댑터가 살아 있는지. 확인하지 못하면 None. wireguard.dll을 부르지 않아 드라이버를 올리거나 내리지 않는다.
+pub fn present(guid: &GUID) -> Option<bool> {
+    let id = wide(&device_id(guid));
+    let mut device = 0;
+    match unsafe { CM_Locate_DevNodeW(&mut device, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
+        CR_SUCCESS => Some(true),
+        CR_NO_SUCH_DEVNODE => Some(false),
+        _ => None,
     }
 }
 
@@ -245,6 +262,13 @@ impl Adapter {
     pub fn up(&self) -> Result<(), String> {
         if unsafe { (self.library.set_adapter_state)(self.handle, ADAPTER_STATE_UP) } == 0 {
             return Err(format!("WireGuard 어댑터 올리기 실패: {}", last_error()));
+        }
+        Ok(())
+    }
+
+    pub fn down(&self) -> Result<(), String> {
+        if unsafe { (self.library.set_adapter_state)(self.handle, ADAPTER_STATE_DOWN) } == 0 {
+            return Err(format!("WireGuard 어댑터 내리기 실패: {}", last_error()));
         }
         Ok(())
     }
@@ -375,6 +399,13 @@ fn peer_handshake_done(bytes: &[u8], public_key: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 복구 스크립트가 이 어댑터가 살아 있는지 보고 연결 프로세스를 끝낼지 정한다.
+    #[test]
+    fn unblock_script_looks_for_the_kept_adapter() {
+        let script = include_str!("../../../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&device_id(&super::super::KEPT_ADAPTER_GUID)));
+    }
 
     #[test]
     fn device_id_matches_what_windows_registers() {

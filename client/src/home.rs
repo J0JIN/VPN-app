@@ -599,14 +599,14 @@ pub fn connect(
         Outcome::Stopped => {
             // Windows의 터널은 이 프로세스의 것이라 여기서 내린다.
             #[cfg(windows)]
-            net::remove_tunnel()?;
+            crate::close_tunnel(config, &mut saved)?;
             return Ok(ExitCode::SUCCESS);
         }
         Outcome::Cut => (Event::CheckFailed, PATH_CUT.to_string()),
         Outcome::Failed { event, error } => (event, error),
     };
     saved.last_checked_unix = Some(crate::now_unix());
-    crate::block(&mut saved, event, error)?;
+    crate::block(config, &mut saved, event, error)?;
     // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널을 내린 뒤라 다시 걸어도 된다.
     #[cfg(windows)]
     if !net::killswitch_present() {

@@ -54,10 +54,17 @@ const HELD_EVENT: &str = "HomeVPN-keep\\held";
 const DISCONNECT_EVENT: &str = "HomeVPN\\disconnect";
 /// SYSTEM과 관리자만 모든 권한. 기본 권한으로 두면 SYSTEM이 만든 것을 관리자가 끝내지 못한다.
 const ADMIN_ONLY: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+/// 드라이버를 쥐지 못한 연결을 해제할 때 더 기다리는 시간. 어댑터 만들기는 실패하는 데 약 15초 걸리므로 한 번 더 해 볼 수 있다.
+const HOLD_WAIT: Duration = Duration::from_secs(20);
+/// 쥐지 못한 프로세스가 연결이 시작되기를 기다리는 시간.
+const HOLD_IDLE: Duration = Duration::from_secs(60);
+/// 서비스가 띄운 연결 프로세스에만 있는 환경 변수. 이 연결에는 드라이버를 쥐는 프로세스가 있어야 한다.
+pub const STARTED_BY_SERVICE: &str = "HOMEVPN_STARTED_BY_SERVICE";
+pub const DRIVER_NOT_HELD: &str = "WireGuard 드라이버를 안전하게 내리지 못해 해제를 멈춤. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것";
 
 /// 터널과 그 허용 필터. 필드는 적힌 순서로 놓이므로 허용이 먼저 사라진다.
 struct Tunnel {
-    _permit: wfp::TunnelPermit,
+    permit: Option<wfp::TunnelPermit>,
     adapter: tunnel::Adapter,
 }
 
@@ -255,7 +262,7 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     Ok(())
 }
 
-/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 지우므로 터널을 내린 뒤에만 부른다.
+/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 함께 지우므로 터널을 내렸거나 곧 내릴 때만 부른다.
 pub fn restore_home_killswitch() -> Result<(), String> {
     wfp::apply(&rules::base_rules())
 }
@@ -300,21 +307,66 @@ pub fn disconnect_requested() -> bool {
 }
 
 /// 어댑터를 만들고 설정한 뒤, 터널 허용을 더하고 올린다. 주소, MTU, DNS는 이 어댑터에만 넣는다.
-/// 중간에 실패하면 어댑터가 놓이며 지워진다(그 위의 주소, DNS도 함께).
+/// 중간에 실패해도 어댑터는 남는다. 부르는 쪽이 close_tunnel로 지운다(그 위의 주소, DNS도 함께).
 pub fn setup_tunnel(exit: &Exit, private_key: &[u8; 32]) -> Result<(), String> {
     let adapter = tunnel::Adapter::create(INTERFACE, &ADAPTER_GUID)?;
+    let mut tunnel = tunnel();
+    let Tunnel { permit, adapter } = tunnel.insert(Tunnel {
+        permit: None,
+        adapter,
+    });
     adapter.configure(exit, private_key)?;
     let luid = adapter.luid();
-    let permit = wfp::TunnelPermit::add(luid)?;
+    *permit = Some(wfp::TunnelPermit::add(luid)?);
     adapter.up()?;
     ip::set_address(luid, exit.tunnel_address, exit.tunnel_prefix)?;
     ip::set_mtu_and_metric(luid)?;
-    ip::set_dns(luid, &exit.dns)?;
-    *tunnel() = Some(Tunnel {
-        _permit: permit,
-        adapter,
-    });
-    Ok(())
+    ip::set_dns(luid, &exit.dns)
+}
+
+/// 연결의 어댑터가 살아 있고, 쥐는 프로세스가 있지만 아직 쥐지 못했는지.
+fn hold_pending() -> bool {
+    tunnel::present(&ADAPTER_GUID) != Some(false) && matches!(driver_holder(), Ok(Some(false)))
+}
+
+/// 연결 프로세스가 자기 어댑터를 바로 지울지. 명령줄로만 연결했으면 쥐는 프로세스가 없는 것이 보통이라 전처럼 지운다.
+/// 서비스가 띄운 연결에서 없으면 사라진 것이다. 확인하지 못해도 쥐지 못한 것으로 본다.
+fn may_remove_now(holder: &Result<Option<bool>, String>, by_service: bool) -> bool {
+    match holder {
+        Ok(Some(held)) => *held,
+        Ok(None) => !by_service,
+        Err(_) => false,
+    }
+}
+
+/// 연결의 어댑터가 살아 있고 드라이버를 쥔 프로세스가 없는지. 이때 연결 프로세스를 끝내면 드라이버가 내려간다.
+/// 어댑터를 확인하지 못하면 살아 있는 것으로 본다.
+pub fn tunnel_holds_driver_alone() -> bool {
+    tunnel::present(&ADAPTER_GUID) != Some(false) && !matches!(driver_holder(), Ok(Some(true)))
+}
+
+/// 이 프로세스가 지금 터널을 지우면 드라이버가 내려가는지.
+pub fn tunnel_unheld() -> bool {
+    let by_service = std::env::var_os(STARTED_BY_SERVICE).is_some();
+    tunnel().is_some() && !may_remove_now(&driver_holder(), by_service)
+}
+
+/// 어댑터는 두고 트래픽만 끊는다. 차단이 걸린 것을 확인한 뒤에만 부른다. 차단이 없으면 터널로 가던 것이 평문으로 나간다.
+pub fn lower_tunnel() {
+    lock(&HOME_PERMITS).take();
+    if let Some(tunnel) = tunnel().as_mut() {
+        // 허용이 없으면 어댑터를 내리지 못해도 터널로 나가지 않는다.
+        tunnel.permit = None;
+        if let Err(error) = tunnel.adapter.down() {
+            crate::log(&error);
+        }
+    }
+}
+
+/// 드라이버를 쥔 것을 확인했는지. 어댑터가 남아 있는 동안 쥐는 프로세스는 계속 다시 해 본다.
+/// 그 프로세스가 사라졌으면 해제하거나 다시 연결할 때 서비스가 새로 띄운다.
+pub fn driver_held() -> bool {
+    driver_holder() == Ok(Some(true))
 }
 
 /// 마지막 어댑터가 사라져 드라이버(WireGuardNT 1.1)가 내려가는 순간 Windows가 멈출 수 있다. 쓰지 않는 어댑터 하나를
@@ -330,10 +382,30 @@ pub fn hold_driver() -> Result<ExitCode, String> {
     if held.is_null() {
         return Err(os_error("CreateEventW", last_error()));
     }
-    let _adapter = tunnel::Adapter::create(KEPT_ADAPTER, &KEPT_ADAPTER_GUID)?;
+    let _adapter = loop {
+        match tunnel::Adapter::create(KEPT_ADAPTER, &KEPT_ADAPTER_GUID) {
+            Ok(adapter) => break adapter,
+            Err(error) => wait_for_tunnel(error)?,
+        }
+    };
     unsafe { SetEvent(held) };
     loop {
         std::thread::park();
+    }
+}
+
+/// 다시 쥐어 볼 수 있을 때까지 기다린다. 다른 어댑터가 없을 때 되풀이하면 실패할 때마다 드라이버가 내려갈 수 있어
+/// 연결의 어댑터가 살아 있을 때만 한다. 연결 프로세스가 없으면 error로 끝난다. 다음 연결 때 서비스가 다시 띄운다.
+fn wait_for_tunnel(error: String) -> Result<(), String> {
+    let failed = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if tunnel::present(&ADAPTER_GUID) == Some(true) {
+            return Ok(());
+        }
+        if failed.elapsed() >= HOLD_IDLE && holder_missing() {
+            return Err(error);
+        }
     }
 }
 
@@ -387,11 +459,10 @@ pub fn remove_tunnel() -> Result<(), String> {
     Ok(())
 }
 
-/// CONNECTED 뒤 disconnect 요청이 올 때까지 기다렸다가 터널을 놓는다. 기다리기에 실패해도 터널은 놓는다(차단표는 남는다).
+/// CONNECTED 뒤 disconnect 요청이 올 때까지 기다린다. 실패해도 부르는 쪽은 터널을 내린다(차단표는 남는다).
 pub fn hold_until_disconnect() -> Result<(), String> {
     let event = DISCONNECT.get().ok_or("disconnect 이벤트가 없음")?;
     let result = unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) };
-    tunnel().take();
     if result != WAIT_OBJECT_0 {
         return Err(format!(
             "disconnect 기다리기 실패({result}): {}. 터널을 내렸고 차단표는 남음",
@@ -421,11 +492,43 @@ fn request_disconnect() -> Result<(), String> {
 /// 터널을 유지하는 connect 프로세스에 끝내라고 알리고, 끝나면 소유권을 넘겨받는다. 그 뒤로 이 프로세스가 끝날 때까지
 /// 새 connect는 거부되므로 정리하는 동안 새 차단표를 지우는 일이 없다. 끝나지 않으면 실패해 차단표를 남긴다.
 /// 연결 중인 connect는 검증을 마친 뒤에야 끝나므로 `timeout`은 연결 제한 시간보다 길어야 한다.
+/// 드라이버를 쥐지 못한 연결은 쥘 때까지 끝나지 않으므로 HOLD_WAIT만큼 더 기다린다.
 pub fn stop_holder(timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    while !claim()? {
-        with_holder(request_disconnect)?.transpose()?;
-        if Instant::now() >= deadline {
+    let released = || {
+        let claimed = claim()?;
+        if !claimed {
+            with_holder(request_disconnect)?.transpose()?;
+        }
+        Ok(claimed)
+    };
+    wait_released(
+        timeout,
+        HOLD_WAIT,
+        released,
+        hold_pending,
+        tunnel_holds_driver_alone,
+    )
+}
+
+/// 기다리는 동안 한 번이라도 드라이버를 쥐지 못한 것을 보면 extra만큼 더 기다린다. 그 뒤에 쥐어도 늘린 한도는 그대로 둔다.
+/// 연결 프로세스는 쥔 것을 본 뒤에야 정리하고 끝난다.
+fn wait_released(
+    timeout: Duration,
+    extra: Duration,
+    mut released: impl FnMut() -> Result<bool, String>,
+    pending: impl Fn() -> bool,
+    alone: impl Fn() -> bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let mut limit = timeout;
+    while !released()? {
+        if limit == timeout && pending() {
+            limit += extra;
+        }
+        if started.elapsed() >= limit {
+            if alone() {
+                return Err(DRIVER_NOT_HELD.into());
+            }
             return Err(
                 "터널을 유지하는 connect 프로세스가 끝나지 않음(차단표는 유지). 해제 요청은 전달했으니 잠시 뒤 다시 homevpn disconnect"
                     .into(),
@@ -467,4 +570,44 @@ pub fn ping(address: Ipv4Addr) -> bool {
         .args(["-n", "1", "-w", "1000", &address.to_string()])
         .output()
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("TTL="))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_the_tunnel_only_when_held_or_without_the_service() {
+        for by_service in [true, false] {
+            assert!(may_remove_now(&Ok(Some(true)), by_service));
+            assert!(!may_remove_now(&Ok(Some(false)), by_service));
+            assert!(!may_remove_now(&Err("확인 실패".into()), by_service));
+        }
+        assert!(may_remove_now(&Ok(None), false));
+        assert!(!may_remove_now(&Ok(None), true));
+    }
+
+    fn release(held_at: u64, released_at: u64, alone: bool) -> Result<(), String> {
+        let started = Instant::now();
+        let passed = |at| started.elapsed() >= Duration::from_millis(at);
+        wait_released(
+            Duration::from_millis(500),
+            Duration::from_millis(1000),
+            || Ok(passed(released_at)),
+            || !passed(held_at),
+            || alone,
+        )
+    }
+
+    /// 한도 직전에 쥐어도, 한도를 넘겨 쥐어도 연결 프로세스가 정리하고 끝날 때까지 기다린다.
+    #[test]
+    fn waits_longer_once_the_driver_was_not_held() {
+        assert_eq!(release(350, 800, false), Ok(()));
+        assert_eq!(release(700, 1000, false), Ok(()));
+        let never = u64::MAX;
+        assert_eq!(release(never, never, true), Err(DRIVER_NOT_HELD.into()));
+        let started = Instant::now();
+        assert_ne!(release(0, never, false), Err(DRIVER_NOT_HELD.into()));
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
 }

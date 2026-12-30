@@ -2,6 +2,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\windows-unblock.ps1 [-StateDir <설정의 state_dir>]
 # 돌고 있는 homevpn을 먼저 끝낸다. 남겨 두면 차단 없이 연결만 남는다.
 # 드라이버를 붙들고 있는 homevpn(hold-driver)은 끝내지 않는다. 끝내면 드라이버가 내려가면서 Windows가 멈출 수 있다. 차단에는 관여하지 않는다.
+# 드라이버를 붙들고 있는 어댑터(HomeVPN Keep)가 없는데 연결 프로세스가 있으면 아무것도 하지 않고 멈춘다. 끝내면 역시 드라이버가 내려간다.
+# 이때는 Windows를 다시 시작한 뒤 다시 실행한다. 다시 시작하면 연결 프로세스가 없다.
 # 지우는 것: homevpn이 만든 필터(키 고정), sublayer, provider. 다른 프로그램의 필터는 건드리지 않는다.
 # 키는 client/src/platform/windows/wfp.rs와 같아야 한다(그 파일의 테스트가 확인한다).
 # StateDir을 주면 상태 파일도 지운다. 주지 않으면 다음 homevpn disconnect가 지운다.
@@ -12,6 +14,7 @@ $Provider = [Guid]'a78bd86e-cbaa-464d-93f5-5cf6dbafd2fc'
 $SubLayer = [Guid]'2b8bd9e1-d16d-4636-a0f6-b6087a93ff8a'
 $FilterKeyPrefix = '020139e2-3929-4d04-8da8-dbe574433c'
 $MaxFilters = 64
+$KeptAdapter = 'SWD\WIREGUARD\{5C0E3F0A-6D7B-4C1E-9A52-3B8F1D2E7C64}'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -46,6 +49,10 @@ $holders = @($processes | Where-Object { $commandLines[$_.Id] -match 'homevpn(\.
 $running = @($processes | Where-Object { $_.Id -notin @($unknown + $holders).Id })
 if ($holders) { "드라이버를 붙들고 있는 homevpn 프로세스($($holders.Id -join ', '))는 끝내지 않음. 끝내면 Windows가 멈출 수 있고, 차단에는 관여하지 않음" }
 if ($unknown) { "homevpn 프로세스($($unknown.Id -join ', '))의 명령줄을 읽지 못해 끝내지 않음" }
+$connections = @($running | Where-Object { $commandLines[$_.Id] -match 'homevpn(\.exe)?"?\s+"?connect"?(\s|$)' })
+if ($connections -and (Get-PnpDevice -InstanceId $KeptAdapter -PresentOnly -ErrorAction SilentlyContinue).Status -ne 'OK') {
+    throw "아무것도 바꾸지 않음. 차단은 그대로 남아 있음. 지금 연결 프로세스($($connections.Id -join ', '))를 끝내면 Windows가 멈출 수 있음. PC를 다시 시작한 뒤, 연결하지 말고 이 스크립트를 다시 실행할 것"
+}
 if ($running) {
     $running | Stop-Process -Force -ErrorAction SilentlyContinue   # 그 사이 스스로 끝났을 수 있다
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue

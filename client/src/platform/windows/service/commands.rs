@@ -31,6 +31,8 @@ const START_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 /// 드라이버를 쥐는 프로세스를 연결이 기다려 주는 시간.
 const KEEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 새로 띄운 쥐는 프로세스가 이름을 차지할 때까지 해제가 기다리는 시간.
+const HOLDER_START: Duration = Duration::from_secs(1);
 /// 해제가 끝난 뒤 연결 프로세스가 사라지기를 기다리는 시간. 소유권 이름이 먼저 사라진다.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -231,16 +233,25 @@ impl Commands {
         // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다.
         // 여기서부터는 pending이 있어 새 조회 프로세스가 뜨지 않는다.
         if let ConnectPlan::Replace = plan {
+            if net::tunnel_holds_driver_alone() {
+                return Err(Failure::new(Kind::DriverNotHeld, "WireGuard 드라이버를 안전하게 내리지 못해 다시 연결하지 않음. 차단은 유지됨. PC를 다시 시작한 뒤 다시 연결할 것"));
+            }
             stop_unresponsive(&config)?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
         let (mut child, recorded) = start(&load_config()?, exit)?;
         let settled = match recorded {
             Ok(()) => self.wait_until_settled(&config, &mut child),
-            Err(error) => Err(stop_unrecorded(&child, &error)),
+            Err(error) => Err(stop_unrecorded(
+                &child,
+                &error,
+                net::tunnel_holds_driver_alone(),
+            )),
         };
         // 끝내지 못한 것도 남긴다. 해제가 이 핸들로 살아 있는지 본다.
         *lock(&self.connection) = Some((exit.to_string(), child));
+        // 위의 기다림이 끝난 뒤 연결이 시작되기 전에 끝났을 수 있다.
+        replace_missing_driver_holder();
         settled?;
         Ok(json!({}))
     }
@@ -294,16 +305,24 @@ impl Commands {
         let observed = self.observe().ok();
         let observed = observed.as_ref().map(|(observed, _)| observed);
         let seen_checked = requests::check_disconnect(observed, seen)?;
+        // 누가 끝냈으면 연결 프로세스가 어댑터를 지우지 못하고 기다린다. 명령줄로 띄운 연결은 쥐는 프로세스가 없으면
+        // 바로 지우므로, 새 프로세스가 드라이버를 올리는 때와 겹치지 않게 이름을 차지할 때까지 본다.
+        if replace_missing_driver_holder() {
+            let deadline = Instant::now() + HOLDER_START;
+            while net::driver_holder() == Ok(None) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
         let Ok(config) = load_config() else {
-            release()?;
+            release().map_err(disconnect_failure)?;
             self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
         let log = log_path(&config, "disconnect");
         let Ok(mut child) = homevpn(&["disconnect"], &log) else {
             // 다른 프로그램이 기록 파일을 열어 두어도 풀 수 있어야 한다.
-            run(&["disconnect"])?;
+            run(&["disconnect"]).map_err(disconnect_failure)?;
             self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
@@ -311,7 +330,7 @@ impl Commands {
             .wait()
             .map_err(|error| format!("해제 프로세스 확인 실패: {error}"))?;
         if !status.success() {
-            return Err(last_line(&log).into());
+            return Err(disconnect_failure(last_line(&log)));
         }
         self.check_connection_ended()?;
         Ok(json!({"seen_checked": seen_checked}))
@@ -328,26 +347,49 @@ pub fn keep_running_connection() {
     }
 }
 
+/// 연결이 떠 있는데 드라이버를 쥐는 프로세스가 사라졌으면 다시 띄운다. 띄웠으면 true. 쥐기를 기다리지는 않는다.
+fn replace_missing_driver_holder() -> bool {
+    if net::driver_holder() != Ok(None) || net::holder_missing() {
+        return false;
+    }
+    let Err(error) = spawn_driver_holder() else {
+        return true;
+    };
+    if let Ok(config) = load_config() {
+        note_holder_failure(&log_path(&config, "service"), &error);
+    }
+    false
+}
+
+fn note_holder_failure(log: &Path, error: &str) {
+    let _ = std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n"));
+}
+
 /// 쥐지 못해도 연결은 계속한다. 기록은 마지막 실패 하나만 남고, 쥐면 지운다.
 fn keep_driver_loaded(config: &Config) {
     let log = log_path(config, "service");
     // 설치한 뒤 첫 연결이면 상태 폴더가 아직 없다.
     let _ = std::fs::create_dir_all(&config.state_dir);
-    let _ = match wait_for_driver_holder() {
-        Ok(()) => std::fs::remove_file(log),
-        Err(error) => std::fs::write(log, format!("드라이버를 쥐는 프로세스: {error}\n")),
-    };
+    match wait_for_driver_holder(net::driver_holder, spawn_driver_holder) {
+        Ok(()) => drop(std::fs::remove_file(log)),
+        Err(error) => note_holder_failure(&log, &error),
+    }
 }
 
 /// 없으면 띄우고, 쥘 때까지 기다린다. 늦어도 끝내지 않는다. 만들던 어댑터가 사라지며 드라이버가 내려갈 수 있다.
-fn wait_for_driver_holder() -> Result<(), String> {
+fn wait_for_driver_holder(
+    mut holder: impl FnMut() -> Result<Option<bool>, String>,
+    mut spawn: impl FnMut() -> Result<Child, String>,
+) -> Result<(), String> {
     let deadline = Instant::now() + KEEP_TIMEOUT;
-    let mut child = match net::driver_holder()? {
-        Some(true) => return Ok(()),
-        Some(false) => None,
-        None => Some(spawn_driver_holder()?),
-    };
-    while net::driver_holder()? != Some(true) {
+    let mut child: Option<Child> = None;
+    loop {
+        match holder()? {
+            Some(true) => return Ok(()),
+            // 쥐지 못한 채 쉬던 프로세스가 기다리는 사이 끝날 수 있다.
+            None if child.is_none() => child = Some(spawn()?),
+            _ => {}
+        }
         if let Some(ended) = &mut child {
             let status = ended
                 .try_wait()
@@ -372,7 +414,6 @@ fn wait_for_driver_holder() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Windows가 끝날 때까지 남으므로 파일이나 폴더를 붙들지 않게 한다. 기록 파일 대신 파이프를 넘기고, 현재 폴더는 드라이브의 맨 위로 둔다.
@@ -453,6 +494,7 @@ fn command(arguments: &[&str]) -> Result<Command, String> {
     let mut command = Command::new(program);
     command
         .args(arguments)
+        .env(net::STARTED_BY_SERVICE, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
@@ -479,6 +521,12 @@ fn log_path(config: &Config, name: &str) -> PathBuf {
 fn last_line(log: &Path) -> String {
     let text = std::fs::read(log).unwrap_or_default();
     reason(&text)
+}
+
+/// 해제는 다른 프로세스가 하므로 마지막 줄로만 까닭을 안다. 같은 상수를 쓰는 문장이라 통째로 비교한다.
+fn disconnect_failure(error: String) -> Failure {
+    let kind = (error == net::DRIVER_NOT_HELD).then_some(Kind::DriverNotHeld);
+    Failure { kind, error }
 }
 
 fn reason(output: &[u8]) -> String {
@@ -551,8 +599,14 @@ fn start(config: &Config, exit: &str) -> Result<(Child, Result<(), String>), Str
 
 /// 기록하지 못한 연결은 명령줄의 해제나 다시 시작한 서비스가 찾지 못해 해제한 뒤에 연결될 수 있다. 끝내고 실패의 이유를 돌려준다.
 /// 상태를 차단보다 먼저 쓰므로 그 사이 차단이 걸렸으면 막힌 것으로 보이고 해제로 풀린다.
-fn stop_unrecorded(child: &Child, error: &str) -> String {
-    match end(child.id(), child.as_raw_handle(), EXIT_GRACE) {
+/// 그 프로세스의 터널만 드라이버를 쥐고 있으면(unsafe_to_end) 끝내지 않는다. 드라이버가 내려가 Windows가 멈출 수 있다.
+fn stop_unrecorded(child: &Child, error: &str, unsafe_to_end: bool) -> String {
+    let ended = if unsafe_to_end {
+        Err("WireGuard 드라이버를 안전하게 내리지 못함".into())
+    } else {
+        end(child.id(), child.as_raw_handle(), EXIT_GRACE)
+    };
+    match ended {
         Ok(_) => format!(
             "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: {error}"
         ),
@@ -707,13 +761,54 @@ mod tests {
     }
 
     #[test]
-    fn opens_only_the_recorded_process() {
-        let mut child = Command::new("ping")
+    fn a_driver_that_is_not_held_has_its_own_kind() {
+        let printed = format!("homevpn: 차단표 적용\nhomevpn: {}\n", net::DRIVER_NOT_HELD);
+        let failure = disconnect_failure(reason(printed.as_bytes()));
+        let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
+        assert_eq!(answer["kind"], "driver_not_held");
+        assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
+    }
+
+    #[test]
+    fn processes_know_that_the_service_started_them() {
+        let command = command(&["connect"]).unwrap();
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == net::STARTED_BY_SERVICE && value.is_some()));
+    }
+
+    fn long_process() -> Child {
+        Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// 쥐지 못한 채 있던 프로세스가 기다리는 사이 끝나면 한 번만 새로 띄운다.
+    #[test]
+    fn starts_a_new_holder_when_the_waiting_one_ends() {
+        let mut seen = vec![Some(true), None, None, Some(false), Some(false)];
+        let mut spawned = Vec::new();
+        let waited = wait_for_driver_holder(
+            || Ok(seen.pop().unwrap()),
+            || {
+                let child = long_process();
+                spawned.push(child.id());
+                Ok(child)
+            },
+        );
+        for pid in &spawned {
+            terminate(*pid).unwrap();
+        }
+        assert_eq!(waited, Ok(()));
+        assert_eq!(spawned.len(), 1);
+    }
+
+    #[test]
+    fn opens_only_the_recorded_process() {
+        let mut child = long_process();
         let program = image(child.as_raw_handle()).unwrap();
         let mut started = Started {
             pid: child.id(),
@@ -764,7 +859,10 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        let answer = stop_unrecorded(&child, "디스크 가득 참");
+        let answer = stop_unrecorded(&child, "디스크 가득 참", true);
+        assert!(answer.contains("끝내지 못해 연결될 수 있음"));
+        assert_eq!(child.try_wait().unwrap(), None);
+        let answer = stop_unrecorded(&child, "디스크 가득 참", false);
         assert_eq!(
             answer,
             "연결을 기록하지 못해 중단함. 인터넷이 막혀 있으면 앱에서 해제할 것: 디스크 가득 참"

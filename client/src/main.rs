@@ -40,6 +40,7 @@ mod turn;
 use config::{Config, Exit};
 use plan::{Event, PathMode, Saved, State};
 use std::fs;
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,7 +53,8 @@ const USAGE: &str =
 const USAGE: &str = "사용법: homevpn connect <출구 이름> [--path auto|direct|relay] | status [--json] | disconnect | service install <사용자 SID> | service uninstall";
 
 fn log(message: &str) {
-    eprintln!("homevpn: {message}");
+    // eprintln은 쓰지 못하면 패닉한다. 디스크가 차 기록 파일에 못 써도 연결 프로세스가 끝나면 안 된다.
+    let _ = writeln!(std::io::stderr(), "homevpn: {message}");
 }
 
 fn now_unix() -> u64 {
@@ -228,12 +230,114 @@ fn apply_dns(config: &Config, exit: &Exit) -> Result<(), String> {
 
 /// 차단 상태에서는 터널도 내린다. 출구 검증에 실패한 터널로 트래픽이 나가면 안 되기 때문이다.
 /// 차단표는 남아 있으므로 평문으로도 나가지 않는다.
-fn block(saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
+fn block(config: &Config, saved: &mut Saved, event: Event, error: String) -> Result<(), String> {
     saved.state = plan::transition(saved.state, event)?;
-    saved.error = Some(match net::remove_tunnel() {
-        Ok(()) => error,
-        Err(remove_error) => format!("{error}; 터널 내리기 실패: {remove_error}"),
-    });
+    saved.error = Some(error.clone());
+    if let Err(remove_error) = close_tunnel(config, saved) {
+        saved.error = Some(format!("{error}; 터널 내리기 실패: {remove_error}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
+    net::remove_tunnel()
+}
+
+/// 연결 프로세스가 자기 터널을 지운다. 드라이버를 쥐는 프로세스가 아직 쥐지 못했으면 막힌 것으로 기록하고 쥘 때까지 기다린다.
+/// 그 전에 지우면 드라이버가 내려가 Windows가 멈출 수 있다. 끝내 쥐지 못하면 돌아오지 않고, 해제는 시간이 지나 실패한다.
+#[cfg(windows)]
+fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
+    if net::tunnel_unheld() {
+        let cause = saved.error.take();
+        // 상태를 쓰지 못해도 기다린다. 그동안 조회는 터널이 응답하지 않는 것으로 본다.
+        let record = |saved: &mut Saved, error: String| {
+            log(&error);
+            saved.state = State::Blocked;
+            saved.error = Some(error);
+            if let Err(error) = store(config, saved) {
+                log(&error);
+            }
+        };
+        keep_until_safe(
+            net::killswitch_present,
+            // 어느 출구든 바깥 허용이 없는 차단을 건다. 곧 내릴 터널이라 클라우드 출구의 게이트웨이 허용도 필요 없다.
+            net::restore_home_killswitch,
+            net::lower_tunnel,
+            net::driver_held,
+            |unblocked| {
+                let waiting = unblocked.unwrap_or_else(|| net::DRIVER_NOT_HELD.into());
+                record(
+                    saved,
+                    match &cause {
+                        Some(cause) => format!("{cause}; {waiting}"),
+                        None => waiting,
+                    },
+                )
+            },
+            Duration::from_secs(1),
+        );
+        net::remove_tunnel()?;
+        record(
+            saved,
+            cause.unwrap_or_else(|| "터널을 내림. 이제 해제하거나 다시 연결할 수 있음".into()),
+        );
+        return Ok(());
+    }
+    net::remove_tunnel()
+}
+
+/// 드라이버를 쥐었고 차단을 확인해 내린 것이 함께 맞을 때까지 기다린다. 한쪽을 기다리는 사이 다른 쪽이 바뀔 수 있다.
+/// 차단 없이 지우면 터널로 가던 것이 평문으로 나간다. 쥐지 못한 동안에도 차단이 사라졌으면 다시 걸고, 확인되는 대로 내린다.
+/// 해제 요청은 해제가 실패로 끝난 뒤에도 남으므로 여기서 보지 않는다. 차단을 확인하지 못하는 까닭(되면 None)은 바뀔 때만 알린다.
+#[cfg(windows)]
+fn keep_until_safe(
+    blocked: impl Fn() -> bool,
+    mut restore: impl FnMut() -> Result<(), String>,
+    mut lower: impl FnMut(),
+    mut held: impl FnMut() -> bool,
+    mut tell: impl FnMut(Option<String>),
+    interval: Duration,
+) {
+    let mut lowered = false;
+    let mut told = None;
+    loop {
+        let result = lower_when_blocked(&blocked, &mut restore, || {
+            if !std::mem::replace(&mut lowered, true) {
+                lower();
+            }
+        });
+        let safe = result.is_ok();
+        if told != Some(safe) {
+            tell(result.err());
+            told = Some(safe);
+        }
+        if safe && held() {
+            return;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+/// 차단이 걸린 것을 확인한 뒤에만 터널을 내린다. 다른 프로그램이 지웠으면 다시 걸고, 걸지 못하면 하지 않는다.
+#[cfg(windows)]
+fn lower_when_blocked(
+    blocked: impl Fn() -> bool,
+    restore: impl FnOnce() -> Result<(), String>,
+    lower: impl FnOnce(),
+) -> Result<(), String> {
+    let restored = if blocked() { Ok(()) } else { restore() };
+    if !blocked() {
+        let cause = restored.err().unwrap_or_default();
+        return Err(format!(
+            "차단을 확인하지 못함. 보호되지 않을 수 있어 터널을 지우지 않고 기다림. {cause}"
+        ));
+    }
+    // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
+    if let Err(error) = restored {
+        log(&error);
+    }
+    lower();
     Ok(())
 }
 
@@ -289,16 +393,21 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
     // 연결하는 동안 disconnect가 왔으면 그쪽이 차단표와 상태 파일을 정리한다. 여기서 상태를 쓰면 지운 것을 되살린다.
     #[cfg(windows)]
     if net::disconnect_requested() {
-        net::remove_tunnel()?;
+        close_tunnel(config, &mut saved)?;
         log(&format!("{name}: disconnect 요청으로 연결을 중단함"));
         return Ok(ExitCode::from(1));
     }
     saved.last_checked_unix = Some(now_unix());
     match result {
         Ok(()) => saved.state = plan::transition(saved.state, Event::Verified)?,
-        Err(error) => block(&mut saved, Event::VerificationFailed, error)?,
+        Err(error) => block(config, &mut saved, Event::VerificationFailed, error)?,
     }
-    store(config, &saved)?;
+    let stored = store(config, &saved);
+    #[cfg(windows)]
+    if stored.is_err() {
+        close_tunnel(config, &mut saved)?;
+    }
+    stored?;
     match &saved.error {
         None => {
             log(&format!("{name}: CONNECTED"));
@@ -307,7 +416,9 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
                 log(
                     "이 프로세스가 터널을 유지한다. 끊으려면 다른 관리자 창에서 homevpn disconnect",
                 );
-                net::hold_until_disconnect()?;
+                let waited = net::hold_until_disconnect();
+                close_tunnel(config, &mut saved)?;
+                waited?;
                 log(&format!("{name}: 터널을 내림(disconnect 요청)"));
             }
             Ok(ExitCode::SUCCESS)
@@ -614,6 +725,114 @@ mod tests {
         assert!(check(Ipv4Addr::new(10, 99, 0, 1))
             .unwrap_err()
             .contains("터널 밖으로 이어짐"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lowers_the_tunnel_only_after_the_block_is_confirmed() {
+        // (처음 차단이 있는지, 다시 걸기가 되는지) -> 한 일의 차례
+        for (present, restorable, expected) in [
+            (true, true, &["내림"][..]),
+            (false, true, &["다시 걺", "내림"][..]),
+            (false, false, &["다시 걺"][..]),
+        ] {
+            let blocked = std::cell::Cell::new(present);
+            let done = std::cell::RefCell::new(Vec::new());
+            let lowered = lower_when_blocked(
+                || blocked.get(),
+                || {
+                    done.borrow_mut().push("다시 걺");
+                    blocked.set(restorable);
+                    restorable.then_some(()).ok_or("실패".into())
+                },
+                || done.borrow_mut().push("내림"),
+            );
+            assert_eq!(done.into_inner(), expected);
+            assert_eq!(lowered.is_ok(), expected.contains(&"내림"));
+        }
+    }
+
+    /// 차례마다 (차단이 있는지, 다시 걸 수 있는지, 쥐고 있는지). 끝날 때까지 한 일을 차례 번호와 함께 돌려준다.
+    #[cfg(windows)]
+    fn wait_until_safe(turns: &[(bool, bool, bool)]) -> Vec<(usize, &'static str)> {
+        // 차단은 한 차례에 두 번(다시 걸기 앞과 뒤) 확인한다.
+        let checks = std::cell::Cell::new(0);
+        let turn = || (checks.get() - 1) / 2;
+        let restored = std::cell::Cell::new(None);
+        let done = std::cell::RefCell::new(Vec::new());
+        let note = |what| done.borrow_mut().push((turn(), what));
+        keep_until_safe(
+            || {
+                checks.set(checks.get() + 1);
+                turns[turn()].0 || restored.get() == Some(turn())
+            },
+            || {
+                turns[turn()].1.then_some(()).ok_or("실패")?;
+                note("다시 걺");
+                restored.set(Some(turn()));
+                Ok(())
+            },
+            || note("내림"),
+            || turns[turn()].2,
+            |unblocked| {
+                note(match unblocked {
+                    Some(_) => "차단 없음을 알림",
+                    None => "기다림을 알림",
+                })
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(turn() + 1, turns.len());
+        done.into_inner()
+    }
+
+    /// 처음에 차단을 확인하지 못했어도, 쥘 때까지 기다리지 않고 확인되는 대로 내린다. 내리기는 한 번만 한다.
+    #[cfg(windows)]
+    #[test]
+    fn lowers_the_tunnel_before_the_driver_is_held() {
+        assert_eq!(
+            wait_until_safe(&[
+                (false, false, false),
+                (false, false, false),
+                (true, true, false),
+                (true, true, true),
+            ]),
+            [(0, "차단 없음을 알림"), (2, "내림"), (2, "기다림을 알림"),]
+        );
+    }
+
+    /// 쥐지 못한 동안 차단이 사라지면, 쥘 때까지 기다리지 않고 다시 건다.
+    #[cfg(windows)]
+    #[test]
+    fn restores_the_block_before_the_driver_is_held() {
+        assert_eq!(
+            wait_until_safe(&[
+                (true, true, false),
+                (false, true, false),
+                (true, true, true)
+            ]),
+            [(0, "내림"), (0, "기다림을 알림"), (1, "다시 걺")]
+        );
+    }
+
+    /// 쥐었어도 차단이 없으면 끝내지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_tunnel_until_held_and_blocked() {
+        assert_eq!(
+            wait_until_safe(&[
+                (true, true, false),
+                (false, false, true),
+                (true, true, false),
+                (true, true, true),
+            ]),
+            [
+                (0, "내림"),
+                (0, "기다림을 알림"),
+                (1, "차단 없음을 알림"),
+                (2, "기다림을 알림"),
+            ]
+        );
     }
 
     /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.

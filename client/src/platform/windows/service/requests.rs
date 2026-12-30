@@ -65,6 +65,8 @@ pub enum Kind {
     Busy,
     /// 화면이 본 상태가 아니라 해제하지 않았다.
     StateChanged,
+    /// 드라이버를 쥐지 못해 터널을 지우지 않았다. 차단은 유지된다. 스스로 풀리지 않으면 Windows를 다시 시작해야 한다.
+    DriverNotHeld,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,6 +287,24 @@ mod tests {
         let off = observed(State::Disconnected, None, false);
         assert_eq!(plan_connect(&off, "home", false), Ok(ConnectPlan::Start));
         assert!(plan_connect(&off, "home", true).is_err());
+    }
+
+    /// connect는 앞 연결을 풀지 않는다. 연결 프로세스를 끝내는 것은 막힌 같은 출구의 Replace뿐이다.
+    #[test]
+    fn another_exit_is_refused_before_anything_ends() {
+        for state in [
+            State::Connecting,
+            State::Connected,
+            State::Recovering,
+            State::Blocked,
+        ] {
+            for holder_alive in [true, false] {
+                let current = observed(state, Some("home"), true);
+                let refused = plan_connect(&current, "seoul", holder_alive).unwrap_err();
+                assert_eq!(refused.kind, None);
+                assert!(refused.error.contains("먼저 해제"));
+            }
+        }
     }
 
     #[test]
