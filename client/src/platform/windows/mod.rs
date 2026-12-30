@@ -623,13 +623,17 @@ mod tests {
         assert!(!may_remove_now(&Ok(None), true));
     }
 
-    /// (처음 차단이 있는지, 다시 걸기가 되는지) -> 한 일의 차례
+    /// (처음 차단이 있는지, 다시 걸기의 결과, 다시 건 뒤 차단이 있는지) -> 한 일의 차례. 다시 걸기의 결과가 아니라 차단을 보고 정한다.
     #[test]
     fn acts_only_after_the_block_is_confirmed() {
-        for (present, restorable, expected) in [
-            (true, true, &["함"][..]),
-            (false, true, &["다시 걺", "함"][..]),
-            (false, false, &["다시 걺"][..]),
+        let failed = || Err("실패".to_string());
+        for (present, restored, after, expected) in [
+            (true, Ok(()), true, &["함"][..]),
+            (false, Ok(()), true, &["다시 걺", "함"][..]),
+            // 걸었지만 디스크에 저장하지 못함
+            (false, failed(), true, &["다시 걺", "함"][..]),
+            (false, failed(), false, &["다시 걺"][..]),
+            (false, Ok(()), false, &["다시 걺"][..]),
         ] {
             let blocked = std::cell::Cell::new(present);
             let done = std::cell::RefCell::new(Vec::new());
@@ -637,13 +641,14 @@ mod tests {
                 || blocked.get(),
                 || {
                     done.borrow_mut().push("다시 걺");
-                    blocked.set(restorable);
-                    restorable.then_some(()).ok_or("실패".into())
+                    blocked.set(after);
+                    restored
                 },
                 || done.borrow_mut().push("함"),
             );
             assert_eq!(done.into_inner(), expected);
             assert_eq!(result.is_ok(), expected.contains(&"함"));
+            assert_ne!(result, Err(String::new()));
         }
     }
 

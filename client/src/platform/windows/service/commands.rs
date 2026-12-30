@@ -728,6 +728,7 @@ pub fn stop_starting(config: &Config) -> Result<(), String> {
 
 /// 앞 연결을 끝내면 터널도 함께 사라진다. 차단이 없으면 그 순간부터 평문이 나가고, 그 터널만 드라이버를 쥐고 있으면(alone)
 /// Windows가 멈출 수 있다. 차단 확인은 오래 걸릴 수 있어 쥔 것은 그 뒤, 끝내기 바로 앞에서 본다.
+/// 다시 걸면 앞 연결의 터널 허용도 지워지므로, 그 뒤에 거부하면 앞 연결은 막힌 채 남는다. 다시 연결하거나 해제하면 풀린다.
 fn replace_connection(
     blocked: impl Fn() -> bool,
     restore: impl FnOnce() -> Result<(), String>,
@@ -743,7 +744,7 @@ fn replace_connection(
     .map_err(|cause| {
         Failure::new(
             Kind::BlockNotConfirmed,
-            format!("차단을 확인하지 못해 앞 연결을 끝내지 않음. 터널은 그대로임. {cause}"),
+            format!("차단을 확인하지 못해 앞 연결을 끝내지 않음. 앞 연결 프로세스는 그대로임. {cause}"),
         )
     })?
 }
