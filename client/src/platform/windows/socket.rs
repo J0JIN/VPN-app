@@ -13,7 +13,8 @@ use windows_sys::Win32::NetworkManagement::Ndis::IF_MAX_STRING_SIZE;
 use windows_sys::Win32::Networking::WinSock::{
     bind, connect, setsockopt, socket, IpDadStatePreferred, WSAIoctl, WSAPoll, AF_INET,
     INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_TCP, IP_UNICAST_IF, POLLIN, POLLOUT,
-    SIO_UDP_CONNRESET, SOCKADDR_IN, SOCKET, SOCK_STREAM, WSAEWOULDBLOCK, WSAPOLLFD,
+    SIO_UDP_CONNRESET, SOCKADDR, SOCKADDR_IN, SOCKET, SOCK_STREAM, WSAEFAULT, WSAEWOULDBLOCK,
+    WSAPOLLFD,
 };
 
 struct Address {
@@ -106,6 +107,36 @@ fn socket_address(address: SocketAddrV4) -> SOCKADDR_IN {
     }
 }
 
+const FAULT_ATTEMPTS: usize = 5;
+
+/// 소켓을 가로채는 보안 프로그램이 있는 PC에서 TCP의 bind와 connect가 가끔 10014로 실패하고, 같은 소켓으로 바로 다시 하면 된다(실제 PC에서 확인).
+/// 요청을 보내기 전이라 다시 해도 요청이 두 번 가지 않는다. 다른 오류는 다시 하지 않는다.
+fn retry_fault(mut call: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 1..FAULT_ATTEMPTS {
+        match call() {
+            Err(error) if error.raw_os_error() == Some(WSAEFAULT) => {}
+            result => return result,
+        }
+    }
+    call()
+}
+
+/// 주소를 받는 Winsock 함수(bind, connect)를 부른다.
+fn call_with_address(
+    function: unsafe extern "system" fn(SOCKET, *const SOCKADDR, i32) -> i32,
+    raw: SOCKET,
+    address: SocketAddrV4,
+) -> std::io::Result<()> {
+    let address = socket_address(address);
+    let size = size_of::<SOCKADDR_IN>() as i32;
+    retry_fault(
+        || match unsafe { function(raw, (&address as *const SOCKADDR_IN).cast(), size) } {
+            0 => Ok(()),
+            _ => Err(last_error()),
+        },
+    )
+}
+
 /// local이 있는 NIC로만 나가는 연결을 시작한다. std는 연결 전 소켓 옵션을 줄 수 없어 소켓을 직접 만든다.
 fn start_connect(local: Ipv4Addr, address: SocketAddrV4) -> std::io::Result<TcpStream> {
     let raw = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
@@ -115,17 +146,10 @@ fn start_connect(local: Ipv4Addr, address: SocketAddrV4) -> std::io::Result<TcpS
     let stream = unsafe { TcpStream::from_raw_socket(raw as u64) };
     keep_outside_tunnel(&stream, local).map_err(std::io::Error::other)?;
     stream.set_nonblocking(true)?;
-    let size = size_of::<SOCKADDR_IN>() as i32;
-    let local = socket_address(SocketAddrV4::new(local, 0));
-    if unsafe { bind(raw, (&local as *const SOCKADDR_IN).cast(), size) } != 0 {
-        return Err(last_error());
-    }
-    let remote = socket_address(address);
-    if unsafe { connect(raw, (&remote as *const SOCKADDR_IN).cast(), size) } != 0 {
-        let error = last_error();
-        if error.raw_os_error() != Some(WSAEWOULDBLOCK) {
-            return Err(error);
-        }
+    call_with_address(bind, raw, SocketAddrV4::new(local, 0))?;
+    match call_with_address(connect, raw, address) {
+        Err(error) if error.raw_os_error() != Some(WSAEWOULDBLOCK) => return Err(error),
+        _ => {}
     }
     Ok(stream)
 }
@@ -257,6 +281,7 @@ fn poll(sockets: &[RawSocket], events: i16, timeout: Duration) -> Result<Vec<boo
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+    use windows_sys::Win32::Networking::WinSock::WSASetLastError;
 
     /// 길이 없는 NIC가 섞여 있어도 되는 쪽으로 잇고, 모두 안 되면 기다리지 않고 실패한다.
     #[test]
@@ -273,6 +298,48 @@ mod tests {
         assert!(connect_from_any(&[], address, wait).is_err());
         drop(listener);
         assert!(connect_from_any(&[Ipv4Addr::LOCALHOST], address, wait).is_err());
+    }
+
+    #[test]
+    fn retries_only_the_fault() {
+        let count = |errors: &[i32]| {
+            let mut calls = 0;
+            let result = retry_fault(|| {
+                calls += 1;
+                match errors.get(calls - 1) {
+                    Some(code) => Err(std::io::Error::from_raw_os_error(*code)),
+                    None => Ok(()),
+                }
+            });
+            (calls, result.err().and_then(|error| error.raw_os_error()))
+        };
+        assert_eq!(count(&[]), (1, None));
+        assert_eq!(count(&[WSAEFAULT, WSAEFAULT]), (3, None));
+        assert_eq!(count(&[WSAEFAULT; 9]), (FAULT_ATTEMPTS, Some(WSAEFAULT)));
+        assert_eq!(count(&[WSAEFAULT, 10061]), (2, Some(10061)));
+    }
+
+    /// bind와 connect는 모두 이 함수로만 부른다.
+    #[test]
+    fn calls_again_with_the_same_socket_and_address_after_the_fault() {
+        static CALLS: std::sync::Mutex<Vec<(SOCKET, u16)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "system" fn faults_once(
+            raw: SOCKET,
+            address: *const SOCKADDR,
+            _: i32,
+        ) -> i32 {
+            let port = u16::from_be((*address.cast::<SOCKADDR_IN>()).sin_port);
+            let mut calls = CALLS.lock().unwrap();
+            calls.push((raw, port));
+            if calls.len() > 1 {
+                return 0;
+            }
+            WSASetLastError(WSAEFAULT);
+            -1
+        }
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 443);
+        assert!(call_with_address(faults_once, 7, address).is_ok());
+        assert_eq!(*CALLS.lock().unwrap(), [(7, 443), (7, 443)]);
     }
 
     /// 이 옵션이 없으면 닫힌 포트로 보낸 뒤의 수신이 ConnectionReset으로 실패한다.
