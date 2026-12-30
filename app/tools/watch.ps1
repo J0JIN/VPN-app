@@ -38,14 +38,14 @@ function Invoke-Page([string]$Expression, [switch]$Await) {
 }
 
 $state = @'
-(() => { const text = s => document.querySelector(s)?.textContent ?? ''; return text('h1') + ' | ' + text('.net') + ' | ' + [...document.querySelectorAll('button.btn')].map(b => b.textContent + (b.getAttribute('aria-disabled') ? '(막힘)' : '') + (b.getAttribute('aria-busy') ? '(진행)' : '')).join(', ') + (document.querySelector('[role=dialog]') ? ' | 확인 창: ' + text('[role=dialog] h2, [role=dialog] b').slice(0, 30) + ' / ' + text('[role=dialog] p').slice(0, 40) : '') + (document.querySelector('[role=alert]') ? ' | 실패 상자: ' + (() => { const box = document.querySelector('[role=alert]').cloneNode(true); box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent; })() : '') + ' | 초점: ' + (document.activeElement === document.body ? '없음' : document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.slice(0, 20) ?? ''); })()
+(() => { const text = selector => document.querySelector(selector)?.textContent ?? ''; return text('h1') + ' | ' + text('.net') + ' | ' + [...document.querySelectorAll('button.btn')].map(button => button.textContent + (button.getAttribute('aria-disabled') ? '(막힘)' : '') + (button.getAttribute('aria-busy') ? '(진행)' : '')).join(', ') + (document.querySelector('[role=dialog]') ? ' | 확인 창: ' + text('[role=dialog] h2, [role=dialog] b').slice(0, 30) + ' / ' + text('[role=dialog] p').slice(0, 40) : '') + (document.querySelector('[role=alert]') ? ' | 실패 상자: ' + (() => { const box = document.querySelector('[role=alert]').cloneNode(true); box.querySelectorAll('details').forEach(detail => detail.remove()); return box.textContent; })() : '') + ' | 초점: ' + (document.activeElement === document.body ? '없음' : document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.slice(0, 20) ?? ''); })()
 '@
 
 function Write-Line([string]$Text) { "$(Get-Date -Format 'HH:mm:ss.fff')  $Text" }
 
 function Invoke-Press {
     $label = $Press | ConvertTo-Json
-    $found = Invoke-Page "(() => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === $label); if (!b) return 'not found'; if (b.getAttribute('aria-disabled')) return 'disabled'; b.click(); return 'clicked'; })()"
+    $found = Invoke-Page "(() => { const found = [...document.querySelectorAll('button')].find(button => (button.getAttribute('aria-label') ?? button.textContent) === $label); if (!found) return 'not found'; if (found.getAttribute('aria-disabled')) return 'disabled'; found.click(); return 'clicked'; })()"
     # -WaitForButton이면 눌릴 때까지 말없이 되풀이한다. 찍는 줄이 반환값에 섞이지 않게 되풀이 여부는 변수로 넘긴다.
     $script:pressing = $found -ne 'clicked' -and $WaitForButton
     if (-not $script:pressing) { Write-Line ">> 누름 `"$Press`": $found" }
