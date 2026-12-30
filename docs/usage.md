@@ -416,11 +416,14 @@ nft delete table inet homevpn
    Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force | Get-Acl | Format-Table PSChildName, Owner
    ```
 
-   다른 소유자가 나오거나 `소유자가 S-1-5-21-…`로 거부되면 소유자를 바꾼다. **이 설명서대로 새로 만든 HomeVPN 폴더에만 쓴다.** 다른 폴더나 드라이브에 쓰면 그곳을 못 쓰게 될 수 있다.
+   다른 소유자가 나오거나 `소유자가 S-1-5-21-…`로 거부되면 아래 첫 줄로 소유자를 바꾼다. 다른 계정이 나오거나 `…가 바꿀 수 있음`으로 거부되면(복사하지 않고 옮긴 파일에는 원래 권한이 남는다) 둘째 줄로 안에 든 것의 권한을 HomeVPN 폴더에서 다시 물려받게 한다. HomeVPN 폴더 자체의 권한은 바뀌지 않는다. **이 설명서대로 새로 만든 HomeVPN 폴더에만 쓴다.** 다른 폴더나 드라이브에 쓰면 그곳을 못 쓰게 될 수 있다.
 
    ```
    icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
+   icacls C:\ProgramData\HomeVPN\* /reset /T
    ```
+
+   둘째 줄 뒤에도 `C:\ProgramData\HomeVPN` 자체가 걸리면 폴더를 2번대로 만들지 않은 것이다. 새로 만들어 복사한다.
 
 **집 출구를 쓰려면** 제어 서버용 기기 키와 인증서가 더 필요하다. 관리자 PowerShell에서 Git for Windows에 든 openssl로 키와 CSR을 만들고 공개키 지문을 읽는다.
 
