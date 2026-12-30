@@ -509,13 +509,21 @@ impl Worker {
         );
         let untidy = !tell
             && !dropped
-            && !told_dropped
             && sent == Sent::Disconnect
             && matches!(refused, Refused::Failed(_))
             && matches!(
                 &self.observed,
                 Some(Observed::Off | Observed::NoConfig { .. })
             );
+        // 그 상자에는 서비스의 글만 싣는다(이미 실린 글은 두고).
+        if let (true, true, Refused::Failed(detail), Some(failure)) =
+            (untidy, told_dropped, &refused, &mut self.memory.failure)
+        {
+            if failure.detail.is_empty() {
+                failure.detail.clone_from(detail);
+            }
+        }
+        let untidy = untidy && !told_dropped;
         let (tell, kind) = if dropped {
             (true, FailureKind::Reconnect)
         } else if untidy {

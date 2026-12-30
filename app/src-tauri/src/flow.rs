@@ -981,6 +981,13 @@ fn 먼저_버려진_다시_연결의_상자를_뒤늦은_해제의_실패가_덮
     flow.poll(Svc::Off);
     assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
     assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
+    // 서비스의 글은 그 상자의 "자세히"에 싣는다. 이미 실린 글은 다른 실패가 덮지 않는다.
+    let detail = |flow: &Flow| flow.view().failure.unwrap().detail.unwrap();
+    assert!(detail(&flow).ends_with("연결 프로세스가 남아 있음"));
+    flow.worker
+        .done(Sent::Disconnect, Err(Refused::Failed("다른 글".into())));
+    flow.poll(Svc::Off);
+    assert!(detail(&flow).ends_with("연결 프로세스가 남아 있음"));
 }
 
 #[test]
