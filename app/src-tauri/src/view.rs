@@ -1263,7 +1263,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             .to_string()),
             }
         }
-        // 손 복구와 "다시 해 보고"를 권하지 않는다. 가운데 문장은 다시 조회한 상태로 고른다.
+        // 손 복구를 권하지 않는다(다시 시작 전에는 안전하지 않다). 가운데 문장은 다시 조회한 상태로 고른다.
         FailureKind::NotHeld(stopped) => {
             let (title, first) = match stopped {
                 Stopped::Release => ("해제하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다."),
@@ -1271,11 +1271,16 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                 Stopped::ReleaseThenConnect => ("해제하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."),
                 Stopped::Connect => ("연결을 시작하지 못했습니다", "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."),
             };
+            // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 해제를, 연결하려던 것이면 다시 연결을 가리킨다.
+            let end = match stopped {
+                Stopped::Release | Stopped::Cancel => "해제하세요.",
+                Stopped::ReleaseThenConnect | Stopped::Connect => "다시 연결하세요.",
+            };
             let now = match screen {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다.",
                 _ => shown,
             };
-            (title.into(), format!("{first} {now} PC를 다시 시작한 뒤 다시 해 보세요."))
+            (title.into(), format!("{first} {now} 다시 해 보고, 되지 않으면 PC를 다시 시작한 뒤 {end}"))
         }
         // 막혔다는 말은 다시 조회한 화면이 막힘일 때만 한다. 이 종류라는 것만으로는 하지 않는다.
         // 다시 시작하면 터널이 사라져 인터넷이 열릴 수 있어 그것을 함께 말한다. 손 복구는 권하지 않는다.
