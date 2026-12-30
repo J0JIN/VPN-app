@@ -125,46 +125,29 @@ fn sid_text(sid: PSID) -> String {
     sid
 }
 
+/// 거부할 때 할 일. 앱의 폴더가 아닌 곳이 걸렸을 수 있으므로 권한이나 소유자를 바꾸라고 하지 않는다.
+const COPY: &str = "Windows가 있는 드라이브에 docs/usage.md의 Windows 준비대로 폴더를 만들어 복사하고 설정의 경로를 고칠 것";
+const REINSTALL: &str = "Program Files 아래에 다시 설치할 것(docs/usage.md의 Windows 준비)";
+
 /// 관리자와 SYSTEM만 바꿀 수 있는 파일이나 폴더인지. 새로 생길 파일이 물려받을 권한도 본다.
-/// 앱의 폴더가 아닐 수 있으므로 거부할 때 권한을 바꾸라고 하지 않는다.
 pub fn check_admin_only(path: &Path) -> Result<(), String> {
-    check(path, WRITING, true).map_err(|reason| refusal(path, &reason, false))?;
-    check_upper_places(path)
+    check_place(path).map_err(|reason| format!("{reason}. {COPY}"))
 }
 
-/// 앱이 쓰는 폴더(설정 폴더, state_dir). 여기서만 권한을 바꾸라고 할 수 있다.
-pub fn check_own_directory(directory: &Path) -> Result<(), String> {
-    check_own(directory)?;
-    check_upper_places(directory)
+/// 프로그램의 경로는 설정에 없다.
+pub fn check_program(path: &Path) -> Result<(), String> {
+    check_place(path).map_err(|reason| format!("{reason}. {REINSTALL}"))
 }
 
-fn check_own(path: &Path) -> Result<(), String> {
-    // 드라이브 최상위를 앱의 폴더로 적었어도 드라이브 전체의 권한을 바꾸게 하지 않는다.
-    let repairable = path.parent().is_some();
-    check(path, WRITING, true).map_err(|reason| refusal(path, &reason, repairable))
-}
-
-/// 위쪽 폴더는 아래 폴더를 다른 것으로 바꿔치기할 수 없는지만 본다. 새 파일을 만드는 것은 괜찮다(C:\ProgramData).
-fn check_upper_places(path: &Path) -> Result<(), String> {
-    upper_places(path).try_for_each(|place| {
-        check(place, replacing(place), false).map_err(|reason| refusal(place, &reason, false))
-    })
-}
-
-fn refusal(path: &Path, reason: &str, repairable: bool) -> String {
-    let repair = if repairable {
-        ". 또는 이 경로의 소유자를 Administrators로 바꾸고 다른 계정의 권한을 읽기까지 모두 지울 것"
-    } else {
-        ""
-    };
-    format!(
-        "{}를 관리자만 바꿀 수 있어야 씀: {reason}. Windows가 있는 드라이브에서 관리자만 쓰는 폴더(예: C:\\ProgramData\\HomeVPN)로 옮기고 설정의 경로를 고칠 것(docs/usage.md의 Windows 준비){repair}",
-        path.display()
-    )
+/// 위쪽 폴더는 이 경로를 다른 것으로 바꿔치기할 수 없는지만 본다. 새 파일을 만드는 것은 괜찮다(C:\ProgramData).
+fn check_place(path: &Path) -> Result<(), String> {
+    check(path, WRITING, true)?;
+    upper_places(path).try_for_each(|place| check(place, replacing(place), false))
 }
 
 /// 드라이브 최상위의 DELETE는 뺀다. 기본 권한이 일반 사용자에게 준다. 최상위는 이름을 바꿀 수 없고(Microsoft의
 /// FILE_RENAME_INFORMATION 문서), 이 경로가 안에 있어 비어 있지 않다. 아래를 지우는 권한(FILE_DELETE_CHILD)은 따로 본다.
+/// 네트워크 드라이브나 폴더를 드라이브로 보이게 한 것은 가르지 못한다. 그런 곳에는 두지 않게 설명서에 적었다.
 fn replacing(place: &Path) -> u32 {
     if place.parent().is_none() && drive_letter(place).is_some() {
         REPLACING & !DELETE
@@ -229,12 +212,8 @@ pub fn check_state_dir(directory: &Path, written: &[PathBuf]) -> Result<(), Stri
         .ancestors()
         .find(|path| !missing(path))
         .unwrap_or(directory);
-    if place == directory {
-        check_own_directory(directory)?;
-    } else {
-        check_admin_only(place)?;
-    }
-    written.iter().try_for_each(|path| match check_own(path) {
+    check_admin_only(place)?;
+    written.iter().try_for_each(|path| match check_file(path) {
         Err(_) if missing(path) => Ok(()),
         checked => checked,
     })
@@ -245,7 +224,7 @@ pub fn check_contents(directory: &Path) -> Result<(), String> {
     let failed = |error| format!("{} 읽기 실패: {error}", directory.display());
     for entry in std::fs::read_dir(directory).map_err(failed)? {
         let path = entry.map_err(failed)?.path();
-        let checked = check_own(&path);
+        let checked = check_file(&path);
         // 연결 프로세스가 상태를 바꿔 쓰는 동안 임시 파일은 사라질 수 있다.
         let Ok(found) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -258,8 +237,18 @@ pub fn check_contents(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 거부할 까닭만 돌려준다.
+/// 폴더를 이미 검사한 때에 그 안의 것 하나를 본다.
+fn check_file(path: &Path) -> Result<(), String> {
+    check(path, WRITING, true).map_err(|reason| format!("{reason}. {COPY}"))
+}
+
+/// 어느 경로가 무엇 때문에 걸렸는지만 돌려준다.
 fn check(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
+    examine(path, forbidden, inherited)
+        .map_err(|reason| format!("{}를 관리자만 바꿀 수 있어야 씀: {reason}", path.display()))
+}
+
+fn examine(path: &Path, forbidden: u32, inherited: bool) -> Result<(), String> {
     // 링크와 정션은 가리키는 곳과 따로 바꿀 수 있다.
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.is_symlink() => return Err("다른 곳을 가리키는 링크".into()),
@@ -480,23 +469,29 @@ mod tests {
 
     /// 드라이브나 다른 용도의 폴더 권한을 지우게 하면 사용자가 그곳을 못 쓰게 된다.
     #[test]
-    fn changing_rights_is_suggested_only_for_our_own_places() {
-        let suggests = |refused: Result<(), String>| {
-            let text = refused.unwrap_err();
-            assert!(text.contains("옮기고"), "{text}");
-            ["소유자를", "권한을", "지울"]
-                .iter()
-                .any(|word| text.contains(word))
-        };
+    fn no_refusal_suggests_changing_rights() {
         let temporary = std::env::temp_dir();
-        assert!(suggests(check_own_directory(&temporary)));
-        assert!(suggests(check_state_dir(&temporary, &[])));
-        // 아직 없는 state_dir의 위쪽 폴더, 남의 폴더, 위쪽 폴더, 드라이브 최상위
-        assert!(!suggests(check_state_dir(&temporary.join("없음"), &[])));
-        assert!(!suggests(check_admin_only(&temporary)));
-        assert!(!suggests(check_upper_places(&temporary.join("a"))));
         let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        assert!(!suggests(check_own(windows.ancestors().last().unwrap())));
+        let link = windows.with_file_name("Users").join("All Users");
+        let refusals = [
+            check_admin_only(&temporary),
+            check_admin_only(&link),
+            check_state_dir(&temporary, &[]),
+            check_state_dir(&temporary.join("없음"), &[]),
+            check_state_dir(&windows, &[windows.join("Temp")]),
+            check_contents(temporary.parent().unwrap()),
+        ];
+        for text in refusals.map(Result::unwrap_err) {
+            assert!(text.contains(COPY), "{text}");
+        }
+        let program = check_program(&temporary).unwrap_err();
+        assert!(program.starts_with(&temporary.display().to_string()));
+        assert!(program.contains("소유자가 S-1-") && program.ends_with(REINSTALL));
+        for advice in [COPY, REINSTALL] {
+            assert!(!["소유자", "권한", "지울", "icacls"]
+                .iter()
+                .any(|word| advice.contains(word)));
+        }
     }
 
     /// 값만 견준다. 폴더를 거슬러 오르는 순서와 링크 처리는 보지 않는다.
