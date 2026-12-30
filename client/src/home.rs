@@ -607,16 +607,6 @@ pub fn connect(
     };
     saved.last_checked_unix = Some(crate::now_unix());
     crate::block(config, &mut saved, event, error)?;
-    // 다른 프로그램이 차단 필터를 지웠을 수 있다. 터널을 내린 뒤라 다시 걸어도 된다.
-    #[cfg(windows)]
-    if !net::killswitch_present() {
-        crate::log(&match net::restore_home_killswitch() {
-            Ok(()) => "차단표가 없어 다시 걸었음. 그 사이 보호되지 않았을 수 있음".to_string(),
-            Err(error) => {
-                format!("차단표가 없어 다시 걸다가 실패: {error}. 그 사이 보호되지 않았을 수 있음")
-            }
-        });
-    }
     crate::store(config, &saved)?;
     #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(holder::pid_path(config));

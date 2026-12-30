@@ -233,10 +233,12 @@ impl Commands {
         // 조회가 연결 프로세스의 이름을 잠깐 열어 두면 새 connect가 이미 있는 것으로 보고 거부한다.
         // 여기서부터는 pending이 있어 새 조회 프로세스가 뜨지 않는다.
         if let ConnectPlan::Replace = plan {
-            if net::tunnel_holds_driver_alone() {
-                return Err(Failure::new(Kind::DriverNotHeld, "WireGuard 드라이버를 안전하게 내리지 못해 다시 연결하지 않음. 차단은 유지됨. PC를 다시 시작한 뒤 다시 연결할 것"));
-            }
-            stop_unresponsive(&config)?;
+            replace_connection(
+                net::killswitch_present,
+                net::restore_home_killswitch,
+                net::tunnel_holds_driver_alone,
+                || stop_unresponsive(&config),
+            )?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
         let (mut child, recorded) = start(&load_config()?, exit)?;
@@ -525,7 +527,11 @@ fn last_line(log: &Path) -> String {
 
 /// 해제는 다른 프로세스가 하므로 마지막 줄로만 까닭을 안다. 같은 상수를 쓰는 문장이라 통째로 비교한다.
 fn disconnect_failure(error: String) -> Failure {
-    let kind = (error == net::DRIVER_NOT_HELD).then_some(Kind::DriverNotHeld);
+    let kind = match error.as_str() {
+        net::DRIVER_NOT_HELD => Some(Kind::DriverNotHeld),
+        net::BLOCK_NOT_CONFIRMED => Some(Kind::BlockNotConfirmed),
+        _ => None,
+    };
     Failure { kind, error }
 }
 
@@ -720,6 +726,29 @@ pub fn stop_starting(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// 앞 연결을 끝내면 터널도 함께 사라진다. 차단이 없으면 그 순간부터 평문이 나가고, 그 터널만 드라이버를 쥐고 있으면(alone)
+/// Windows가 멈출 수 있다. 차단 확인은 오래 걸릴 수 있어 쥔 것은 그 뒤, 끝내기 바로 앞에서 본다.
+/// 다시 걸면 앞 연결의 터널 허용도 지워지므로, 그 뒤에 거부하면 앞 연결은 막힌 채 남는다. 다시 연결하거나 해제하면 풀린다.
+fn replace_connection(
+    blocked: impl Fn() -> bool,
+    restore: impl FnOnce() -> Result<(), String>,
+    alone: impl FnOnce() -> bool,
+    stop: impl FnOnce() -> Result<(), String>,
+) -> Result<(), Failure> {
+    net::when_blocked(blocked, restore, || {
+        if alone() {
+            return Err(Failure::new(Kind::DriverNotHeld, "WireGuard 드라이버를 안전하게 내리지 못해 다시 연결하지 않음. 차단은 유지됨. 다시 연결해 보고, 그래도 안 되면 PC를 다시 시작한 뒤 연결할 것"));
+        }
+        Ok(stop()?)
+    })
+    .map_err(|cause| {
+        Failure::new(
+            Kind::BlockNotConfirmed,
+            format!("차단을 확인하지 못해 앞 연결을 끝내지 않음. 앞 연결 프로세스는 그대로임. {cause}"),
+        )
+    })?
+}
+
 /// 응답 없는 연결 프로세스를 끝낸다. 터널과 바깥 허용은 그 프로세스와 함께 사라지고 영구 차단표는 남는다.
 fn stop_unresponsive(config: &Config) -> Result<(), String> {
     let Some((started, process)) = recorded_connection(config) else {
@@ -761,12 +790,67 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_that_is_not_held_has_its_own_kind() {
-        let printed = format!("homevpn: 차단표 적용\nhomevpn: {}\n", net::DRIVER_NOT_HELD);
-        let failure = disconnect_failure(reason(printed.as_bytes()));
-        let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
-        assert_eq!(answer["kind"], "driver_not_held");
+    fn a_tunnel_that_was_kept_has_its_own_kind() {
+        for (error, kind) in [
+            (net::DRIVER_NOT_HELD, "driver_not_held"),
+            (net::BLOCK_NOT_CONFIRMED, "block_not_confirmed"),
+        ] {
+            let printed = format!("homevpn: 차단표 적용\nhomevpn: {error}\n");
+            let failure = disconnect_failure(reason(printed.as_bytes()));
+            let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
+            assert_eq!(answer["kind"], kind);
+        }
         assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
+    }
+
+    /// (처음 차단이 있는지, 다시 걸기가 되는지, 쥐지 못했는지) -> 한 일의 차례와 kind
+    #[test]
+    fn an_unresponsive_connection_is_ended_only_when_blocked_and_held() {
+        for (present, restorable, alone, expected, kind) in [
+            (true, true, false, &["쥔 것 확인", "끝냄"][..], None),
+            (
+                false,
+                true,
+                false,
+                &["다시 걺", "쥔 것 확인", "끝냄"][..],
+                None,
+            ),
+            (
+                true,
+                true,
+                true,
+                &["쥔 것 확인"][..],
+                Some(Kind::DriverNotHeld),
+            ),
+            (
+                false,
+                false,
+                true,
+                &["다시 걺"][..],
+                Some(Kind::BlockNotConfirmed),
+            ),
+        ] {
+            let blocked = std::cell::Cell::new(present);
+            let done = std::cell::RefCell::new(Vec::new());
+            let result = replace_connection(
+                || blocked.get(),
+                || {
+                    done.borrow_mut().push("다시 걺");
+                    blocked.set(restorable);
+                    restorable.then_some(()).ok_or("실패".into())
+                },
+                || {
+                    done.borrow_mut().push("쥔 것 확인");
+                    alone
+                },
+                || {
+                    done.borrow_mut().push("끝냄");
+                    Ok(())
+                },
+            );
+            assert_eq!(done.into_inner(), expected);
+            assert_eq!(result.err().and_then(|failure| failure.kind), kind);
+        }
     }
 
     #[test]
