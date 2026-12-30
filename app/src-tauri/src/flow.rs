@@ -17,6 +17,10 @@ enum Svc {
     On(ActiveState),
     /// 차단됨인데 차단표가 없다.
     Exposed,
+    /// 꺼짐인데 차단이 남았다.
+    OffBlocked,
+    /// 답은 했지만 상태를 주지 못했다.
+    Unstated,
 }
 
 struct Flow {
@@ -97,9 +101,10 @@ fn asked(service: Svc) -> Asked {
     };
     let status = match service {
         Svc::Down(_) => Err(Unreachable),
-        Svc::Off => Ok(Reply::Off {
-            killswitch_active: false,
+        Svc::Off | Svc::OffBlocked => Ok(Reply::Off {
+            killswitch_active: matches!(service, Svc::OffBlocked),
         }),
+        Svc::Unstated => Ok(Reply::Unstated("상태를 확인하지 못함".into())),
         Svc::Starting => Ok(Reply::Starting),
         Svc::Pending => Ok(Reply::Pending),
         Svc::On(_) | Svc::Exposed => Ok(Reply::Active(Active {
@@ -840,4 +845,115 @@ fn 방화벽_안내는_새로_시작한_연결의_연결됨에만_뜬다() {
     // 처음 본 것이 이미 연결됨이거나, 답 없음뿐이다가 연결됨이면 언제 연결됐는지 모른다.
     assert!(!shown(&[]));
     assert!(!shown(&[RUNNING]));
+}
+
+#[test]
+fn 실패로_답한_해제_뒤의_상자는_다시_조회한_상태로_말한다() {
+    // 디자인 잠정안 3.12. 서비스가 해제를 까닭 없는 실패로 답했다(누른 해제가 되돌려질 수 있다는 경고).
+    let after = |reserved: bool, service: Svc| {
+        let mut flow = flow();
+        if reserved {
+            flow.poll(Svc::Exposed);
+            flow.act("reconnect", Some("home"));
+        } else {
+            flow.poll(Svc::On(ActiveState::Connected));
+            flow.act("disconnect", None);
+        }
+        flow.worker.done(
+            Sent::Disconnect,
+            Err(Refused::Failed("연결 프로세스가 남아 있음".into())),
+        );
+        flow.poll(service);
+        flow.poll(service);
+        assert!(!flow.worker.commanding);
+        // 이 상자의 알림은 따로 없다(꺼짐의 알림이 맡는다).
+        assert!(
+            flow.toasts.iter().all(|title| !title.contains("정리를")),
+            "{:?}",
+            flow.toasts
+        );
+        flow.view().failure.map(|failure| {
+            assert!(failure
+                .detail
+                .unwrap()
+                .ends_with("연결 프로세스가 남아 있음"));
+            (failure.title.unwrap(), failure.text)
+        })
+    };
+    let blocked = "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요.";
+    let unstated = "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요.";
+    // 꺼졌고 차단도 없다: 해제는 됐다. 예약이 있었으면 버려진 연결을 말한다.
+    assert_eq!(
+        after(false, Svc::Off),
+        Some((
+            "해제는 됐지만 정리를 마치지 못했습니다".into(),
+            "지금은 꺼져 있고 VPN 없이 나갑니다. 연결이 스스로 다시 시작되면 한 번 더 해제하세요. 되풀이되면 PC를 다시 시작하세요.".into()
+        ))
+    );
+    let (title, text) = after(true, Svc::Off).unwrap();
+    assert_eq!(title, "다시 연결하지 못했습니다");
+    assert!(text.starts_with("해제는 끝났지만 연결을 시작하지 못했습니다."));
+    // 차단이 남았거나 상태를 받지 못했으면 VPN 없이 나간다고 말하지 않는다.
+    for reserved in [false, true] {
+        let (title, text) = after(reserved, Svc::OffBlocked).unwrap();
+        assert_eq!(title, "해제하지 못했습니다");
+        assert!(text.starts_with(blocked), "{text}");
+        let (title, text) = after(reserved, Svc::Unstated).unwrap();
+        assert_eq!(title, "해제하지 못했습니다");
+        assert!(text.starts_with(unstated), "{text}");
+    }
+    // 해제하는 중이면 그 화면이 말한다. 예약이 있었으면 버려진 연결만 말한다.
+    assert_eq!(after(false, Svc::Pending), None);
+    assert_eq!(
+        after(true, Svc::Pending),
+        Some((
+            "다시 연결하지 못했습니다".into(),
+            "연결을 시작하지 못했습니다.".into()
+        ))
+    );
+}
+
+#[test]
+fn 바빠서_거부됐는데_꺼진_해제는_바라던_결과라_말하지_않는다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(Refused::Busy));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 버려진_다시_연결의_상자는_보호되지_않음으로_돌아와도_남는다() {
+    // 리뷰 2회차. 겹친 다른 해제도 실패해 누르기 전의 화면으로 돌아왔다. 말없이 사라지면 안 된다.
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Err(Refused::Busy));
+    flow.poll(Svc::Pending);
+    flow.poll(Svc::Exposed);
+    flow.poll(Svc::Exposed);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+    assert_eq!(failure.text, "연결을 시작하지 못했습니다.");
+    // 보호되는 연결을 보면 지운다.
+    flow.poll(Svc::On(ActiveState::Connected));
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 연결을_시작하는_중에_누른_해제_후_다시_연결도_버려지면_말한다() {
+    // 리뷰 2회차. 다른 곳이 연결을 시작한 사이에 눌러 취소로 맡겨진 해제가 실패했다.
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.poll(Svc::Starting);
+    flow.act("reconnect", Some("home"));
+    flow.worker
+        .done(Sent::Disconnect, Err(Refused::Failed("해제 실패".into())));
+    flow.poll(Svc::Pending);
+    assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.commanding);
+    assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
 }

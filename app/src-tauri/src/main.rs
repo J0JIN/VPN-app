@@ -40,11 +40,11 @@ const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 95;
 
 /// 실패한 해제가 어떤 해제였는지.
 #[derive(Clone, Copy, PartialEq)]
-enum Release {
-    Plain,
-    Cancel,
-    /// "해제 후 다시 연결"의 해제.
-    ThenConnect,
+struct Release {
+    /// 연결을 시작하는 중에 누른 취소.
+    cancel: bool,
+    /// "해제 후 다시 연결"의 해제. 실패하면 예약한 연결이 버려진다.
+    then_connect: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -399,10 +399,9 @@ impl Worker {
                 continue;
             }
             // 실패하면 예약이 지워진다(forget). 그 전에 어떤 해제였는지 적어 둔다.
-            let release = match sent {
-                Sent::Disconnect if self.release_is_cancel => Release::Cancel,
-                Sent::Disconnect if self.then_connect.is_some() => Release::ThenConnect,
-                _ => Release::Plain,
+            let release = Release {
+                cancel: sent == Sent::Disconnect && self.release_is_cancel,
+                then_connect: sent == Sent::Disconnect && self.then_connect.is_some(),
             };
             match &result {
                 // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
@@ -448,9 +447,14 @@ impl Worker {
     fn refused(&mut self, sent: Sent, refused: Refused, release: Release, pressed: &Pressed) {
         let stopped = match (sent, release) {
             (Sent::Connect, _) => Stopped::Connect,
-            (_, Release::Plain) => Stopped::Release,
-            (_, Release::Cancel) => Stopped::Cancel,
-            (_, Release::ThenConnect) => Stopped::ReleaseThenConnect,
+            (_, Release { cancel: true, .. }) => Stopped::Cancel,
+            (
+                _,
+                Release {
+                    then_connect: true, ..
+                },
+            ) => Stopped::ReleaseThenConnect,
+            (_, _) => Stopped::Release,
         };
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
@@ -468,7 +472,7 @@ impl Worker {
             }
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
             (_, Sent::Connect) => FailureKind::Connect,
-            (_, Sent::Disconnect) if release == Release::Cancel => FailureKind::Cancel,
+            (_, Sent::Disconnect) if release.cancel => FailureKind::Cancel,
             (_, Sent::Disconnect) => FailureKind::Release,
             (Refused::Disabled(_), Sent::Start) => FailureKind::StartDisabled,
             (_, Sent::Start) => FailureKind::Start,
@@ -495,11 +499,23 @@ impl Worker {
         ) || self.busy_unseen(sent, &refused);
         // 해제가 실패해 예약한 연결이 버려졌다. 꺼짐이나 해제하는 중이라 해제의 실패는 말하지 않아도
         // 버려진 연결은 말한다(누른 "해제 후 다시 연결"이 말없이 사라지지 않게).
-        let (tell, kind) = match release {
-            Release::ThenConnect if !tell && refused != Refused::Unknown => {
-                (true, FailureKind::Reconnect)
-            }
-            _ => (tell, kind),
+        let dropped = release.then_connect && !tell && refused != Refused::Unknown;
+        // 까닭 없는 실패로 답했는데 꺼졌고 차단도 없다. 해제는 됐지만 서비스의 글(누른 해제가 되돌려질 수
+        // 있다는 경고)은 보여야 한다(디자인 잠정안 3.12). 알림은 꺼짐의 알림이 맡는다.
+        let untidy = !tell
+            && !dropped
+            && sent == Sent::Disconnect
+            && matches!(refused, Refused::Failed(_))
+            && matches!(
+                &self.observed,
+                Some(Observed::Off | Observed::NoConfig { .. })
+            );
+        let (tell, kind) = if dropped {
+            (true, FailureKind::Reconnect)
+        } else if untidy {
+            (true, FailureKind::Untidy(release.cancel))
+        } else {
+            (tell, kind)
         };
         if tell && refused == Refused::Unknown {
             // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
@@ -528,7 +544,7 @@ impl Worker {
                     &self.observed,
                     Some(Observed::Off | Observed::NoConfig { .. })
                 );
-            self.memory.told.failure_untold = true;
+            self.memory.told.failure_untold = !untidy;
             self.memory.failure = Some(Failure {
                 kind,
                 detail: match refused {

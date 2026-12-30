@@ -43,6 +43,8 @@ pub enum FailureKind {
     ReconnectRefused,
     Release,
     Cancel,
+    /// 해제나 취소(참이면 취소)가 실패로 답했는데 꺼졌고 차단도 없다. 해제는 된 것이다(디자인 잠정안 3.12).
+    Untidy(bool),
     /// 받아들여진 연결이 연결 중도 보이지 않은 채 꺼짐으로 돌아왔다. 서비스의 문장은 없다.
     ConnectStopped,
     Start,
@@ -167,8 +169,8 @@ impl Memory {
         let judging = self.unanswered && unanswered;
         self.unanswered = unanswered;
         let changed = previous.map(key) != Some(key(next));
-        // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
-        let kept = !matches!(next, Observed::Active(_))
+        // 버려진 다시 연결의 상자는 차단이 있는 연결 상태를 볼 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
+        let kept = !matches!(next, Observed::Active(active) if active.killswitch_active)
             && matches!(&self.failure, Some(failure) if matches!(failure.kind, FailureKind::Reconnect | FailureKind::ReconnectRefused));
         if changed && !judging && !kept {
             self.failure = None;
