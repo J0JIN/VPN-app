@@ -60,7 +60,7 @@ const HOLD_WAIT: Duration = Duration::from_secs(20);
 const HOLD_IDLE: Duration = Duration::from_secs(60);
 /// 서비스가 띄운 연결 프로세스에만 있는 환경 변수. 이 연결에는 드라이버를 쥐는 프로세스가 있어야 한다.
 pub const STARTED_BY_SERVICE: &str = "HOMEVPN_STARTED_BY_SERVICE";
-pub const DRIVER_NOT_HELD: &str = "WireGuard 드라이버를 안전하게 내리지 못해 해제를 멈춤. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것";
+pub const DRIVER_NOT_HELD: &str = "WireGuard 드라이버를 안전하게 내리지 못해 해제를 멈춤. 차단은 유지됨. 앱에서 다시 해제하고, 그래도 안 되면 PC를 다시 시작한 뒤 해제할 것";
 /// 차단이 없거나 확인하지 못해 터널을 지우지 않았다. 지금 막혀 있다고도, 다시 시작한 뒤 막혀 있다고도 말할 수 없다.
 pub const BLOCK_NOT_CONFIRMED: &str = "차단을 확인하지 못해 해제를 멈춤. 일부가 보호되지 않을 수 있음. 잠시 뒤 다시 해제하고, 그래도 안 되면 PC를 다시 시작할 것(다시 시작하면 인터넷이 보호 없이 열릴 수 있음)";
 

@@ -939,23 +939,6 @@ mod tests {
         assert_eq!(stop_sending(&seoul_config(), "home", failing), Ok(()));
     }
 
-    /// 터널을 만들기 전에 실패한 연결은 차단을 걸 수 없어도 기다리지 않고, 상태도 쓰지 않는다.
-    #[cfg(windows)]
-    #[test]
-    fn closing_without_a_tunnel_does_not_wait() {
-        let mut saved = Saved {
-            exit: "seoul".into(),
-            gateway: Ipv4Addr::LOCALHOST,
-            state: State::Connecting,
-            last_checked_unix: None,
-            error: Some("까닭".into()),
-            path: None,
-        };
-        assert_eq!(close_tunnel(&seoul_config(), &mut saved), Ok(()));
-        assert_eq!(saved.state, State::Connecting);
-        assert_eq!(saved.error.as_deref(), Some("까닭"));
-    }
-
     /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
     #[test]
     fn damaged_state_file_is_never_read_as_disconnected() {

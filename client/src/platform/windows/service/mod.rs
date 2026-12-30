@@ -272,7 +272,7 @@ pub fn uninstall() -> Result<ExitCode, String> {
         let restored = set_start_type(&service, SERVICE_AUTO_START);
         let restored = restored.map_or_else(|error| format!(" {error}."), |()| String::new());
         return Err(format!(
-            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{restored} 다시 service uninstall할 것"
+            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{restored} HomeVPN 서비스를 시작해 앱에서 해제한 뒤 다시 service uninstall할 것"
         ));
     }
     checked("DeleteService", unsafe { DeleteService(service.0) })?;
