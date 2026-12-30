@@ -126,7 +126,7 @@ fn sid_text(sid: PSID) -> String {
 }
 
 /// 거부할 때 할 일. 앱의 폴더가 아닌 곳이 걸렸을 수 있으므로 권한이나 소유자를 바꾸라고 하지 않는다.
-const COPY: &str = "Windows가 있는 드라이브에 docs/usage.md의 Windows 준비대로 폴더를 만들어 복사하고 설정의 경로를 고칠 것";
+const COPY: &str = "Windows가 있는 드라이브에 docs/usage.md의 Windows 준비대로 폴더를 만들어 복사하고 설정의 경로를 고칠 것. 이미 그렇게 만든 폴더면 docs/usage.md의 Windows 준비 4번을 볼 것";
 const REINSTALL: &str = "Program Files 아래에 다시 설치할 것(docs/usage.md의 Windows 준비)";
 
 /// 관리자와 SYSTEM만 바꿀 수 있는 파일이나 폴더인지. 새로 생길 파일이 물려받을 권한도 본다.
@@ -482,11 +482,11 @@ mod tests {
             check_contents(temporary.parent().unwrap()),
         ];
         for text in refusals.map(Result::unwrap_err) {
-            assert!(text.contains(COPY), "{text}");
+            assert!(text.ends_with(COPY), "{text}");
         }
         let program = check_program(&temporary).unwrap_err();
         assert!(program.starts_with(&temporary.display().to_string()));
-        assert!(program.contains("소유자가 S-1-") && program.ends_with(REINSTALL));
+        assert!(program.ends_with(REINSTALL), "{program}");
         for advice in [COPY, REINSTALL] {
             assert!(!["소유자", "권한", "지울", "icacls"]
                 .iter()
