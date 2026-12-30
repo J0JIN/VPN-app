@@ -957,3 +957,21 @@ fn 연결을_시작하는_중에_누른_해제_후_다시_연결도_버려지면
     assert!(!flow.worker.commanding);
     assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
 }
+
+#[test]
+fn 먼저_버려진_다시_연결의_상자를_뒤늦은_해제의_실패가_덮지_않는다() {
+    // 리뷰 3회차. 해제의 답보다 먼저 조회가 닿지 않아 예약이 버려졌다. 그 뒤의 실패 + 꺼짐은 그 상자에 남긴다.
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.act("reconnect", Some("home"));
+    flow.poll(RUNNING);
+    assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
+    flow.worker.done(
+        Sent::Disconnect,
+        Err(Refused::Failed("연결 프로세스가 남아 있음".into())),
+    );
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
+    assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
+}

@@ -39,7 +39,7 @@ const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
 const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 95;
 
 /// 실패한 해제가 어떤 해제였는지.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Release {
     /// 연결을 시작하는 중에 누른 취소.
     cancel: bool,
@@ -502,8 +502,14 @@ impl Worker {
         let dropped = release.then_connect && !tell && refused != Refused::Unknown;
         // 까닭 없는 실패로 답했는데 꺼졌고 차단도 없다. 해제는 됐지만 서비스의 글(누른 해제가 되돌려질 수
         // 있다는 경고)은 보여야 한다(디자인 잠정안 3.12). 알림은 꺼짐의 알림이 맡는다.
+        // 답보다 먼저 버려진 예약의 상자(seen)가 떠 있으면 덮지 않는다.
+        let told_dropped = matches!(
+            &self.memory.failure,
+            Some(failure) if failure.kind == FailureKind::Reconnect
+        );
         let untidy = !tell
             && !dropped
+            && !told_dropped
             && sent == Sent::Disconnect
             && matches!(refused, Refused::Failed(_))
             && matches!(
