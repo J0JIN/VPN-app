@@ -1194,7 +1194,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
         FailureKind::ConnectStopped => (
             "연결되지 않았습니다".into(),
             if matches!(screen, Screen::OffBlocked(..)) {
-                "연결을 시작했지만 곧 멈췄습니다. 인터넷은 계속 막혀 있습니다. 아래에서 다시 연결하거나 차단을 푸세요."
+                "연결을 시작했지만 곧 멈췄습니다. 인터넷은 막혀 있습니다. 아래에서 다시 연결하거나 차단을 푸세요."
             } else {
                 "연결을 시작했지만 곧 멈췄습니다. 지금은 VPN 없이 나갑니다. 다시 연결해 보세요."
             }
@@ -2740,9 +2740,10 @@ mod tests {
         assert!(text(FailureKind::ConnectStopped, None, &Observed::Off)
             .1
             .contains("지금은 VPN 없이 나갑니다. 다시 연결해 보세요."));
-        assert!(text(FailureKind::ConnectStopped, None, &blocked_off)
-            .1
-            .contains("인터넷은 계속 막혀 있습니다."));
+        assert_eq!(
+            text(FailureKind::ConnectStopped, None, &blocked_off).1,
+            "연결을 시작했지만 곧 멈췄습니다. 인터넷은 막혀 있습니다. 아래에서 다시 연결하거나 차단을 푸세요."
+        );
         let (title, body) = text(FailureKind::StartDisabled, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
         assert!(body.starts_with("HomeVPN 서비스가 \"사용 안 함\"으로 설정돼 있습니다. PC를 다시 시작해도 켜지지 않습니다."));
