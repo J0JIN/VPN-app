@@ -741,6 +741,9 @@ fn 차단을_확인하지_못해_멈춘_해제_후_다시_연결은_상자_하�
         failure.text,
         format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
     );
+    // 그 사이 꺼져도 예약한 연결은 나가지 않는다.
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Off);
     assert!(!flow.worker.commanding);
     assert!(
         flow.toasts
@@ -764,4 +767,77 @@ fn 막힘에서_차단을_확인하지_못해_거부된_다시_연결은_곧_다
         failure.text,
         format!("차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}으니 바로 다시 연결하세요.")
     );
+}
+
+#[test]
+fn 해제가_거부된_해제_후_다시_연결은_해제하는_중이나_꺼짐이어도_버려졌다고_말한다() {
+    // 리뷰 지적. 다른 곳이 먼저 시작한 해제와 겹쳐 바쁨으로 거부됐다. 화면은 해제하는 중을 거쳐 꺼진다.
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Err(Refused::Busy));
+    flow.poll(Svc::Pending);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+    assert_eq!(failure.text, "연결을 시작하지 못했습니다.");
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.commanding);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        "해제는 끝났지만 연결을 시작하지 못했습니다. 지금은 VPN 없이 나갑니다. 다시 보호하려면 연결하세요."
+    );
+    assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
+}
+
+#[test]
+fn 실패로_답했는데_꺼진_해제_후_다시_연결은_서비스의_글과_함께_버려졌다고_말한다() {
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(
+        Sent::Disconnect,
+        Err(Refused::Failed("연결 프로세스가 남아 있음".into())),
+    );
+    flow.poll(Svc::Off);
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.commanding);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("다시 연결하지 못했습니다"));
+    assert!(failure
+        .text
+        .starts_with("해제는 끝났지만 연결을 시작하지 못했습니다."));
+    assert!(failure
+        .detail
+        .unwrap()
+        .ends_with("연결 프로세스가 남아 있음"));
+    assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
+}
+
+#[test]
+fn 방화벽_안내는_새로_시작한_연결의_연결됨에만_뜬다() {
+    // 리뷰 지적, 디자인 잠정안 3.11. 직전에 답을 받은 조회가 꺼짐, 연결하는 중, 연결을 시작하는 중일 때만 켠다.
+    let shown = |before: &[Svc]| {
+        let mut flow = flow();
+        for service in before {
+            flow.poll(*service);
+        }
+        flow.poll(Svc::On(ActiveState::Connected));
+        flow.view().firewall.is_some()
+    };
+    // 앱을 켠 뒤 본 것이 다른 곳에서 시작한 연결(시작하는 중)뿐이어도 첫 연결이다.
+    assert!(shown(&[Svc::Starting]));
+    assert!(shown(&[Svc::On(ActiveState::Blocked), Svc::Starting]));
+    // 답 없는 조회는 건너뛴다.
+    assert!(shown(&[Svc::Off, RUNNING]));
+    // 스스로 돌아온 연결, 해제하는 중이나 차단 없는 차단됨에서 돌아온 연결은 방금 시작한 연결이 아니다.
+    assert!(!shown(&[Svc::On(ActiveState::Recovering)]));
+    assert!(!shown(&[Svc::On(ActiveState::Blocked)]));
+    assert!(!shown(&[Svc::Pending]));
+    assert!(!shown(&[Svc::Exposed]));
+    // 처음 본 것이 이미 연결됨이거나, 답 없음뿐이다가 연결됨이면 언제 연결됐는지 모른다.
+    assert!(!shown(&[]));
+    assert!(!shown(&[RUNNING]));
 }

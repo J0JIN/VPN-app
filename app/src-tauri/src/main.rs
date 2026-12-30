@@ -493,6 +493,14 @@ impl Worker {
             self.memory.starting,
             &self.connect_exit,
         ) || self.busy_unseen(sent, &refused);
+        // 해제가 실패해 예약한 연결이 버려졌다. 꺼짐이나 해제하는 중이라 해제의 실패는 말하지 않아도
+        // 버려진 연결은 말한다(누른 "해제 후 다시 연결"이 말없이 사라지지 않게).
+        let (tell, kind) = match release {
+            Release::ThenConnect if !tell && refused != Refused::Unknown => {
+                (true, FailureKind::Reconnect)
+            }
+            _ => (tell, kind),
+        };
         if tell && refused == Refused::Unknown {
             // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
             // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
