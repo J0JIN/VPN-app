@@ -41,11 +41,12 @@ function Assert-Code([string]$Call, [uint32]$Code, [uint32]$Missing = 0) {
     }
 }
 
-# 관리자만 바꿀 수 있는 파일이면 아무것도 돌려주지 않고, 아니면 까닭을 돌려준다. client/src/platform/windows/service/access.rs와 같은 규칙이다(그 파일의 테스트가 값을 확인한다)
+# 관리자만 바꿀 수 있는 파일이면 아무것도 돌려주지 않고, 아니면 까닭을 돌려준다. client/src/platform/windows/service/access.rs와 같은 규칙이다(그 파일의 테스트가 계정과 권한의 값을 견준다)
 function Get-Distrust([string]$Path) {
     $admins = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     $sid = [Security.Principal.SecurityIdentifier]
-    for ($place = $Path; $place -and ($place -eq $Path -or (Split-Path $place)); $place = Split-Path $place) {
+    $systemRoot = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)   # 이 최상위만 뺀다. 환경 변수로 정하지 않는다
+    for ($place = $Path; $place -and ($place -eq $Path -or $place -ne $systemRoot); $place = Split-Path $place) {
         if ((Get-Item -LiteralPath $place -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return "${place}: 다른 곳을 가리키는 링크" }
         $acl = Get-Acl -LiteralPath $place
         $owner = $acl.GetOwner($sid).Value

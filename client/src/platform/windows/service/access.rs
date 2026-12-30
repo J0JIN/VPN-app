@@ -1,7 +1,7 @@
 //! 서비스에 말을 걸 수 있는 사용자. 설치할 때 정한 계정 하나와 SYSTEM, 관리자뿐이다.
 
 use crate::net::{os_error, wide};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
 /// SYSTEM, Administrators, TrustedInstaller
 const ADMINISTRATORS: [&str; 3] = [
@@ -128,16 +129,47 @@ fn sid_text(sid: PSID) -> String {
 /// 위쪽 폴더는 이 경로를 다른 것으로 바꿔치기할 수 없는지만 본다. 새 파일을 만드는 것은 괜찮다(C:\ProgramData).
 pub fn check_admin_only(path: &Path) -> Result<(), String> {
     check(path, WRITING, true)?;
-    // 드라이브 최상위는 뺀다. 그것을 바꿀 수 있으면 Windows 폴더도 바꿀 수 있고, 소유자가 Everyone인 PC가 있다.
-    path.ancestors()
-        .skip(1)
-        .filter(|parent| parent.parent().is_some())
-        .try_for_each(|parent| check(parent, REPLACING, false))
+    upper_places(path).try_for_each(|parent| check(parent, REPLACING, false))
 }
 
-/// 연결이 상태와 기록을 쓸 폴더. 아직 없으면 있는 가장 가까운 위 폴더에서 권한을 물려받아 생긴다.
-pub fn check_state_dir(directory: &Path) -> Result<(), String> {
-    let parent = |part| part == std::path::Component::ParentDir;
+/// Windows가 있는 드라이브의 최상위는 뺀다. 그것을 바꿀 수 있으면 Windows 폴더도 바꿀 수 있고, 소유자가 Everyone인 PC가 있다.
+fn upper_places(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors()
+        .skip(1)
+        .filter(|parent| parent.parent().is_some() || !is_system_root(parent))
+}
+
+/// Windows가 있는 드라이브의 최상위인지. 환경 변수는 사용자가 바꿀 수 있어 관리자만 바꾸는 레지스트리에서 읽는다.
+/// 읽지 못하면 false라서 최상위도 검사한다.
+fn is_system_root(root: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return false;
+    };
+    let mut text = [0u16; 260];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").as_ptr(),
+            wide("SystemRoot").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    code == ERROR_SUCCESS
+        && String::from_utf16_lossy(&text[..2])
+            .eq_ignore_ascii_case(&format!("{}:", char::from(drive)))
+}
+
+/// 연결이 상태를 쓸 폴더와 그 안에 쓸 파일(written). 아직 없으면 있는 가장 가까운 위 폴더에서 권한을 물려받아 생긴다.
+/// 폴더를 관리자만 바꿀 수 있으면 다른 파일을 이 이름으로 바꿔 넣을 수 없다. 그래서 쓰지 않는 파일(키 등)은 보지 않는다.
+pub fn check_state_dir(directory: &Path, written: &[PathBuf]) -> Result<(), String> {
+    let parent = |part| part == Component::ParentDir;
     if !directory.is_absolute() || directory.components().any(parent) {
         return Err(format!(
             "state_dir {}는 ..이 없는 절대 경로여야 함",
@@ -150,10 +182,12 @@ pub fn check_state_dir(directory: &Path) -> Result<(), String> {
         .find(|path| !missing(path))
         .unwrap_or(directory);
     check_admin_only(place)?;
-    if place == directory {
-        check_contents(directory)?;
-    }
-    Ok(())
+    written
+        .iter()
+        .try_for_each(|path| match check(path, WRITING, true) {
+            Err(_) if missing(path) => Ok(()),
+            checked => checked,
+        })
 }
 
 /// 폴더 안에 이미 있는 것도 모두 관리자만 바꿀 수 있는지. 옮겨 온 파일은 옛 권한을 그대로 가진다.
@@ -302,24 +336,52 @@ mod tests {
     fn a_state_dir_is_accepted_only_where_it_stays_trusted() {
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let trusted = system.join(r"System32\drivers\etc");
-        assert_eq!(check_state_dir(&trusted), Ok(()));
-        // 폴더는 괜찮아도 안에 일반 사용자가 바꿀 수 있는 것(Temp 등)이 있으면 거부한다.
-        assert_eq!(check_admin_only(&system), Ok(()));
-        assert!(check_state_dir(&system).is_err());
+        let hosts = trusted.join("hosts");
+        let absent = trusted.join("없음");
+        assert_eq!(check_state_dir(&trusted, &[hosts, absent]), Ok(()));
+        // 안에 일반 사용자가 바꿀 수 있는 것(Temp)이 있어도 쓰지 않는 이름이면 괜찮고, 쓰는 이름이면 거부한다.
+        assert_eq!(check_state_dir(&system, &[system.join("win.ini")]), Ok(()));
+        let refused = check_state_dir(&system, &[system.join("Temp")]).unwrap_err();
+        assert!(refused.contains("Temp"), "{refused}");
+        // 쓰는 이름의 파일이 사용자 소유인 때
+        let owned = std::env::temp_dir().join(format!("homevpn-owned-{}", std::process::id()));
+        std::fs::write(&owned, "").unwrap();
+        let refused = check_state_dir(&trusted, std::slice::from_ref(&owned));
+        std::fs::remove_file(&owned).unwrap();
+        assert!(refused.unwrap_err().contains("homevpn-owned"));
         // 아직 없으면 위 폴더를 본다.
-        assert_eq!(check_state_dir(&trusted.join(r"없음\state")), Ok(()));
+        assert_eq!(check_state_dir(&trusted.join(r"없음\state"), &[]), Ok(()));
         let program_data = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap());
-        assert!(check_state_dir(&program_data.join("homevpn-없음")).is_err());
-        assert!(check_state_dir(&std::env::temp_dir()).is_err());
+        assert!(check_state_dir(&program_data.join("homevpn-없음"), &[]).is_err());
+        assert!(check_state_dir(&std::env::temp_dir(), &[]).is_err());
         for refused in [Path::new("state"), &trusted.join(r"..\etc")] {
-            let error = check_state_dir(refused).unwrap_err();
+            let error = check_state_dir(refused, &[]).unwrap_err();
             assert!(error.contains("절대 경로"), "{error}");
         }
     }
 
-    /// 복구 스크립트도 같은 계정과 권한으로 가린다.
     #[test]
-    fn the_unblock_script_uses_the_same_rules() {
+    fn only_the_root_of_the_windows_drive_is_skipped() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let root = windows.ancestors().last().unwrap();
+        assert!(is_system_root(root));
+        let verbatim = format!(r"\\?\{}", root.display());
+        assert!(is_system_root(Path::new(&verbatim)));
+        let other = if root.starts_with("D:") {
+            r"E:\"
+        } else {
+            r"D:\"
+        };
+        for path in [other, r"\\server\share\", r"\", ""] {
+            assert!(!is_system_root(Path::new(path)), "{path}");
+        }
+        let places = |root: &Path| upper_places(&root.join(r"a\b")).count();
+        assert_eq!((places(root), places(Path::new(other))), (1, 2));
+    }
+
+    /// 값만 견준다. 폴더를 거슬러 오르는 순서와 링크 처리는 보지 않는다.
+    #[test]
+    fn the_unblock_script_has_the_same_accounts_and_rights() {
         let script = include_str!("../../../../../scripts/windows-unblock.ps1");
         for sid in ADMINISTRATORS.iter().chain([&CREATOR_OWNER]) {
             assert!(script.contains(&format!("'{sid}'")), "{sid}");

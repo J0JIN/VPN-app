@@ -383,7 +383,7 @@ nft delete table inet homevpn
 
 시험판이다. 대부분 가상 머신에서 확인했고, 실제 노트북은 한 대에서만 확인했다. 클라우드 출구와 집 출구가 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
 
-**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 직접 실행하는 명령은 폴더 권한을 검사하지 않는다. 서비스는 등록할 때와 요청을 받을 때마다 프로그램 폴더와 설정 폴더(안의 파일까지)를 검사한다. 관리자가 아닌 계정이 바꿀 수 있으면 등록, 연결, 상태 조회를 거부하고, 해제는 파일을 건드리지 않고 연결과 차단만 푼다. 서비스는 `HOMEVPN_CONFIG`를 쓰지 않고 늘 `C:\ProgramData\HomeVPN\config.json`을 읽는다.
+**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 직접 실행하는 `connect`는 `state_dir`만 검사한다(아래 3번). 프로그램, 설정, 키의 폴더는 검사하지 않는다. 서비스는 등록할 때와 요청을 받을 때마다 프로그램 폴더와 설정 폴더(안의 파일까지)를 검사한다. 관리자가 아닌 계정이 바꿀 수 있으면 등록, 연결, 상태 조회를 거부하고, 해제는 파일을 건드리지 않고 연결과 차단만 푼다. 서비스는 `HOMEVPN_CONFIG`를 쓰지 않고 늘 `C:\ProgramData\HomeVPN\config.json`을 읽는다.
 
 1. 일반 창에서 빌드한다. `client` 폴더 안에서 해야 C 런타임이 정적으로 링크된다.
 
@@ -405,10 +405,21 @@ nft delete table inet homevpn
    ```
 
    마지막 줄은 개인키를 `C:\ProgramData\HomeVPN\private.key`에 만들고 공개키만 출력한다. 그 공개키를 게이트웨이에 등록한다.
-3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다. 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
-   - `state_dir`이 관리자만 바꿀 수 있는 폴더가 아니면 `connect`가 시스템을 바꾸기 전에 거부한다(`관리자만 바꿀 수 있어야 씀`, 종료 코드 2). 폴더 안에 이미 있는 파일도 본다. 상대 경로와 `..`이 든 경로도 거부한다. `status`와 `disconnect`는 그대로 된다.
+3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다(예: `"state_dir": "C:\\ProgramData\\HomeVPN\\state"`. 폴더는 연결할 때 생긴다). 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
+   - `state_dir`이 관리자만 바꿀 수 있는 폴더가 아니면 `connect`가 시스템을 바꾸기 전에 거부한다(`관리자만 바꿀 수 있어야 씀`, 종료 코드 2). 연결이 쓰는 파일(`state.json`, `state.tmp`, `relay_bytes`)이 이미 있으면 그것도 본다. 상대 경로와 `..`이 든 경로도 거부한다. `status`와 `disconnect`는 그대로 된다.
+   - Windows가 없는 드라이브(`D:` 등)에 두면 그 드라이브 최상위의 권한도 본다. 최상위의 기본 권한 때문에 거부될 수 있으니 위의 폴더를 쓴다. 서비스가 보는 프로그램과 키의 폴더도 같다.
    - 전에 다른 폴더를 쓰고 있었으면: 지금 설정으로 먼저 `homevpn disconnect` → 위 2번대로 폴더를 만듦 → 설정과 키, 인증서를 새 폴더로 **복사** → 설정의 `state_dir`과 파일 경로를 새 폴더로 고침 → 다시 `connect`.
-4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다.
+4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다. 소유자는 여기에 나오지 않으므로 따로 본다. 모두 `BUILTIN\Administrators`(또는 `NT AUTHORITY\SYSTEM`)여야 한다.
+
+   ```
+   Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force | Get-Acl | Format-Table PSChildName, Owner
+   ```
+
+   다른 소유자가 나오거나 `소유자가 S-1-5-21-…`로 거부되면 소유자를 바꾼다. 폴더를 새로 만들고 위 권한을 준 뒤에만 한다.
+
+   ```
+   icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
+   ```
 
 **집 출구를 쓰려면** 제어 서버용 기기 키와 인증서가 더 필요하다. 관리자 PowerShell에서 Git for Windows에 든 openssl로 키와 CSR을 만들고 공개키 지문을 읽는다.
 
@@ -418,7 +429,10 @@ cd C:\ProgramData\HomeVPN
 & $openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout control.key -out device.csr -subj /CN=<이름>
 & $openssl pkey -in control.key -pubout -outform DER -out control.der
 (Get-FileHash control.der).Hash.ToLower()
+icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
 ```
+
+마지막 줄은 소유자를 Administrators로 바꾼다. 이 openssl이 만든 파일은 관리자 창에서도 소유자가 사용자 계정이 될 수 있고, 그러면 서비스가 거부한다.
 
 `device.csr`과 지문, WireGuard 공개키를 관리자에게 주고 기기 인증서와 CA 인증서를 받아 같은 폴더에 복사한다(절차는 아래 "기기 승인"). `control.key`는 이 PC 밖으로 보내지 않는다. 설정의 `homes`에는 이 파일들의 Windows 경로를 적는다(JSON이라 `\\`로 쓴다).
 

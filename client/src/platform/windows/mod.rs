@@ -236,10 +236,14 @@ pub fn holder_missing() -> bool {
     matches!(with_holder(|| ()), Ok(None))
 }
 
+pub fn temporary_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("tmp")
+}
+
 /// 임시 파일에 쓰고 디스크에 내린 뒤 이름을 바꾼다. std의 rename은 Windows에서 기존 파일을 바꿔 넣는다.
 /// 디렉터리는 std로 fsync할 수 없다. 권한은 디렉터리에서 물려받는다(상태 파일에는 비밀값이 없다).
 pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
+    let temporary = temporary_path(path);
     fs::create_dir_all(directory)?;
     let mut file = fs::File::create(&temporary)?;
     file.write_all(text.as_bytes())?;

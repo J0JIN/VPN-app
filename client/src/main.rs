@@ -85,6 +85,14 @@ fn state_path(config: &Config) -> PathBuf {
     config.state_dir.join("state.json")
 }
 
+/// 연결 프로세스가 state_dir에 쓰는 파일 전부. 연결하기 전에 검사하므로 쓰는 파일을 늘리면 여기에도 넣는다.
+#[cfg(windows)]
+fn written_paths(config: &Config) -> [PathBuf; 3] {
+    let state = state_path(config);
+    let temporary = net::temporary_path(&state);
+    [state, temporary, home::relay_bytes_path(config)]
+}
+
 /// 해제할 때 지우기 전에 상태 파일의 앞부분에 덮어쓰는 표시. 뒤에는 옛 내용이 남는다. 전원이 끊겨 지운 파일이 되살아나도 해제된 것으로 읽는다.
 /// scripts/windows-unblock.ps1도 같은 값을 쓴다.
 const RELEASED: &str = "RELEASED";
@@ -419,7 +427,7 @@ fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, Stri
     config.check_names()?;
     // 연결하는 동안 관리자 권한으로 이 폴더에 쓴다. 소유권을 얻기 전에 거부해 도는 연결을 건드리지 않는다.
     #[cfg(windows)]
-    service::check_state_dir(&config.state_dir)?;
+    service::check_state_dir(&config.state_dir, &written_paths(config))?;
     if let Some(home) = config.homes.get(name) {
         #[cfg(windows)]
         net::claim_connection()?;
@@ -1114,6 +1122,25 @@ mod tests {
         let error = connect(&config, "seoul", PathMode::Auto).unwrap_err();
         assert!(error.contains("관리자만 바꿀 수 있어야"), "{error}");
         assert!(!config.state_dir.exists());
+    }
+
+    /// 상태 파일 자리에 폴더가 있으면 바꿔 넣기가 실패해 임시 파일이 남는다. 그래서 쓰는 파일이 모두 보인다.
+    #[cfg(windows)]
+    #[test]
+    fn every_file_a_connection_writes_is_checked() {
+        let (config, saved) = state_fixture("written");
+        fs::create_dir(state_path(&config)).unwrap();
+        assert!(store(&config, &saved).is_err());
+        home::store_relay_bytes(&config, 1);
+        let mut written: Vec<PathBuf> = fs::read_dir(&config.state_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        written.sort();
+        let mut checked = written_paths(&config);
+        checked.sort();
+        assert_eq!(written, checked);
+        fs::remove_dir_all(&config.state_dir).unwrap();
     }
 
     /// 조회의 나머지(차단 읽기)는 권한에 따라 실패할 수 있어 결과는 보지 않는다.
