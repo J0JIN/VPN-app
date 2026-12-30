@@ -453,35 +453,59 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
 
 /// 터널 어댑터로 나가는 IPv4 허용. 놓으면 세션이 닫히며 지워진다.
 /// 다른 프로세스가 차단표를 지우면 이 필터도 함께 지워진다(remove_all). 연결 프로세스를 먼저 끝내는 순서로만 막는다.
-pub struct TunnelPermit(#[allow(dead_code)] Engine);
+pub struct TunnelPermit {
+    engine: Engine,
+    luid: u64,
+}
 
 impl TunnelPermit {
     pub fn add(luid: u64) -> Result<Self, String> {
         let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+        let permit = TunnelPermit { engine, luid };
+        permit.renew()?;
+        Ok(permit)
+    }
+
+    /// 차단표를 다시 걸면 함께 지워지므로 같은 세션에 다시 넣는다. 실패해도 세션은 남아 다음에 다시 할 수 있다.
+    pub fn renew(&self) -> Result<(), String> {
         let app_id = AppId::current()?;
-        let rule = tunnel_rule(luid);
-        add_filter(&engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
-        Ok(TunnelPermit(engine))
+        let rule = tunnel_rule(self.luid);
+        self.engine.transaction(|engine| {
+            remove_filters(engine, TUNNEL_KEY..TUNNEL_KEY + 1)?;
+            add_filter(engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)
+        })
     }
 }
 
 /// 집 출구의 단계별 허용. 놓으면 세션이 닫히며 지워진다. 차단표를 건 뒤에 연다.
-pub struct HomePermits(Engine);
+pub struct HomePermits {
+    engine: Engine,
+    rules: Vec<Rule>,
+}
 
 impl HomePermits {
     pub fn open() -> Result<Self, String> {
-        Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC).map(HomePermits)
+        Ok(HomePermits {
+            engine: Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?,
+            rules: Vec::new(),
+        })
     }
 
     /// 이전 단계의 허용을 새 허용으로 한 번에 바꾼다. 차단 필터는 건드리지 않는다.
-    pub fn replace(&self, rules: &[Rule]) -> Result<(), String> {
+    pub fn replace(&mut self, rules: Vec<Rule>) -> Result<(), String> {
         if rules.len() > HOME_KEYS.len() {
             return Err(format!("단계별 허용이 너무 많음({}개)", rules.len()));
         }
+        self.rules = rules;
+        self.renew()
+    }
+
+    /// 차단표를 다시 걸면 함께 지워지므로 마지막 단계의 허용을 다시 넣는다.
+    pub fn renew(&self) -> Result<(), String> {
         let app_id = AppId::current()?;
-        self.0.transaction(|engine| {
+        self.engine.transaction(|engine| {
             remove_filters(engine, HOME_KEYS)?;
-            for (index, rule) in HOME_KEYS.zip(rules) {
+            for (index, rule) in HOME_KEYS.zip(&self.rules) {
                 add_filter(engine, index, rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
             }
             Ok(())

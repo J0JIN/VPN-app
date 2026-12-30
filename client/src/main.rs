@@ -272,6 +272,8 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 /// 끝내 되지 않으면 돌아오지 않고, 해제는 시간이 지나 실패한다.
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
+    // 켜 두면 여기서 거둔 허용을 다시 열 수 있다.
+    net::stop_watching();
     // 지울 터널이 없으면 기다릴 까닭도 없다. 기다리면 차단을 걸 수 없는 PC에서 실패한 연결이 끝나지 않는다.
     if !net::has_tunnel() {
         return net::remove_tunnel();
