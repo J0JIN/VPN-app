@@ -38,7 +38,7 @@ pub fn repair(
                 .err()
                 .unwrap_or_else(|| "걸었지만 확인되지 않음".into());
             return Err(format!(
-                "차단이 없음. 보호되지 않음. 다시 걸지 못함: {cause}"
+                "차단이 없음을 보고 다시 걸지 못했음: {cause}. 보호되지 않았을 수 있음"
             ));
         }
         owed.store(true, Ordering::Relaxed);
@@ -48,7 +48,7 @@ pub fn repair(
             (Err(_), Err(_)) => "다시 걸었는지 알 수 없음. 보호되지 않을 수 있음",
         };
         note(&format!(
-            "차단이 사라진 것을 UTC {found}에 알고 {}ms 만에 {result}",
+            "차단이 사라진 것을 UTC {found}에 보고 {}ms 만에 {result}",
             started.elapsed().as_millis()
         ));
         // 확인됐으면 차단은 걸었지만 디스크에 저장하지 못한 것이다.
@@ -74,15 +74,24 @@ pub fn turn<G>(
     present: impl Fn() -> Result<bool, String>,
     hold: impl FnOnce() -> G,
     mut act: impl FnMut(&mut G, Step) -> Result<(), String>,
-    note: impl FnMut(&str),
+    mut note: impl FnMut(&str),
 ) -> Result<(), String> {
     let there = present().map_err(|error| format!("차단이 있는지 확인하지 못함: {error}"))?;
     if there && !owed.load(Ordering::Relaxed) {
         return Ok(());
     }
     let mut held = hold();
+    // 여기서 그만두면 끝내기가 차단을 확인하고, 다시 걸면 적는다.
     if off.load(Ordering::SeqCst) {
         return Ok(());
+    }
+    // 잠그는 사이 서비스 등이 먼저 걸었다. 허용은 그때 함께 지워졌다.
+    if !there && present() == Ok(true) {
+        owed.store(true, Ordering::Relaxed);
+        note(&format!(
+            "차단이 사라졌다가 되돌리기 전에 다른 쪽이 먼저 다시 걸었음(UTC {}). 그 사이 보호되지 않았을 수 있음",
+            utc_clock()
+        ));
     }
     repair(owed, present, |step| act(&mut held, step), note)
 }
@@ -111,7 +120,7 @@ pub fn run(
             if failure != failing {
                 note(&match &failure {
                     Some(error) => format!("{error}. 계속 다시 해 봄(UTC {})", utc_clock()),
-                    None => format!("앞의 실패가 풀림. 차단과 허용이 있음(UTC {})", utc_clock()),
+                    None => format!("앞의 실패가 풀림. 차단이 있음(UTC {})", utc_clock()),
                 });
                 failing = failure;
             }
@@ -126,7 +135,10 @@ pub fn run(
 pub fn note(written: &AtomicUsize, text: &str, log: impl FnOnce(&str)) {
     match written.fetch_add(1, Ordering::Relaxed) {
         before if before < LINES => log(&format!("감시: {text}")),
-        LINES => log("감시: 기록이 많아 이 연결에서는 더 적지 않음"),
+        LINES => log(&format!(
+            "감시: 기록이 많아 이 연결에서는 더 적지 않음(UTC {})",
+            utc_clock()
+        )),
         _ => {}
     }
 }
@@ -316,17 +328,19 @@ mod tests {
     #[test]
     fn ends_blocked_however_the_service_interleaves() {
         for (at, permits) in [
-            // 감시가 잠그는 사이: 차단이 있으므로 아무것도 하지 않는다.
-            (0, [false, false]),
+            // 감시가 잠그는 사이: 차단은 두고 허용만 되돌린다.
+            (0, [true, true]),
             (1, [true, true]),
             (2, [true, true]),
             (3, [false, true]),
-            (4, [true, true]),
+            // 감시가 끝난 뒤: 차단이 있어 다음 차례에도 알아채지 못한다.
+            (4, [false, false]),
         ] {
             let fake = Fake::default();
-            let count = Cell::new(0);
+            let (count, served) = (Cell::new(0), Cell::new(0));
             let service = || {
                 if count.replace(count.get() + 1) == at {
+                    served.set(served.get() + 1);
                     fake.block();
                 }
             };
@@ -335,10 +349,15 @@ mod tests {
                 fake.act(step)
             };
             let present = || Ok(fake.blocked.get());
+            let note = |text: &str| fake.note(text);
             assert_eq!(
-                turn(&fake.off, &fake.owed, present, service, act, |_| ()),
+                turn(&fake.off, &fake.owed, present, service, act, note),
                 Ok(())
             );
+            service();
+            assert_eq!(served.get(), 1, "{at}");
+            assert_eq!(fake.turn(), Ok(()));
+            assert_eq!(fake.notes.take().len(), 1, "{at}");
             assert!(fake.blocked.get(), "{at}");
             assert_eq!(fake.permits.get(), permits, "{at}");
         }
