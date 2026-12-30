@@ -259,6 +259,28 @@ impl Adapter {
         Ok(())
     }
 
+    /// 개인키와 수신 포트는 그대로 두고 피어만 모두 뺀다.
+    pub fn remove_peers(&self) -> Result<(), String> {
+        let interface = Interface {
+            flags: INTERFACE_REPLACE_PEERS,
+            listen_port: 0,
+            private_key: [0; 32],
+            public_key: [0; 32],
+            peers_count: 0,
+        };
+        let accepted = unsafe {
+            (self.library.set_configuration)(
+                self.handle,
+                (&interface as *const Interface).cast(),
+                size_of::<Interface>() as u32,
+            )
+        };
+        if accepted == 0 {
+            return Err(format!("WireGuard 피어 빼기 실패: {}", last_error()));
+        }
+        Ok(())
+    }
+
     pub fn up(&self) -> Result<(), String> {
         if unsafe { (self.library.set_adapter_state)(self.handle, ADAPTER_STATE_UP) } == 0 {
             return Err(format!("WireGuard 어댑터 올리기 실패: {}", last_error()));

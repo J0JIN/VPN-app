@@ -236,7 +236,18 @@ impl Commands {
             if net::tunnel_holds_driver_alone() {
                 return Err(Failure::new(Kind::DriverNotHeld, "WireGuard 드라이버를 안전하게 내리지 못해 다시 연결하지 않음. 차단은 유지됨. PC를 다시 시작한 뒤 다시 연결할 것"));
             }
-            stop_unresponsive(&config)?;
+            // 그 프로세스와 함께 터널도 사라진다. 차단이 없으면 그 순간부터 평문이 나간다.
+            net::when_blocked(
+                net::killswitch_present,
+                net::restore_home_killswitch,
+                || stop_unresponsive(&config),
+            )
+            .map_err(|cause| {
+                Failure::new(
+                    Kind::BlockNotConfirmed,
+                    format!("차단을 확인하지 못해 앞 연결을 끝내지 않음. 터널은 그대로임. {cause}"),
+                )
+            })??;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
         let (mut child, recorded) = start(&load_config()?, exit)?;
@@ -525,7 +536,11 @@ fn last_line(log: &Path) -> String {
 
 /// 해제는 다른 프로세스가 하므로 마지막 줄로만 까닭을 안다. 같은 상수를 쓰는 문장이라 통째로 비교한다.
 fn disconnect_failure(error: String) -> Failure {
-    let kind = (error == net::DRIVER_NOT_HELD).then_some(Kind::DriverNotHeld);
+    let kind = match error.as_str() {
+        net::DRIVER_NOT_HELD => Some(Kind::DriverNotHeld),
+        net::BLOCK_NOT_CONFIRMED => Some(Kind::BlockNotConfirmed),
+        _ => None,
+    };
     Failure { kind, error }
 }
 
@@ -761,11 +776,16 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_that_is_not_held_has_its_own_kind() {
-        let printed = format!("homevpn: 차단표 적용\nhomevpn: {}\n", net::DRIVER_NOT_HELD);
-        let failure = disconnect_failure(reason(printed.as_bytes()));
-        let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
-        assert_eq!(answer["kind"], "driver_not_held");
+    fn a_tunnel_that_was_kept_has_its_own_kind() {
+        for (error, kind) in [
+            (net::DRIVER_NOT_HELD, "driver_not_held"),
+            (net::BLOCK_NOT_CONFIRMED, "block_not_confirmed"),
+        ] {
+            let printed = format!("homevpn: 차단표 적용\nhomevpn: {error}\n");
+            let failure = disconnect_failure(reason(printed.as_bytes()));
+            let answer = failed(&failure, || unreachable!("차단은 상태 조회가 알린다"));
+            assert_eq!(answer["kind"], kind);
+        }
         assert_eq!(disconnect_failure("다른 까닭".into()).kind, None);
     }
 

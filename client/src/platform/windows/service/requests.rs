@@ -67,6 +67,8 @@ pub enum Kind {
     StateChanged,
     /// 드라이버를 쥐지 못해 터널을 지우지 않았다. 차단은 유지된다. 스스로 풀리지 않으면 Windows를 다시 시작해야 한다.
     DriverNotHeld,
+    /// 차단이 없거나 확인하지 못해 터널을 지우지 않았거나 앞 연결을 끝내지 않았다. 지금 일부가 보호되지 않을 수 있다.
+    BlockNotConfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq)]

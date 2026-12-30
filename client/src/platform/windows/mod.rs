@@ -61,6 +61,8 @@ const HOLD_IDLE: Duration = Duration::from_secs(60);
 /// 서비스가 띄운 연결 프로세스에만 있는 환경 변수. 이 연결에는 드라이버를 쥐는 프로세스가 있어야 한다.
 pub const STARTED_BY_SERVICE: &str = "HOMEVPN_STARTED_BY_SERVICE";
 pub const DRIVER_NOT_HELD: &str = "WireGuard 드라이버를 안전하게 내리지 못해 해제를 멈춤. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것";
+/// 차단이 없거나 확인하지 못해 터널을 지우지 않았다. 지금 막혀 있다고도, 다시 시작한 뒤 막혀 있다고도 말할 수 없다.
+pub const BLOCK_NOT_CONFIRMED: &str = "차단을 확인하지 못해 해제를 멈춤. 일부가 보호되지 않을 수 있음. 잠시 뒤 다시 해제하고, 그래도 안 되면 PC를 다시 시작할 것(다시 시작하면 인터넷이 보호 없이 열릴 수 있음)";
 
 /// 터널과 그 허용 필터. 필드는 적힌 순서로 놓이므로 허용이 먼저 사라진다.
 struct Tunnel {
@@ -273,6 +275,23 @@ pub fn killswitch_present() -> bool {
     wfp::present().unwrap_or(false)
 }
 
+/// 차단이 걸린 것을 확인한 뒤에만 then을 한다. 다른 프로그램이 지웠으면 다시 걸고, 그래도 없으면 까닭을 돌려주고 하지 않는다.
+pub fn when_blocked<T>(
+    blocked: impl Fn() -> bool,
+    restore: impl FnOnce() -> Result<(), String>,
+    then: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let restored = if blocked() { Ok(()) } else { restore() };
+    if !blocked() {
+        return Err(restored.err().unwrap_or_default());
+    }
+    // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
+    if let Err(error) = restored {
+        crate::log(&error);
+    }
+    Ok(then())
+}
+
 /// 없는 것과 확인하지 못한 것을 가른다.
 pub fn killswitch_state() -> Result<bool, String> {
     wfp::present().map_err(|error| format!("차단을 확인하지 못함: {error}"))
@@ -345,10 +364,22 @@ pub fn tunnel_holds_driver_alone() -> bool {
     tunnel::present(&ADAPTER_GUID) != Some(false) && !matches!(driver_holder(), Ok(Some(true)))
 }
 
+/// 이 프로세스가 만든 터널이 있는지.
+pub fn has_tunnel() -> bool {
+    tunnel().is_some()
+}
+
 /// 이 프로세스가 지금 터널을 지우면 드라이버가 내려가는지.
 pub fn tunnel_unheld() -> bool {
     let by_service = std::env::var_os(STARTED_BY_SERVICE).is_some();
     tunnel().is_some() && !may_remove_now(&driver_holder(), by_service)
+}
+
+/// 어댑터와 경로는 두고 피어만 뺀다. 터널로 간 것은 보낼 곳이 없어 버려진다. 평문으로 바뀌지 않으므로 차단을 보기 전에 불러도 된다.
+pub fn remove_peers() -> Result<(), String> {
+    tunnel()
+        .as_ref()
+        .map_or(Ok(()), |tunnel| tunnel.adapter.remove_peers())
 }
 
 /// 어댑터는 두고 트래픽만 끊는다. 차단이 걸린 것을 확인한 뒤에만 부른다. 차단이 없으면 터널로 가던 것이 평문으로 나간다.
@@ -361,12 +392,6 @@ pub fn lower_tunnel() {
             crate::log(&error);
         }
     }
-}
-
-/// 드라이버를 쥔 것을 확인했는지. 어댑터가 남아 있는 동안 쥐는 프로세스는 계속 다시 해 본다.
-/// 그 프로세스가 사라졌으면 해제하거나 다시 연결할 때 서비스가 새로 띄운다.
-pub fn driver_held() -> bool {
-    driver_holder() == Ok(Some(true))
 }
 
 /// 마지막 어댑터가 사라져 드라이버(WireGuardNT 1.1)가 내려가는 순간 Windows가 멈출 수 있다. 쓰지 않는 어댑터 하나를
@@ -506,6 +531,7 @@ pub fn stop_holder(timeout: Duration) -> Result<(), String> {
         HOLD_WAIT,
         released,
         hold_pending,
+        killswitch_present,
         tunnel_holds_driver_alone,
     )
 }
@@ -517,6 +543,7 @@ fn wait_released(
     extra: Duration,
     mut released: impl FnMut() -> Result<bool, String>,
     pending: impl Fn() -> bool,
+    blocked: impl Fn() -> bool,
     alone: impl Fn() -> bool,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -526,6 +553,10 @@ fn wait_released(
             limit += extra;
         }
         if started.elapsed() >= limit {
+            // 보호되지 않을 수 있다는 것이 더 급하므로 먼저 본다.
+            if !blocked() {
+                return Err(BLOCK_NOT_CONFIRMED.into());
+            }
             if alone() {
                 return Err(DRIVER_NOT_HELD.into());
             }
@@ -587,7 +618,31 @@ mod tests {
         assert!(!may_remove_now(&Ok(None), true));
     }
 
-    fn release(held_at: u64, released_at: u64, alone: bool) -> Result<(), String> {
+    /// (처음 차단이 있는지, 다시 걸기가 되는지) -> 한 일의 차례
+    #[test]
+    fn acts_only_after_the_block_is_confirmed() {
+        for (present, restorable, expected) in [
+            (true, true, &["함"][..]),
+            (false, true, &["다시 걺", "함"][..]),
+            (false, false, &["다시 걺"][..]),
+        ] {
+            let blocked = std::cell::Cell::new(present);
+            let done = std::cell::RefCell::new(Vec::new());
+            let result = when_blocked(
+                || blocked.get(),
+                || {
+                    done.borrow_mut().push("다시 걺");
+                    blocked.set(restorable);
+                    restorable.then_some(()).ok_or("실패".into())
+                },
+                || done.borrow_mut().push("함"),
+            );
+            assert_eq!(done.into_inner(), expected);
+            assert_eq!(result.is_ok(), expected.contains(&"함"));
+        }
+    }
+
+    fn release(held_at: u64, released_at: u64, blocked: bool, alone: bool) -> Result<(), String> {
         let started = Instant::now();
         let passed = |at| started.elapsed() >= Duration::from_millis(at);
         wait_released(
@@ -595,6 +650,7 @@ mod tests {
             Duration::from_millis(1000),
             || Ok(passed(released_at)),
             || !passed(held_at),
+            || blocked,
             || alone,
         )
     }
@@ -602,12 +658,21 @@ mod tests {
     /// 한도 직전에 쥐어도, 한도를 넘겨 쥐어도 연결 프로세스가 정리하고 끝날 때까지 기다린다.
     #[test]
     fn waits_longer_once_the_driver_was_not_held() {
-        assert_eq!(release(350, 800, false), Ok(()));
-        assert_eq!(release(700, 1000, false), Ok(()));
+        assert_eq!(release(350, 800, true, false), Ok(()));
+        assert_eq!(release(700, 1000, true, false), Ok(()));
         let never = u64::MAX;
-        assert_eq!(release(never, never, true), Err(DRIVER_NOT_HELD.into()));
+        assert_eq!(
+            release(never, never, true, true),
+            Err(DRIVER_NOT_HELD.into())
+        );
+        for alone in [true, false] {
+            assert_eq!(
+                release(0, never, false, alone),
+                Err(BLOCK_NOT_CONFIRMED.into())
+            );
+        }
         let started = Instant::now();
-        assert_ne!(release(0, never, false), Err(DRIVER_NOT_HELD.into()));
+        assert_ne!(release(0, never, true, false), Err(DRIVER_NOT_HELD.into()));
         assert!(started.elapsed() < Duration::from_millis(1000));
     }
 }
