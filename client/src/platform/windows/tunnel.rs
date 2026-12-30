@@ -261,13 +261,7 @@ impl Adapter {
 
     /// 개인키와 수신 포트는 그대로 두고 피어만 모두 뺀다.
     pub fn remove_peers(&self) -> Result<(), String> {
-        let interface = Interface {
-            flags: INTERFACE_REPLACE_PEERS,
-            listen_port: 0,
-            private_key: [0; 32],
-            public_key: [0; 32],
-            peers_count: 0,
-        };
+        let interface = without_peers();
         let accepted = unsafe {
             (self.library.set_configuration)(
                 self.handle,
@@ -391,6 +385,17 @@ fn configuration(exit: &Exit, private_key: &[u8; 32]) -> Configuration {
     }
 }
 
+/// 개인키 표시를 넣지 않아야 드라이버가 있던 키를 그대로 둔다.
+fn without_peers() -> Interface {
+    Interface {
+        flags: INTERFACE_REPLACE_PEERS,
+        listen_port: 0,
+        private_key: [0; 32],
+        public_key: [0; 32],
+        peers_count: 0,
+    }
+}
+
 fn listen_port(bytes: &[u8]) -> Option<u16> {
     let interface = bytes.get(..size_of::<Interface>())?;
     let interface: Interface = unsafe { std::ptr::read_unaligned(interface.as_ptr().cast()) };
@@ -488,6 +493,14 @@ mod tests {
         );
         assert_eq!(configuration.allowed_ip.cidr, 0);
         assert_eq!(configuration.allowed_ip.address_family, AF_INET);
+    }
+
+    #[test]
+    fn removing_peers_changes_nothing_else() {
+        let interface = without_peers();
+        // wireguard.h의 WIREGUARD_INTERFACE_REPLACE_PEERS 하나뿐
+        assert_eq!(interface.flags, 1 << 3);
+        assert_eq!(interface.peers_count, 0);
     }
 
     fn bytes_of<T>(value: &T) -> Vec<u8> {

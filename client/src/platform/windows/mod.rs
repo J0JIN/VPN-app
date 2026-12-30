@@ -281,9 +281,14 @@ pub fn when_blocked<T>(
     restore: impl FnOnce() -> Result<(), String>,
     then: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    let restored = if blocked() { Ok(()) } else { restore() };
+    if blocked() {
+        return Ok(then());
+    }
+    let restored = restore();
     if !blocked() {
-        return Err(restored.err().unwrap_or_default());
+        return Err(restored
+            .err()
+            .unwrap_or_else(|| "다시 걸었지만 확인되지 않음".into()));
     }
     // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
     if let Err(error) = restored {

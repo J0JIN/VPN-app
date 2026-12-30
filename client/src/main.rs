@@ -760,28 +760,29 @@ mod tests {
     /// 차례마다 (보내기를 멈출 수 있는지, 차단이 있는지, 다시 걸 수 있는지, 쥐고 있는지). 끝날 때까지 한 일을 차례 번호와 함께 돌려준다.
     #[cfg(windows)]
     fn wait_until_safe(turns: &[(bool, bool, bool, bool)]) -> Vec<(usize, &'static str)> {
-        let checks = std::cell::Cell::new(0);
-        // 차단은 한 차례에 두 번(다시 걸기 앞과 뒤) 확인한다. 보내기는 첫 확인 앞에서 멈춘다.
-        let turn = || (checks.get() - 1) / 2;
-        let next = || checks.get() / 2;
+        // 차례는 차단을 처음 확인할 때 시작한다. 다시 걸었으면 한 번 더 확인한다. 보내기는 첫 확인 앞에서 멈춘다.
+        let started = std::cell::Cell::new(0);
+        let turn = || started.get() - 1;
         let restored = std::cell::Cell::new(None);
         let done = std::cell::RefCell::new(Vec::new());
         let note = |what| done.borrow_mut().push((turn(), what));
         let waited = keep_until_safe(
             || {
-                let stopped = turns[next()].0;
+                let stopped = turns[started.get()].0;
                 let what = if stopped { "멈춤" } else { "못 멈춤" };
-                done.borrow_mut().push((next(), what));
+                done.borrow_mut().push((started.get(), what));
                 stopped.then_some(()).ok_or("실패".into())
             },
             || {
-                checks.set(checks.get() + 1);
-                turns[turn()].1 || restored.get() == Some(turn())
+                restored.take().unwrap_or_else(|| {
+                    started.set(started.get() + 1);
+                    turns[turn()].1
+                })
             },
             || {
+                restored.set(Some(turns[turn()].2));
                 turns[turn()].2.then_some(()).ok_or("실패")?;
                 note("다시 걺");
-                restored.set(Some(turn()));
                 Ok(())
             },
             || note("내림"),
