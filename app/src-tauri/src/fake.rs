@@ -21,6 +21,7 @@
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
 //!   fail disabled                          다음 서비스 시작이 "사용 안 함"으로 실패한다
 //!   fail held                              다음 연결이나 해제가 driver_not_held로 실패하고 차단됨으로 남는다
+//!   fail unconfirmed                       다음 연결이나 해제가 block_not_confirmed로 실패하고 차단 없는 차단됨으로 남는다
 //!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
@@ -222,6 +223,15 @@ impl Fake {
         )
     }
 
+    /// 차단을 확인하지 못한 서비스는 터널을 둔 채 멈춘다. 차단표는 없다.
+    fn not_confirmed(&mut self) -> Refused {
+        if let Some(active) = &mut self.active {
+            active.state = ActiveState::Blocked;
+            active.killswitch_active = false;
+        }
+        Refused::NotConfirmed("차단이 걸려 있는지 확인하지 못해 멈춤".into())
+    }
+
     fn failing(&mut self, command: &str) -> bool {
         if self.fail.as_deref() == Some(command) {
             self.fail = None;
@@ -333,6 +343,9 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
         if fake.failing("held") {
             return Err(fake.not_held());
         }
+        if fake.failing("unconfirmed") {
+            return Err(fake.not_confirmed());
+        }
         if fake.failing("connect") {
             return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
         }
@@ -374,6 +387,9 @@ pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refu
         }
         if fake.failing("held") {
             return Err(fake.not_held());
+        }
+        if fake.failing("unconfirmed") {
+            return Err(fake.not_confirmed());
         }
         if fake.failing("disconnect") {
             return Err(Refused::Failed("차단표 삭제 실패".into()));

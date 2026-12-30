@@ -15,6 +15,8 @@ enum Svc {
     Starting,
     Pending,
     On(ActiveState),
+    /// 차단됨인데 차단표가 없다.
+    Exposed,
 }
 
 struct Flow {
@@ -100,11 +102,14 @@ fn asked(service: Svc) -> Asked {
         }),
         Svc::Starting => Ok(Reply::Starting),
         Svc::Pending => Ok(Reply::Pending),
-        Svc::On(state) => Ok(Reply::Active(Active {
+        Svc::On(_) | Svc::Exposed => Ok(Reply::Active(Active {
             exit: "home".into(),
-            state,
+            state: match service {
+                Svc::On(state) => state,
+                _ => ActiveState::Blocked,
+            },
             path: None,
-            killswitch_active: true,
+            killswitch_active: !matches!(service, Svc::Exposed),
             awaiting_recovery: false,
             last_checked_unix: None,
             error: None,
@@ -688,5 +693,73 @@ fn 막힘에서_안전하게_정리할_수_없어_멈춘_다시_연결은_다시
     assert_eq!(
         flow.toasts.last().map(String::as_str),
         Some("연결을 시작하지 못했습니다")
+    );
+}
+
+const NOT_CONFIRMED_END: &str =
+    "잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있";
+
+fn not_confirmed() -> Refused {
+    Refused::NotConfirmed("차단을 확인하지 못함".into())
+}
+
+#[test]
+fn 차단을_확인하지_못해_멈춘_해제는_막혔다고_말하지_않는다() {
+    // block_not_confirmed(WS-07). 답 뒤의 상태는 차단표 없는 차단됨이다.
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("disconnect", None);
+    flow.worker.done(Sent::Disconnect, Err(not_confirmed()));
+    flow.poll(Svc::Exposed);
+    let made = flow.view();
+    assert_eq!(made.title, "보호되지 않고 있습니다");
+    let failure = made.failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
+    );
+    assert!(failure.detail.unwrap().ends_with("차단을 확인하지 못함"));
+    assert_eq!(failure.action, None);
+    // 그 사이 서비스가 차단을 다시 걸면 상자는 사라지고 차단됨 화면이 말한다.
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 차단을_확인하지_못해_멈춘_해제_후_다시_연결은_상자_하나로_말하고_연결을_보내지_않는다() {
+    let mut flow = flow();
+    flow.poll(Svc::Exposed);
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Err(not_confirmed()));
+    flow.poll(Svc::Exposed);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
+    );
+    assert!(!flow.worker.commanding);
+    assert!(
+        flow.toasts
+            .iter()
+            .all(|title| title != "다시 연결하지 못했습니다"),
+        "{:?}",
+        flow.toasts
+    );
+}
+
+#[test]
+fn 막힘에서_차단을_확인하지_못해_거부된_다시_연결은_곧_다시_연결하라고_말한다() {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Err(not_confirmed()));
+    flow.poll(Svc::Exposed);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
+    assert_eq!(
+        failure.text,
+        format!("차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}으니 바로 다시 연결하세요.")
     );
 }

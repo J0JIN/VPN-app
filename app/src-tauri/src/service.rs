@@ -108,6 +108,8 @@ pub enum Refused {
     Disabled(String),
     /// 서비스가 WireGuard 드라이버를 안전하게 내릴 수 없어 멈췄다(driver_not_held). 서비스가 알린 문장.
     NotHeld(String),
+    /// 서비스가 차단이 걸려 있는지 확인하지 못해 멈췄다(block_not_confirmed). 서비스가 알린 문장.
+    NotConfirmed(String),
     /// 다른 연결이나 해제를 처리하는 중이다. 다시 조회해 그 화면을 보이면 된다.
     Busy,
 }

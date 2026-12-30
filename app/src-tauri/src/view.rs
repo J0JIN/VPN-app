@@ -1277,6 +1277,28 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             };
             (title.into(), format!("{first} {now} PC를 다시 시작한 뒤 다시 해 보세요."))
         }
+        // 막혔다는 말은 다시 조회한 화면이 막힘일 때만 한다. 이 종류라는 것만으로는 하지 않는다.
+        // 다시 시작하면 터널이 사라져 인터넷이 열릴 수 있어 그것을 함께 말한다. 손 복구는 권하지 않는다.
+        FailureKind::NotConfirmed(stopped) => {
+            let (title, first) = match stopped {
+                Stopped::Release => ("해제하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다."),
+                Stopped::Cancel => ("취소하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 취소를 멈췄습니다."),
+                Stopped::ReleaseThenConnect => ("해제하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다."),
+                Stopped::Connect => ("연결을 시작하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다."),
+            };
+            let now = match screen {
+                Screen::Unprotected(_) => "지금 일부 인터넷이 보호 없이 나갈 수 있습니다.",
+                Screen::Unstated(_) => "지금 보호되고 있는지 확인하지 못했습니다.",
+                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다.",
+                _ => shown,
+            };
+            let end = if stopped == Stopped::Connect {
+                "다시 시작하면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요."
+            } else {
+                "다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다."
+            };
+            (title.into(), format!("{first} {now} 잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. {end}"))
+        }
         FailureKind::Busy => (
             "지금은 할 수 없습니다".into(),
             "서비스가 다른 일을 하는 중입니다. 잠시 뒤 다시 해 보세요.".to_string(),
@@ -2733,6 +2755,65 @@ mod tests {
         assert!(text(held, None, &unconfigured(true))
             .1
             .contains(" 지금 상태는 이 화면에 보이는 대로입니다. "));
+        // 막혔다는 말은 종류가 아니라 다시 조회한 차단 값으로 한다: 차단이 있으면 막혔다고,
+        // 없으면 보호되지 않는다고(또는 화면을 가리키고), 값을 받지 못했으면 모른다고 말한다.
+        // 서비스의 모르는 종류는 종류 없는 실패(Release)로 읽힌다.
+        let unconfirmed = FailureKind::NotConfirmed(Stopped::Release);
+        let mut exposed = active("home", ActiveState::Blocked);
+        exposed.killswitch_active = false;
+        let exposed = Observed::Active(exposed);
+        let unstated = Observed::Unstated("차단을 확인하지 못함".into());
+        for kind in [held, unconfirmed, FailureKind::Release, FailureKind::Cancel] {
+            assert!(text(kind, None, &blocked)
+                .1
+                .contains("인터넷은 막혀 있습니다."));
+            for observed in [&exposed, &unstated] {
+                let body = text(kind, None, observed).1;
+                assert!(!body.contains("막혀 있습니다"), "{kind:?}: {body}");
+                assert!(!body.contains("차단은 걸려"), "{kind:?}: {body}");
+            }
+        }
+        assert!(text(FailureKind::Release, None, &exposed)
+            .1
+            .starts_with("보호되지 않는 상태"));
+        assert!(text(FailureKind::Release, None, &unstated)
+            .1
+            .starts_with("지금 상태는 알 수 없습니다."));
+        assert!(text(held, None, &exposed)
+            .1
+            .contains(" 지금 상태는 이 화면에 보이는 대로입니다. "));
+        let end = "잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다.";
+        assert_eq!(
+            text(unconfirmed, None, &exposed).1,
+            format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {end}")
+        );
+        assert_eq!(
+            text(unconfirmed, None, &unstated).1,
+            format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 보호되고 있는지 확인하지 못했습니다. {end}")
+        );
+        assert_eq!(
+            text(unconfirmed, None, &blocked).1,
+            format!(
+                "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {end}"
+            )
+        );
+        let connected = Observed::Active(active("home", ActiveState::Connected));
+        assert_eq!(
+            text(FailureKind::NotConfirmed(Stopped::Cancel), None, &connected),
+            ("취소하지 못했습니다".to_string(), format!("차단이 걸려 있는지 확인하지 못해 취소를 멈췄습니다. 지금 상태는 이 화면에 보이는 대로입니다. {end}"))
+        );
+        // 연결의 실패는 어느 종류든 막혔다고 말하지 않거나, 막힌 화면에서만 말한다.
+        for observed in [&exposed, &unstated] {
+            for kind in [
+                FailureKind::Connect,
+                FailureKind::ConnectConfig,
+                FailureKind::NotConfirmed(Stopped::Connect),
+                FailureKind::NotHeld(Stopped::Connect),
+            ] {
+                let body = text(kind, None, observed).1;
+                assert!(!body.contains("막혀 있습니다"), "{kind:?}: {body}");
+            }
+        }
         let stopped = Observed::Unreachable(Reach::Stopped);
         let (title, _) = text(FailureKind::Start, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");

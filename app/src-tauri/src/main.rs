@@ -446,14 +446,20 @@ impl Worker {
     }
 
     fn refused(&mut self, sent: Sent, refused: Refused, release: Release, pressed: &Pressed) {
+        let stopped = match (sent, release) {
+            (Sent::Connect, _) => Stopped::Connect,
+            (_, Release::Plain) => Stopped::Release,
+            (_, Release::Cancel) => Stopped::Cancel,
+            (_, Release::ThenConnect) => Stopped::ReleaseThenConnect,
+        };
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
-            (Refused::NotHeld(_), Sent::Connect) => FailureKind::NotHeld(Stopped::Connect),
-            (Refused::NotHeld(_), Sent::Disconnect) => FailureKind::NotHeld(match release {
-                Release::Plain => Stopped::Release,
-                Release::Cancel => Stopped::Cancel,
-                Release::ThenConnect => Stopped::ReleaseThenConnect,
-            }),
+            (Refused::NotHeld(_), Sent::Connect | Sent::Disconnect) => {
+                FailureKind::NotHeld(stopped)
+            }
+            (Refused::NotConfirmed(_), Sent::Connect | Sent::Disconnect) => {
+                FailureKind::NotConfirmed(stopped)
+            }
             // "해제 후 다시 연결"의 연결이 거부됐다. 해제는 끝났으니 "상태는 그대로"가 아니다. 버려진 다시 연결처럼 말한다(명세 15.12절).
             (Refused::Failed(_) | Refused::NoConfig(_) | Refused::Stale(_), Sent::Connect)
                 if self.reconnecting =>
@@ -520,6 +526,7 @@ impl Worker {
                 detail: match refused {
                     Refused::Failed(detail)
                     | Refused::NotHeld(detail)
+                    | Refused::NotConfirmed(detail)
                     | Refused::Disabled(detail)
                     | Refused::Stale(detail)
                     | Refused::NoConfig(detail) => detail,

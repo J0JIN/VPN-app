@@ -52,9 +52,11 @@ pub enum FailureKind {
     Busy,
     /// 서비스가 VPN을 안전하게 끌 수 없어 멈췄다(driver_not_held). 손 복구를 권하지 않는다.
     NotHeld(Stopped),
+    /// 서비스가 차단이 걸려 있는지 확인하지 못해 멈췄다(block_not_confirmed). 막혔다고 말할 수 없다.
+    NotConfirmed(Stopped),
 }
 
-/// driver_not_held로 멈춘 명령.
+/// driver_not_held나 block_not_confirmed로 멈춘 명령.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
     Release,
