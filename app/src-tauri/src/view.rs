@@ -1252,10 +1252,10 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                     format!("서비스에 닿지 못해 {verb} 명령을 보내지 못했습니다. {shown} {by_hand}"),
                 ),
                 (None, screen) => (format!("{verb}하지 못했습니다"), match screen {
-                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 계속 막혀 있습니다. 다시 해 보고, 되풀이되면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요. 되풀이되면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
                 // 막혔다고도 보호되지 않는다고도 하지 않는다. 다시 조회해 아는 것만 말한다(명세 15.15절).
-                Screen::Unconfigured(_, true) => "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
-                Screen::Unstated(_) => "지금 상태는 여전히 알 수 없습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::Unconfigured(_, true) => "차단은 걸려 있습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::Unstated(_) => "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
                 Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
                 Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
                 _ => "보호되지 않는 상태 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
@@ -2526,7 +2526,7 @@ mod tests {
         assert_eq!(view.actions, plain_view.actions);
         assert_eq!(view.todo, None);
         let failure = view.failure.unwrap();
-        assert!(failure.text.starts_with("인터넷은 계속 막혀 있습니다."));
+        assert_eq!(failure.text, "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요. 되풀이되면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         assert_eq!(
             failure.detail.unwrap(),
             "서비스가 알린 내용: 차단표 삭제 실패"
@@ -2718,7 +2718,7 @@ mod tests {
         );
         assert_eq!(
             text(FailureKind::Release, None, &unconfigured(true)).1,
-            "차단은 그대로 걸려 있습니다. 다시 해 보고, 인터넷이 막힌 채 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
+            "차단은 걸려 있습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
         );
         assert!(text(FailureKind::Release, None, &unconfigured(false))
             .1
@@ -2967,9 +2967,7 @@ mod tests {
             ..memory()
         };
         let notice = view(&unstated, &failed, NOW).failure.unwrap();
-        assert!(notice
-            .text
-            .starts_with("지금 상태는 여전히 알 수 없습니다."));
+        assert_eq!(notice.text, "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
 
         // 알림은 확인 불가와 같은 종류다. 10초 뒤 한 번, 닿지 않는 확인 불가를 오가도 다시 내지 않는다.
         let mut memory = self::memory();
