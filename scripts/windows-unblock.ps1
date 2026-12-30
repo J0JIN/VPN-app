@@ -105,7 +105,7 @@ if ($StateDir) {
     $path = Join-Path $StateDir 'state.json'
     if (Test-Path -LiteralPath $path) {
         try {
-            $file = [IO.File]::Open((Convert-Path -LiteralPath $path), 'Open', 'Write')
+            $file = [IO.File]::Open((Convert-Path -LiteralPath $path), 'Open', 'Write', 'ReadWrite, Delete')
             try { $mark = [Text.Encoding]::ASCII.GetBytes('RELEASED'); $file.Write($mark, 0, $mark.Length); $file.Flush($true) } finally { $file.Dispose() }
         } catch { "경고: 해제한 것을 상태 파일에 저장하지 못함($_). 곧바로 PC가 꺼지면 다시 켰을 때 막힌 것으로 보일 수 있음. 그때는 homevpn disconnect를 실행할 것" }
     }

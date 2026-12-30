@@ -958,12 +958,10 @@ mod tests {
         assert_eq!(stop_sending(&seoul_config(), "home", failing), Ok(()));
     }
 
-    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
-    #[test]
-    fn damaged_state_file_is_never_read_as_disconnected() {
+    fn state_fixture(name: &str) -> (Config, Saved) {
         let config = Config {
             private_key_file: PathBuf::new(),
-            state_dir: std::env::temp_dir().join(format!("homevpn-state-{}", std::process::id())),
+            state_dir: std::env::temp_dir().join(format!("homevpn-{name}-{}", std::process::id())),
             connect_timeout_seconds: 1,
             exits: Default::default(),
             homes: Default::default(),
@@ -977,6 +975,13 @@ mod tests {
             error: None,
             path: None,
         };
+        (config, saved)
+    }
+
+    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
+    #[test]
+    fn damaged_state_file_is_never_read_as_disconnected() {
+        let (config, saved) = state_fixture("state");
         let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
         let read = |bytes: &[u8]| {
             fs::write(state_path(&config), bytes).unwrap();
@@ -987,18 +992,6 @@ mod tests {
         }
         assert!(read(&vec![0; text.len()]).is_err());
         assert_eq!(read(&text), Ok(Some(saved)));
-        #[cfg(windows)]
-        {
-            for length in 1..RELEASED.len() {
-                let half = [&RELEASED.as_bytes()[..length], &text[length..]].concat();
-                assert!(read(&half).is_err(), "표시를 {length}바이트만 씀");
-            }
-            read(&text).unwrap();
-            mark_released(&state_path(&config)).unwrap();
-            assert_eq!(load_saved(&config), Ok(None));
-            let script = include_str!("../../scripts/windows-unblock.ps1");
-            assert!(script.contains(&format!("'{RELEASED}'")));
-        }
         fs::remove_dir_all(&config.state_dir).unwrap();
 
         let report = plan::unreadable("깨짐".into(), true);
@@ -1006,5 +999,31 @@ mod tests {
         assert!(report.killswitch_active);
         let report = plan::unreadable("깨짐".into(), false);
         assert!(report.error.unwrap().contains(plan::UNPROTECTED));
+    }
+
+    /// 표시는 파일을 비우지 않고 앞부분에만 쓴다. 다 쓰인 표시만 해제된 것이고, 쓰다 만 표시는 읽기 실패다.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_complete_mark_is_read_as_released() {
+        let (config, saved) = state_fixture("released");
+        let path = state_path(&config);
+        let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
+        for length in 1..RELEASED.len() {
+            let half = [&RELEASED.as_bytes()[..length], &text[length..]].concat();
+            fs::write(&path, half).unwrap();
+            assert!(load_saved(&config).is_err(), "표시를 {length}바이트만 씀");
+        }
+        fs::write(&path, &text).unwrap();
+        mark_released(&path).unwrap();
+        assert_eq!(load_saved(&config), Ok(None));
+        let rest = &text[RELEASED.len()..];
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [RELEASED.as_bytes(), rest].concat()
+        );
+        fs::remove_dir_all(&config.state_dir).unwrap();
+
+        let script = include_str!("../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&format!("'{RELEASED}'")));
     }
 }
