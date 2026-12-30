@@ -8,6 +8,7 @@ mod ip;
 mod rules;
 mod socket;
 mod tunnel;
+mod watch;
 mod wfp;
 
 pub use socket::{
@@ -23,7 +24,8 @@ use std::net::Ipv4Addr;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
@@ -71,7 +73,14 @@ struct Tunnel {
 }
 
 static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
+/// TUNNEL과 함께 잠글 때는 이것을 먼저 잠근다.
 static HOME_PERMITS: Mutex<Option<wfp::HomePermits>> = Mutex::new(None);
+/// 끝내기로 했으니 차단을 감시하지 말라는 표시. 다시 내리지 않는다.
+static WATCH_OFF: AtomicBool = AtomicBool::new(false);
+/// 차단만 다시 걸고 허용을 다 넣지 못했다는 표시. 두 잠금을 쥔 채 바꾼다.
+static PERMITS_OWED: AtomicBool = AtomicBool::new(false);
+/// 이 연결에서 차단의 감시와 되돌리기가 적은 줄 수.
+static WATCH_LINES: AtomicUsize = AtomicUsize::new(0);
 /// 소유권을 얻은 뒤 만든 이벤트. 이것도 네임스페이스도 닫지 않는다. 프로세스가 끝날 때 닫혀야 다음 명령이
 /// 상태 파일 쓰기까지 끝난 것으로 볼 수 있다.
 static DISCONNECT: OnceLock<OwnedHandle> = OnceLock::new();
@@ -239,7 +248,56 @@ pub fn write_private_durable(directory: &Path, path: &Path, text: &str) -> std::
 }
 
 pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
-    wfp::apply(&rules::killswitch_rules(exit.endpoint))
+    let rules = rules::killswitch_rules(exit.endpoint);
+    wfp::apply(&rules)?;
+    watch_killswitch(rules);
+    Ok(())
+}
+
+/// 이 프로세스가 건 차단을 끝내기 전까지 감시한다. 사라지면 rules로 다시 걸고, 있었던 허용을 다시 넣는다.
+fn watch_killswitch(rules: Vec<rules::Rule>) {
+    static STARTED: Once = Once::new();
+    let turn = move || {
+        watch::turn(
+            &WATCH_OFF,
+            &PERMITS_OWED,
+            wfp::present,
+            || (lock(&HOME_PERMITS), tunnel()),
+            |(permits, tunnel), step| match step {
+                watch::Step::Block => wfp::apply_quietly(&rules).map(drop),
+                watch::Step::TunnelPermit => renew_tunnel_permit(tunnel.as_ref()),
+                watch::Step::HomePermits => {
+                    permits.as_ref().map_or(Ok(()), |permits| permits.renew())
+                }
+            },
+            watch_note,
+        )
+    };
+    STARTED.call_once(|| {
+        let watching = std::thread::Builder::new()
+            .spawn(move || watch::run(&WATCH_OFF, watch::INTERVAL, turn, watch_note, crate::log));
+        if let Err(error) = watching {
+            crate::log(&format!(
+                "감시를 시작하지 못함({error}). 차단이 사라져도 스스로 다시 걸지 않음"
+            ));
+        }
+    });
+}
+
+fn watch_note(text: &str) {
+    watch::note(&WATCH_LINES, text, crate::log);
+}
+
+/// 터널을 내리기 전에 부른다. 되돌리는 중이면 그것은 끝까지 하고, 부르는 쪽이 터널의 잠금을 얻을 때 기다리게 된다.
+pub fn stop_watching() {
+    WATCH_OFF.store(true, Ordering::SeqCst);
+}
+
+/// 있었던 터널 허용만 다시 넣는다.
+fn renew_tunnel_permit(tunnel: Option<&Tunnel>) -> Result<(), String> {
+    tunnel
+        .and_then(|tunnel| tunnel.permit.as_ref())
+        .map_or(Ok(()), |permit| permit.renew())
 }
 
 /// 집 출구가 나갈 수 있는 곳을 destinations로 바꾼다. 처음 부를 때 차단표를 건다. 영구 차단표에는 바깥 허용을 두지 않으므로
@@ -247,19 +305,28 @@ pub fn apply_killswitch(exit: &Exit) -> Result<(), String> {
 pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String> {
     let mut permits = lock(&HOME_PERMITS);
     let current = permits.take();
-    // 터널이 떠 있으면(복구) 차단표를 다시 걸지 않는다. 다시 걸면 터널 허용까지 지워진다. 차단이 없는데 허용만 여는 일이 없게 확인한다.
-    if tunnel().is_some() {
-        if !killswitch_present() {
-            return Err("차단표를 확인하지 못함(다른 프로그램이 지웠거나 WFP가 잠김)".into());
-        }
-    } else if current.is_none() {
-        wfp::apply(&rules::base_rules())?;
+    let tunnel = tunnel();
+    // 이미 걸었으면(다음 단계, 복구) 차단이 사라졌을 때만 다시 건다. 차단이 없거나 확인하지 못했는데 허용만 여는 일이 없게 한다.
+    if tunnel.is_some() || current.is_some() {
+        let act = |step| match step {
+            watch::Step::Block => wfp::apply_quietly(&rules::base_rules()).map(drop),
+            watch::Step::TunnelPermit => renew_tunnel_permit(tunnel.as_ref()),
+            // 바로 아래에서 새 허용을 넣는다.
+            watch::Step::HomePermits => Ok(()),
+        };
+        // 감시가 되돌린 것과 기록에서 갈린다.
+        let note = |text: &str| watch_note(&format!("연결 단계에서 {text}"));
+        watch::repair(&PERMITS_OWED, wfp::present, act, note)?;
+    } else {
+        let rules = rules::base_rules();
+        wfp::apply(&rules)?;
+        watch_killswitch(rules);
     }
-    let current = match current {
+    let mut current = match current {
         Some(current) => current,
         None => wfp::HomePermits::open()?,
     };
-    current.replace(&rules::home_rules(destinations))?;
+    current.replace(rules::home_rules(destinations))?;
     *permits = Some(current);
     Ok(())
 }
@@ -290,6 +357,7 @@ pub fn when_blocked<T>(
             .err()
             .unwrap_or_else(|| "다시 걸었지만 확인되지 않음".into()));
     }
+    crate::log("차단이 없거나 확인하지 못해 다시 걸었음. 그 사이 보호되지 않았을 수 있음");
     // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
     if let Err(error) = restored {
         crate::log(&error);

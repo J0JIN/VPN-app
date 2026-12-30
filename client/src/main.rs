@@ -272,6 +272,8 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 /// 끝내 되지 않으면 돌아오지 않고, 해제는 시간이 지나 실패한다.
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
+    // 켜 두면 여기서 거둔 허용을 다시 열 수 있다.
+    net::stop_watching();
     // 지울 터널이 없으면 기다릴 까닭도 없다. 기다리면 차단을 걸 수 없는 PC에서 실패한 연결이 끝나지 않는다.
     if !net::has_tunnel() {
         return net::remove_tunnel();
@@ -552,7 +554,8 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
-    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다(터널 허용을 더할 때의 엔진은 세지 않음).
+    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다
+    // (터널 허용을 더할 때의 엔진과, 사라진 차단을 되돌리는 중이라 잠금을 기다리는 시간은 세지 않음).
     #[cfg(windows)]
     net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 15))?;
     #[cfg(windows)]
