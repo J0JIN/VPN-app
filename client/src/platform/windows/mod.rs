@@ -363,20 +363,10 @@ pub fn lower_tunnel() {
     }
 }
 
-/// 드라이버를 쥔 것을 확인할 때까지 기다린다. 어댑터가 남아 있어 쥐는 프로세스는 계속 다시 해 본다.
+/// 드라이버를 쥔 것을 확인했는지. 어댑터가 남아 있는 동안 쥐는 프로세스는 계속 다시 해 본다.
 /// 그 프로세스가 사라졌으면 해제하거나 다시 연결할 때 서비스가 새로 띄운다.
-pub fn wait_until_held() {
-    wait_for_hold(driver_holder);
-}
-
 pub fn driver_held() -> bool {
     driver_holder() == Ok(Some(true))
-}
-
-fn wait_for_hold(mut holder: impl FnMut() -> Result<Option<bool>, String>) {
-    while holder() != Ok(Some(true)) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 /// 마지막 어댑터가 사라져 드라이버(WireGuardNT 1.1)가 내려가는 순간 Windows가 멈출 수 있다. 쓰지 않는 어댑터 하나를
@@ -595,19 +585,6 @@ mod tests {
         }
         assert!(may_remove_now(&Ok(None), false));
         assert!(!may_remove_now(&Ok(None), true));
-    }
-
-    /// 기다리는 중에 쥐는 프로세스가 사라지거나 확인하지 못해도 지우러 가지 않는다.
-    #[test]
-    fn waits_until_the_hold_is_confirmed() {
-        let mut seen = vec![
-            Ok(Some(true)),
-            Err("확인 실패".into()),
-            Ok(None),
-            Ok(Some(false)),
-        ];
-        wait_for_hold(|| seen.pop().unwrap());
-        assert!(seen.is_empty());
     }
 
     fn release(held_at: u64, released_at: u64, alone: bool) -> Result<(), String> {
