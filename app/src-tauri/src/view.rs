@@ -616,14 +616,16 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     let release = buttons(&mut view).any(|action| action.label == RELEASE);
     let connect = buttons(&mut view).any(|action| action.act == "connect");
     let start = buttons(&mut view).any(|action| action.act == "start");
-    let below = Below {
-        release,
-        connect,
-        start,
+    let below = Below { release, connect };
+    // 답 없는 서비스 시작의 상자는 그 버튼이 있는 화면에서만 그린다. 응답 없음에서는 서비스가 실행 중일 수 있어
+    // 틀린 말이 된다. 기억은 남아 멈춤으로 돌아오면 다시 보인다.
+    let unanswered_start = |failure: &Failure| {
+        failure.kind == FailureKind::Start && failure.lost == Some(Lost::Unanswered)
     };
     let failure = memory
         .failure
         .as_ref()
+        .filter(|failure| start || !unanswered_start(failure))
         .map(|failure| failure_notice(failure, &screen, late(memory, now), below));
     view.key = screen_key(&screen);
     if !SHOW_FIREWALL_NOTES {
@@ -1257,8 +1259,6 @@ struct Below {
     release: bool,
     /// 연결이나 다시 연결.
     connect: bool,
-    /// 서비스 시작.
-    start: bool,
 }
 
 fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) -> Notice {
@@ -1436,16 +1436,10 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
             Vec::new(),
         ),
         FailureKind::Start => match failure.lost {
-            Some(Lost::Unanswered) if below.start => (
+            Some(Lost::Unanswered) => (
                 "서비스가 아직 시작되지 않았습니다".into(),
                 "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다.".to_string(),
                 vec![START_AGAIN, RESTART],
-            ),
-            // 서비스가 뜨는 중이거나 응답이 없는 화면에는 그 버튼이 없다. 없는 버튼을 누르라고 하지 않는다.
-            Some(Lost::Unanswered) => (
-                "서비스가 아직 시작되지 않았습니다".into(),
-                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 PC를 다시 시작하세요.".to_string(),
-                Vec::new(),
             ),
             _ => (
                 "서비스를 시작하지 못했습니다".into(),
@@ -2817,15 +2811,18 @@ mod tests {
                 .map(|action| action.label.to_string())
                 .collect();
             let shown = labels.iter().any(|label| label == RELEASE);
-            let failure = view.failure.take().unwrap();
+            // 답 없는 서비스 시작의 상자만 그 버튼이 없는 화면에서 그려지지 않는다.
+            let Some(failure) = view.failure.take() else {
+                assert!(
+                    kind == FailureKind::Start && lost == Some(Lost::Unanswered),
+                    "{row} {kind:?}"
+                );
+                assert!(!labels.iter().any(|label| label == "서비스 시작"), "{row}");
+                continue;
+            };
             let said = format!("{} {}", failure.text, failure.steps.join(" "));
             let note = format!("{row} {kind:?} {lost:?}: {said}");
-            // 서비스 시작의 상자는 서비스에 닿지 않는 화면에서만 뜬다.
-            if row.starts_with("확인 불가")
-                || !matches!(kind, FailureKind::Start | FailureKind::StartDisabled)
-            {
-                named(&said, &labels);
-            }
+            named(&said, &labels);
             // 끄려던 상자의 목록은 버튼이 있으면 반드시 그 이름으로 가리키고, 없으면 가리키지 않는다.
             let releasing = !failure.steps.is_empty()
                 && match kind {
@@ -3387,16 +3384,21 @@ mod tests {
                 "PC를 다시 시작하세요."
             ]
         );
-        for observed in [
-            Observed::Unreachable(Reach::Checking),
-            Observed::Unreachable(Reach::Hung),
-        ] {
+        // 그 버튼이 없는 화면에서는 이 상자를 그리지 않고 그 화면의 안내와 큰 아이콘을 그대로 둔다. 기억은 남는다.
+        let mut started = memory();
+        started.failure = Some(Failure {
+            kind: FailureKind::Start,
+            detail: String::new(),
+            lost: unanswered,
+        });
+        for reach in [Reach::Checking, Reach::Hung, Reach::NotInstalled] {
+            let observed = Observed::Unreachable(reach);
             assert_eq!(
-                text(FailureKind::Start, unanswered, &observed).1,
-                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 PC를 다시 시작하세요."
+                view(&observed, &started, NOW),
+                view(&observed, &memory(), NOW)
             );
-            assert!(steps(FailureKind::Start, unanswered, &observed).is_empty());
         }
+        assert!(view(&stopped, &started, NOW).failure.is_some());
         let (title, body) = text(FailureKind::Reconnect, None, &Observed::Off);
         assert_eq!(title, "다시 연결하지 못했습니다");
         assert!(body.contains("지금은 VPN 없이 나갑니다"));

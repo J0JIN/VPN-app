@@ -332,7 +332,8 @@ fn 실패한_서비스_시작은_해제의_기억을_지우지_않는다() {
 #[test]
 fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
     // 5회 지적 4. 본 것 없이 시작하는 중이라 화면은 "확인하는 중" 그대로다.
-    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다.
+    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다. "서비스 시작" 버튼이 없는 동안에는
+    // 그리지 않을 뿐이고, 멈춤으로 돌아오면 다시 보인다.
     for (next, kept) in [(RUNNING, true), (Svc::Starting, false)] {
         let mut flow = flow();
         stopped(&mut flow);
@@ -341,6 +342,10 @@ fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
         flow.poll(STOPPED);
         assert!(flow.failure().is_some());
         flow.poll(next);
+        assert_eq!(flow.failure(), None);
+        assert!(!flow.has("start"));
+        assert_eq!(flow.worker.memory.failure.is_some(), kept);
+        stopped(&mut flow);
         assert_eq!(flow.failure().is_some(), kept);
     }
 }
