@@ -202,7 +202,7 @@ function mainScreen(): HTMLElement[] {
       // 실패 상자가 뜬 동안에는 큰 아이콘을 접어 상자의 글이 가려지지 않게 한다. 띠에 같은 뜻의 아이콘이 있다.
       !view.failure && element('span', { class: 'badge' }, icon(view.icon, 26)),
       element('h1', { tabindex: '-1' }, view.title),
-      element('p', {}, ...spans(view.sub), details(view.sub_detail)),
+      element('p', {}, element('span', { class: 'sub' }, ...spans(view.sub)), details(view.sub_detail)),
     ),
     element(
       'div',
@@ -327,15 +327,22 @@ function render(): void {
   const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
   const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
-  const opened = [...app.querySelectorAll('details')].map(node => node.open);
+  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 종류로 기억한다.
+  const holder = (node: Element) => node.closest('.reason')?.className ?? '';
+  const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
   const open = sheet && view.sheets[sheet];
   const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();
   // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
   app.replaceChildren(element('div', { class: 'win' }, element('div', { class: 'screen', inert: !!open }, ...content), open ? sheetNode(open) : null));
   const scroller = app.querySelector('.page, .body');
-  if (scroller) scroller.scrollTop = scroll;
+  // 실패 상자가 뜬 화면이 넘치면 설명문을 접어 상자의 글이 가려지지 않게 한다. 제목과 띠가 상태를 말한다.
+  // 사용자가 펼친 "자세히" 때문에 접히지 않게, 펼침을 되살리기 전의 높이로 잰다.
+  const sub = app.querySelector<HTMLElement>('.sub');
+  if (view.failure && sub && scroller && scroller.scrollHeight > scroller.clientHeight) sub.hidden = true;
   // 펼쳐 둔 "자세히"가 다시 그릴 때마다 접히지 않게 한다.
-  app.querySelectorAll('details').forEach((node, index) => (node.open = opened[index] ?? false));
+  app.querySelectorAll('details').forEach(node => (node.open = opened.has(holder(node))));
+  // 높이가 정해진 뒤에 스크롤 위치를 되돌린다.
+  if (scroller) scroller.scrollTop = scroll;
   const dialog = app.querySelector<HTMLElement>('.sheet');
   const same = key && find(...key);
   const target = dialog

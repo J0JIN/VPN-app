@@ -137,6 +137,7 @@ pub struct Accepted {
 const ACCEPTED_BLOCKED_SECONDS: u64 = 2;
 /// 받아들여진 연결이 어찌 됐는지 이만큼 지나도 가르지 못하면 그만둔다. 서비스는 새 연결이 첫 상태를 쓰기까지
 /// 길어야 30초 동안 앞 연결의 상태를 가린다. 그보다 늦은 꺼짐이나 차단됨은 이 연결의 것이라고 말할 수 없다.
+/// 서비스의 30초에 조회 간격과 답이 오가는 시간의 여유 10초를 더했다.
 const ACCEPTED_WAIT_SECONDS: u64 = 40;
 
 impl Accepted {
@@ -214,11 +215,11 @@ impl Memory {
                 detail: String::new(),
                 lost: None,
             });
-            // 차단됨의 상자만 제 알림을 낸다. 그 밖의 막힌 화면은 그 화면의 알림이 말한다.
-            if kind == FailureKind::ConnectNotYet {
-                self.told.connect_not_yet = true;
-            } else {
-                self.told.connect_stopped = true;
+            // "아직 연결되지 않았습니다"의 알림은 차단됨 화면에서만 나간다. 출구를 모르는 차단됨으로 바뀐 때는
+            // 그 화면의 알림이 나가고, 막힌 꺼짐에서 설정을 못 읽는 막힌 꺼짐으로 돌아온 때는 알림이 없다.
+            match kind {
+                FailureKind::ConnectNotYet => self.told.connect_not_yet = true,
+                _ => self.told.connect_stopped = true,
             }
         }
         // 서비스가 답하지 않은 조회에서는 해제의 기억(busy, leaving)을 건드리지 않는다. 상태가 바뀐 것이 아니다.
@@ -332,8 +333,11 @@ impl Memory {
 
     /// 받아들여진 연결이 연결 중을 보이지 않고 어찌 됐는지 가른다. 가를 수 없는 조회는 다음으로 미룬다.
     fn accepted_ended(&mut self, next: &Observed, now: u64) -> Option<FailureKind> {
-        // 시작하는 중은 지나가는 중이다.
+        // 시작하는 중은 서비스가 이 연결을 아직 붙들고 있다는 답이다. 한도는 그 뒤부터 센다.
         if self.starting {
+            if let Some(accepted) = &mut self.accepted {
+                accepted.since = now;
+            }
             return None;
         }
         let mut accepted = self.accepted.take()?;

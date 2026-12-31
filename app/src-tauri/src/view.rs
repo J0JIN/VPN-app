@@ -582,16 +582,11 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
     let release = buttons(&mut view).any(|action| action.label == RELEASE);
     let connect = buttons(&mut view).any(|action| action.act == "connect");
-    let shown = Shown { release, connect };
+    let below = Below { release, connect };
     let failure = memory
         .failure
         .as_ref()
-        .map(|failure| failure_notice(failure, &screen, late(memory, now), shown));
-    if failure.is_some() {
-        // 실제 창에서 상자의 글이 가려지지 않게 설명문을 접는다(큰 아이콘은 화면 쪽이 접는다).
-        // 제목과 띠가 상태를 말한다(디자인 3.16).
-        view.sub.clear();
-    }
+        .map(|failure| failure_notice(failure, &screen, late(memory, now), below));
     view.key = screen_key(&screen);
     if !SHOW_FIREWALL_NOTES {
         view.firewall = None;
@@ -617,7 +612,7 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     view.exit_row = exit_row(&screen, exit.as_ref(), can_pick);
     let keeps_todo = matches!(
         screen,
-        Screen::Leaving | Screen::OffBlocked(Config::Missing | Config::Unreadable, _)
+        Screen::Leaving | Screen::OffBlocked(Config::Missing | Config::Unreadable, Vpn::Off)
     );
     if failure.is_some() && !keeps_todo {
         // 실패 상자가 뜬 동안 그 화면의 다른 안내는 접는다. 끝나지 않는 해제의 손 복구 안내와, 그 화면의
@@ -1206,29 +1201,26 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
     }
 }
 
-/// 상자가 뜨는 화면에 있는 버튼. 상자는 있는 버튼만 "아래"라고 가리킨다(디자인 3.14, 3.17).
+/// 상자가 뜨는 화면의 아래쪽에 있는 버튼. 상자는 있는 버튼만 "아래"라고 가리킨다(디자인 3.14, 3.17).
 #[derive(Clone, Copy, Default)]
-struct Shown {
+struct Below {
     /// RELEASE 버튼.
     release: bool,
     /// 연결이나 다시 연결.
     connect: bool,
 }
 
-fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons: Shown) -> Notice {
-    let release_shown = shown_buttons.release;
+fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) -> Notice {
     // 연결 버튼이 없는 막힌 화면에서는 푸는 길만 말한다.
-    let below = |with_connect: &str| {
-        if shown_buttons.connect {
-            with_connect.to_string()
-        } else {
-            "아래에서 차단을 풀 수 있습니다.".to_string()
-        }
+    let unblock = if below.connect {
+        "아래에서 다시 연결하거나 차단을 푸세요."
+    } else {
+        "아래에서 차단을 풀 수 있습니다."
     };
     let shown = "지금 상태는 이 화면에 보이는 대로입니다.";
     let after_restart = format!("PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"{RELEASE}\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
     let by_hand = format!("인터넷이 막힌 채 풀리지 않으면 {after_restart}");
-    let again = if release_shown {
+    let again = if below.release {
         format!("아래의 \"{RELEASE}\"로 다시 해 보")
     } else {
         "다시 해 보".into()
@@ -1236,12 +1228,12 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons:
     let (title, text) = match failure.kind {
         FailureKind::ConnectNotYet => (
             "아직 연결되지 않았습니다".into(),
-            format!("연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 {}", below("아래에서 다시 연결하거나 차단을 푸세요.")),
+            format!("연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 {unblock}"),
         ),
         FailureKind::ConnectStopped => (
             "연결되지 않았습니다".into(),
             if matches!(screen, Screen::OffBlocked(..)) {
-                format!("연결을 시작했지만 곧 멈췄습니다. 인터넷은 막혀 있습니다. {}", below("아래에서 다시 연결하거나 차단을 푸세요."))
+                format!("연결을 시작했지만 곧 멈췄습니다. 인터넷은 막혀 있습니다. {unblock}")
             } else {
                 "연결을 시작했지만 곧 멈췄습니다. 지금은 VPN 없이 나갑니다. 다시 연결해 보세요.".to_string()
             },
@@ -1276,7 +1268,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons:
                 Screen::NoConfig { .. } => "해제는 끝났지만 설정 파일을 읽지 못해 연결하지 못했습니다. 지금은 VPN 없이 나갑니다.",
                 // 거부된 연결은 보낸 것이다. "보내지 않았습니다"는 버려진 예약에만 쓴다.
                 _ if failure.kind == FailureKind::ReconnectRefused => "연결을 시작하지 못했습니다.",
-                Screen::OffBlocked(_, Vpn::Off) if !shown_buttons.connect => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 풀 수 있습니다.",
+                Screen::OffBlocked(_, Vpn::Off) if !below.connect => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 풀 수 있습니다.",
                 Screen::OffBlocked(_, Vpn::Off) => "VPN은 꺼졌지만 차단이 남아 있어 연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 연결하거나 차단을 푸세요.",
                 Screen::OffBlocked(_, Vpn::Unknown) => "연결을 보내지 않았습니다. 인터넷은 막혀 있습니다. 아래에서 차단을 푼 뒤 다시 연결하세요.",
                 Screen::Unknown(_) => "해제를 보낸 뒤 서비스가 응답하지 않아 연결을 보내지 못했습니다. 지금 보호되고 있는지 알 수 없습니다.",
@@ -1297,7 +1289,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons:
             match (failure.lost, screen) {
                 (Some(Lost::Unanswered), _) => (
                     format!("{verb} 명령의 답을 받지 못했습니다"),
-                    if release_shown {
+                    if below.release {
                         format!("{verb}되지 않았을 수 있습니다. 조금 뒤에도 그대로면 {again}세요. 그래도 풀리지 않으면 PC를 다시 시작한 뒤 같은 버튼을 누르고, 그래도 안 되면 사용 설명서의 손 복구 절차를 따르세요.")
                     } else {
                         format!("{verb}되지 않았을 수 있습니다. {shown} 조금 뒤에도 바뀌지 않으면 다시 {verb}하세요. {by_hand}")
@@ -1310,7 +1302,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons:
                 (None, screen) => (format!("{verb}하지 못했습니다"), match screen {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => {
                     // 버튼 이름을 되풀이하지 않는다(디자인 3.18).
-                    let end = if release_shown {
+                    let end = if below.release {
                         "PC를 다시 시작한 뒤 같은 버튼을 누르고, 그래도 안 되면 사용 설명서의 손 복구 절차를 따르세요."
                     } else {
                         after_restart.as_str()
@@ -1337,7 +1329,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, shown_buttons:
             };
             // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 그 화면의 해제 버튼을, 연결하려던 것이면 다시 연결을 가리킨다.
             let end = match stopped {
-                Stopped::Release | Stopped::Cancel if release_shown => format!("{again}고, 되지 않으면 PC를 다시 시작한 뒤 같은 버튼으로 푸세요."),
+                Stopped::Release | Stopped::Cancel if below.release => format!("{again}고, 되지 않으면 PC를 다시 시작한 뒤 같은 버튼으로 푸세요."),
                 Stopped::Release | Stopped::Cancel => format!("다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작한 뒤 인터넷이 막혀 있으면 \"{RELEASE}\"로 푸세요."),
                 Stopped::ReleaseThenConnect | Stopped::Connect => "다시 연결해 보고, 되지 않으면 PC를 다시 시작한 뒤 다시 연결하세요.".into(),
             };
@@ -1675,7 +1667,7 @@ fn failure_toast(
             failure,
             &Screen::raw(observed),
             late(memory, now),
-            Shown::default(),
+            Below::default(),
         )
         .title?,
         text: "HomeVPN을 열어 내용을 확인하세요.".into(),
@@ -2744,8 +2736,8 @@ mod tests {
         }
         assert!(pointed > 0 && plain > 0, "{pointed} {plain}");
 
-        // "아래에서 …"는 종류가 무엇이든 그 화면에 있는 버튼만 가리킨다. 받아들여진 연결의 두 상자는
-        // 막힌 화면에서만 뜬다(그 밖에서는 화면이 바뀌어 지워진다). 나머지 종류는 모든 화면에서 본다.
+        // "아래에서 …"는 종류가 무엇이든 그 화면에 있는 버튼만 가리킨다. 받아들여진 연결의 두 상자가
+        // "아래에서"라고 말하는 것은 막힌 화면에서뿐이라 거기서만 본다. 나머지 종류는 모든 화면에서 본다.
         kinds.extend([FailureKind::ConnectStopped, FailureKind::ConnectNotYet]);
         let mut both = 0;
         let mut release_only = 0;
@@ -2852,30 +2844,24 @@ mod tests {
                 kept += 1;
             } else if !matches!(screen, Screen::Leaving) {
                 assert_eq!(failed.todo, None, "{row}");
+                // 출구 카드의 머리글도 안내라 함께 접힌다.
+                assert!(
+                    failed.cards.is_none_or(|cards| cards.caption.is_none()),
+                    "{row}"
+                );
             }
         }
         assert!(kept > 0);
-    }
-
-    #[test]
-    fn 실패_상자가_뜬_동안_설명문을_접는다() {
-        // 실제 창에서 상자의 글이 가려졌다(디자인 3.16). 제목과 띠가 상태를 말한다. 큰 아이콘은 화면 쪽이 접고,
-        // 작은 띠의 아이콘은 남는다.
-        for row in matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim()) {
-            let (observed, mut memory) = input(row);
-            let plain = view(&observed, &memory, NOW);
+        // 설정이 없어도 출구를 모르는 차단됨은 다른 화면이다. "다시 확인"이 없고 안내도 다른 글이라 접는다.
+        for config in [Config::Missing, Config::Unreadable] {
+            let mut memory = memory();
             memory.failure = Some(Failure {
                 kind: FailureKind::Busy,
                 detail: String::new(),
                 lost: None,
             });
-            let failed = view(&observed, &memory, NOW);
-            assert!(failed.sub.is_empty(), "{row}");
-            assert_eq!(failed.icon, plain.icon, "{row}");
-            assert_eq!(failed.title, plain.title, "{row}");
-            assert_eq!(failed.band, plain.band, "{row}");
-            assert_eq!(failed.sub_detail, plain.sub_detail, "{row}");
-            assert_eq!(failed.hint, plain.hint, "{row}");
+            let lost = Observed::OffBlocked(config, Vpn::Unknown);
+            assert_eq!(view(&lost, &memory, NOW).todo, None, "{config:?}");
         }
     }
 

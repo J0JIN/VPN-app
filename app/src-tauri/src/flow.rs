@@ -1243,3 +1243,19 @@ fn 받아들여진_연결_뒤_연결_버튼이_없는_막힌_화면에서는_멈
         assert!(flow.toasts.iter().all(|toast| toast != NOT_YET));
     }
 }
+
+#[test]
+fn 시작하는_중이_길었던_연결이_꺼지면_멈췄다고_말한다() {
+    // 리뷰 2회차 지적 1. 시작하는 중은 서비스가 이 연결을 아직 붙들고 있다는 답이다. 그동안은 한도를 세지 않는다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Ok(()));
+    for _ in 0..45 {
+        flow.wait(1);
+        flow.poll(Svc::Starting);
+    }
+    assert_eq!(flow.failure(), None);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+}
