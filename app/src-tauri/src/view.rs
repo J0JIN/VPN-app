@@ -2977,7 +2977,7 @@ mod tests {
 
     #[test]
     fn 차단됨의_실패_상자는_자기_글이_없으면_차단의_이유를_자세히에_싣는다() {
-        // 리뷰 1회차 지적 1. 상자가 뜨면 화면의 안내가 접혀 서비스의 이유를 볼 길이 사라졌다.
+        // 상자가 뜨면 화면의 안내가 접혀 서비스의 이유를 볼 길이 사라졌다.
         let blocked = Observed::Active(active("home", ActiveState::Blocked));
         let mut memory = memory();
         // 화면의 안내에서는 그 화면의 글이라 머리말을 가르지 않는다.
