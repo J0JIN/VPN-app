@@ -631,11 +631,17 @@ fn 메인_화면이_보이지_않을_때_바빠서_거부된_연결은_해제하
 }
 
 // 먼저 다시 해 보라고 한다(쥐는 프로세스가 사라진 때의 다시 해제는 풀렸다). 손 복구는 권하지 않는다.
-// 끄려던 상자는 그 화면에 있는 버튼의 이름으로 가리킨다(디자인 3.14).
-const NOT_HELD_RELEASE_END: &str = "아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보고, 되지 않으면 PC를 다시 시작한 뒤 같은 버튼으로 푸세요.";
-const NOT_HELD_RELEASE_END_ELSEWHERE: &str = "다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작한 뒤 인터넷이 막혀 있으면 \"보호 없이 인터넷 쓰기…\"로 푸세요.";
-const NOT_HELD_CONNECT_END: &str =
-    "다시 연결해 보고, 되지 않으면 PC를 다시 시작한 뒤 다시 연결하세요.";
+// 지금 누르라는 버튼은 그 화면에 있을 때만 이름으로 가리킨다.
+const NOT_HELD_RELEASE_STEPS: [&str; 2] = [
+    "\"보호 없이 인터넷 쓰기…\"를 다시 누르세요.",
+    "PC를 다시 시작한 뒤 같은 버튼으로 푸세요.",
+];
+const NOT_HELD_RELEASE_STEPS_ELSEWHERE: [&str; 2] = [
+    "다시 해 보세요.",
+    "PC를 다시 시작하세요. 켜진 뒤 막혀 있으면 \"보호 없이 인터넷 쓰기…\"로 푸세요.",
+];
+const NOT_HELD_CONNECT_STEPS: [&str; 2] =
+    ["다시 연결하세요.", "PC를 다시 시작한 뒤 다시 연결하세요."];
 
 fn not_held() -> Refused {
     Refused::NotHeld("드라이버를 내릴 수 없음".into())
@@ -653,8 +659,9 @@ fn 안전하게_끌_수_없어_멈춘_해제는_다시_시작을_권한다() {
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {NOT_HELD_RELEASE_END}")
+        "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다. 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_HELD_RELEASE_STEPS);
     assert!(failure.detail.unwrap().ends_with("드라이버를 내릴 수 없음"));
     assert_eq!(failure.action, None);
     // 알림은 처음 차단됨이 된 것과 그 상자의 것, 둘이다. 한 번에 하나씩 나간다.
@@ -678,8 +685,9 @@ fn 안전하게_끌_수_없어_멈춘_취소는_보이는_상태를_가리킨다
     assert_eq!(failure.title.as_deref(), Some("취소하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다. 지금 상태는 이 화면에 보이는 대로입니다. {NOT_HELD_RELEASE_END_ELSEWHERE}")
+        "지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다. 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_HELD_RELEASE_STEPS_ELSEWHERE);
 }
 
 #[test]
@@ -693,8 +701,9 @@ fn 안전하게_끌_수_없어_멈춘_해제_후_다시_연결은_상자_하나�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 인터넷은 막혀 있습니다. {NOT_HELD_CONNECT_END}")
+        "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
     );
+    assert_eq!(failure.steps, NOT_HELD_CONNECT_STEPS);
     // 뒤에 꺼짐을 봐도 예약한 연결은 나가지 않고, 버려진 다시 연결의 상자도 뜨지 않는다.
     flow.poll(Svc::Off);
     assert!(!flow.worker.commanding);
@@ -719,17 +728,24 @@ fn 막힘에서_안전하게_정리할_수_없어_멈춘_다시_연결은_다시
     assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다. 인터넷은 막혀 있습니다. {NOT_HELD_CONNECT_END}")
+        "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."
     );
+    assert_eq!(failure.steps, NOT_HELD_CONNECT_STEPS);
     assert_eq!(
         flow.toasts.last().map(String::as_str),
         Some("연결을 시작하지 못했습니다")
     );
 }
 
-const NOT_CONFIRMED_CONNECT_END: &str = "잠시 뒤 다시 연결해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요.";
-const NOT_CONFIRMED_END: &str =
-    "잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있";
+// 다시 시작하면 열릴 수 있다는 경고는 다시 시작하라는 번호 안에 있다.
+const NOT_CONFIRMED_CONNECT_STEPS: [&str; 2] = [
+    "잠시 뒤 다시 연결하세요.",
+    "PC를 다시 시작하세요. 켜지면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요.",
+];
+const NOT_CONFIRMED_STEPS: [&str; 2] = [
+    "잠시 뒤 다시 해 보세요.",
+    "PC를 다시 시작하세요. 켜지면 인터넷이 VPN 없이 열릴 수 있습니다.",
+];
 
 fn not_confirmed() -> Refused {
     Refused::NotConfirmed("차단을 확인하지 못함".into())
@@ -749,8 +765,9 @@ fn 차단을_확인하지_못해_멈춘_해제는_막혔다고_말하지_않는�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
+        "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 잠시 뒤 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_STEPS);
     assert!(failure.detail.unwrap().ends_with("차단을 확인하지 못함"));
     assert_eq!(failure.action, None);
     // 그 사이 서비스가 차단을 다시 걸면 상자는 사라지고 차단됨 화면이 말한다.
@@ -769,8 +786,9 @@ fn 차단을_확인하지_못해_멈춘_해제_후_다시_연결은_상자_하�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_CONNECT_END}")
+        "차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_CONNECT_STEPS);
     // 그 사이 꺼져도 예약한 연결은 나가지 않는다.
     flow.poll(Svc::Off);
     flow.poll(Svc::Off);
@@ -795,8 +813,9 @@ fn 막힘에서_차단을_확인하지_못해_거부된_다시_연결은_곧_다
     assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_CONNECT_END}")
+        "차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 잠시 뒤 다시 연결해 보세요."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_CONNECT_STEPS);
 }
 
 #[test]
@@ -905,10 +924,8 @@ fn 실패로_답한_해제_뒤의_상자는_다시_조회한_상태로_말한다
             (failure.title.unwrap(), failure.text)
         })
     };
-    let blocked =
-        "인터넷은 막혀 있습니다. 잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요.";
-    let unstated =
-        "지금 상태는 알 수 없습니다. 잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요.";
+    let blocked = "잠시 뒤 다시 해 보세요.";
+    let unstated = "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요.";
     // 꺼졌고 차단도 없다: 해제는 됐다. 예약이 있었으면 버려진 연결을 말한다.
     assert_eq!(
         after(false, Svc::Off),
@@ -924,10 +941,10 @@ fn 실패로_답한_해제_뒤의_상자는_다시_조회한_상태로_말한다
     for reserved in [false, true] {
         let (title, text) = after(reserved, Svc::OffBlocked).unwrap();
         assert_eq!(title, "해제하지 못했습니다");
-        assert!(text.starts_with(blocked), "{text}");
+        assert_eq!(text, blocked);
         let (title, text) = after(reserved, Svc::Unstated).unwrap();
         assert_eq!(title, "해제하지 못했습니다");
-        assert!(text.starts_with(unstated), "{text}");
+        assert_eq!(text, unstated);
     }
     // 해제하는 중이면 그 화면이 말한다. 예약이 있었으면 버려진 연결만 말한다.
     assert_eq!(after(false, Svc::Pending), None);

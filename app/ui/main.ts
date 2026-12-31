@@ -3,7 +3,7 @@
 
 interface Span { text: string; bold: boolean }
 interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
-interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
+interface Notice { title: string | null; text: string; steps: string[]; detail: string | null; action: Action | null }
 interface Toggle { act: string; on: boolean; failed: string | null }
 interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null }
 interface Card { icon: string; name: string; description: string; action: Action }
@@ -39,7 +39,7 @@ interface View {
     sections: Section[];
   };
   settings: Section[];
-  labels: { settings: string; detail: string; back: string; more: string; waiting: string };
+  labels: { settings: string; detail: string; back: string; more: string; steps_lead: string; waiting: string };
 }
 
 declare global {
@@ -109,8 +109,22 @@ function spans(parts: Span[]): Node[] {
   return parts.map(part => (part.bold ? element('b', {}, part.text) : document.createTextNode(part.text)));
 }
 
-function details(text: string | null): Node | null {
-  return text === null ? null : element('details', {}, element('summary', {}, view.labels.more), text);
+// 따옴표로 가리키는 버튼 이름은 줄 끝에서 갈리지 않게 한다.
+function quoted(text: string): (Node | string)[] {
+  return text.split(/("[^"]+")/).map((part, index) => (index % 2 ? element('span', { class: 'nw' }, part) : part));
+}
+
+// 번호 목록이 있으면 그 아래에 서비스의 글을 한 문단으로 둔다.
+function details(text: string | null, steps: string[] = []): Node | null {
+  if (text === null && steps.length === 0) return null;
+  return element(
+    'details',
+    {},
+    element('summary', {}, view.labels.more),
+    steps.length > 0 && element('p', {}, view.labels.steps_lead),
+    steps.length > 0 && element('ol', {}, ...steps.map(step => element('li', {}, ...quoted(step)))),
+    steps.length > 0 && text !== null ? element('p', {}, text) : text,
+  );
 }
 
 function isBusy(action: Action): boolean {
@@ -137,11 +151,7 @@ function button(action: Action, extra = ''): HTMLElement {
 }
 
 function notice(kind: string, content: Notice, alert = false): HTMLElement {
-  // 실패 상자가 따옴표로 가리키는 버튼 이름은 줄 끝에서 갈리지 않게 한다.
-  const words = alert
-    ? content.text.split(/("[^"]+")/).map((part, index) => (index % 2 ? element('span', { class: 'nw' }, part) : part))
-    : [content.text];
-  const text = element('span', {}, ...words, details(content.detail));
+  const text = element('span', {}, ...(alert ? quoted(content.text) : [content.text]), details(content.detail, content.steps));
   const box = element(
     'div',
     { class: `reason ${kind}`, role: alert ? 'alert' : null },
@@ -202,7 +212,7 @@ function mainScreen(): HTMLElement[] {
       // 실패 상자가 뜬 동안에는 큰 아이콘을 접어 상자의 글이 가려지지 않게 한다. 띠에 같은 뜻의 아이콘이 있다.
       !view.failure && element('span', { class: 'badge' }, icon(view.icon, 26)),
       element('h1', { tabindex: '-1' }, view.title),
-      element('p', {}, element('span', { class: 'sub' }, ...spans(view.sub)), details(view.sub_detail)),
+      element('p', {}, ...spans(view.sub), details(view.sub_detail)),
     ),
     element(
       'div',
@@ -339,10 +349,6 @@ function render(): void {
   // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
   app.replaceChildren(element('div', { class: 'win' }, element('div', { class: 'screen', inert: !!open }, ...content), open ? sheetNode(open) : null));
   const scroller = app.querySelector('.page, .body');
-  // 실패 상자가 뜬 화면이 넘치면 설명문을 접어 상자의 글이 가려지지 않게 한다. 제목과 띠가 상태를 말한다.
-  // 사용자가 펼친 "자세히" 때문에 접히지 않게, 펼침을 되살리기 전의 높이로 잰다.
-  const sub = app.querySelector<HTMLElement>('.sub');
-  if (view.failure && sub && scroller && scroller.scrollHeight > scroller.clientHeight) sub.hidden = true;
   // 펼쳐 둔 "자세히"가 다시 그릴 때마다 접히지 않게 한다.
   app.querySelectorAll('details').forEach(node => (node.open = opened.has(holder(node))));
   // 높이가 정해진 뒤에 스크롤 위치를 되돌린다.
