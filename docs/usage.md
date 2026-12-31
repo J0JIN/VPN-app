@@ -416,6 +416,14 @@ nft delete table inet homevpn
    Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force | Get-Acl | Format-Table PSChildName, Owner
    ```
 
+   고치기 전에 폴더 안에 링크가 있는지 본다. 아래의 고치는 줄은 링크를 따라가 **HomeVPN 폴더 밖의 권한까지 바꾼다**. `다른 곳을 가리키는 링크`로 거부될 때도 이것으로 찾는다.
+
+   ```
+   Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force -Attributes ReparsePoint | Format-Table Mode, FullName
+   ```
+
+   나오면 링크만 지우고(폴더는 `cmd /c rmdir "<경로>"`, 파일은 `cmd /c del "<경로>"`. 가리키는 쪽은 남는다) 아무것도 나오지 않을 때 이어 간다.
+
    다른 소유자가 나오거나 `소유자가 S-1-5-21-…`로 거부되면 아래 첫 줄로 소유자를 바꾼다. 다른 계정이 나오거나 `…가 바꿀 수 있음`으로 거부되면(복사하지 않고 옮긴 파일에는 원래 권한이 남는다) 둘째 줄로 안에 든 것의 권한을 HomeVPN 폴더에서 다시 물려받게 한다. HomeVPN 폴더 자체의 권한은 바뀌지 않는다. **이 설명서대로 새로 만든 HomeVPN 폴더에만 쓴다.** 다른 폴더나 드라이브에 쓰면 그곳을 못 쓰게 될 수 있다.
 
    ```
@@ -436,7 +444,7 @@ cd C:\ProgramData\HomeVPN
 icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
 ```
 
-마지막 줄은 소유자를 Administrators로 바꾼다. 이 openssl이 만든 파일은 관리자 창에서도 소유자가 사용자 계정이 될 수 있고, 그러면 서비스가 거부한다.
+마지막 줄은 소유자를 Administrators로 바꾼다. 폴더 안에 링크가 있으면 그것부터 지운다(위 준비 4번). 이 openssl이 만든 파일은 관리자 창에서도 소유자가 사용자 계정이 될 수 있고, 그러면 서비스가 거부한다.
 
 `device.csr`과 지문, WireGuard 공개키를 관리자에게 주고 기기 인증서와 CA 인증서를 받아 같은 폴더에 복사한다(절차는 아래 "기기 승인"). `control.key`는 이 PC 밖으로 보내지 않는다. 설정의 `homes`에는 이 파일들의 Windows 경로를 적는다(JSON이라 `\\`로 쓴다).
 
