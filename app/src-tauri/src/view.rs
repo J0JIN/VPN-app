@@ -1709,12 +1709,13 @@ pub fn closed_toast() -> Toast {
     }
 }
 
-/// 답 없는 서비스 시작의 상자는 "서비스 시작" 버튼이 있는 멈춤 화면에서만 그리고 알린다. 다른 화면에서는 서비스가
+/// 서비스 시작이 실패한 상자는 "서비스 시작" 버튼이 있는 멈춤 화면에서만 그리고 알린다. 다른 화면에서는 서비스가
 /// 실행 중일 수 있어 틀린 말이 된다. 기억은 남아 멈춤으로 돌아오면 보인다.
 fn drawn(failure: &Failure, screen: &Screen) -> bool {
-    failure.kind != FailureKind::Start
-        || failure.lost != Some(Lost::Unanswered)
-        || matches!(screen, Screen::Unknown(Reach::Stopped))
+    !matches!(
+        failure.kind,
+        FailureKind::Start | FailureKind::StartDisabled
+    ) || matches!(screen, Screen::Unknown(Reach::Stopped))
 }
 
 /// 창이 앞에 없을 때 뜬 실패 상자를 한 번 알린다(명세 15.12절). 상자의 글은 화면을 가리키므로 제목만 옮긴다.
@@ -2825,10 +2826,10 @@ mod tests {
                 .map(|action| action.label.to_string())
                 .collect();
             let shown = labels.iter().any(|label| label == RELEASE);
-            // 답 없는 서비스 시작의 상자만 그 버튼이 없는 화면에서 그려지지 않는다.
+            // 서비스 시작이 실패한 상자만 그 버튼이 없는 화면에서 그려지지 않는다.
             let Some(failure) = view.failure.take() else {
                 assert!(
-                    kind == FailureKind::Start && lost == Some(Lost::Unanswered),
+                    matches!(kind, FailureKind::Start | FailureKind::StartDisabled),
                     "{row} {kind:?}"
                 );
                 assert!(!labels.iter().any(|label| label == "서비스 시작"), "{row}");
@@ -2953,7 +2954,10 @@ mod tests {
                     lost: None,
                 });
                 let mut view = view(&observed, &memory, NOW);
-                let failure = view.failure.clone().unwrap();
+                // 그려지지 않는 것이 서비스 시작의 상자뿐인 것은 위에서 봤다.
+                let Some(failure) = view.failure.clone() else {
+                    continue;
+                };
                 // 화면은 펼친 "자세히"를 상자의 제목으로 기억한다. 함께 서는 두 상자의 제목이 같으면 안 된다.
                 assert!(
                     view.todo
