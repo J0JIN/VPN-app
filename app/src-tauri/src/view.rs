@@ -615,17 +615,11 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
     let release = buttons(&mut view).any(|action| action.label == RELEASE);
     let connect = buttons(&mut view).any(|action| action.act == "connect");
-    let start = buttons(&mut view).any(|action| action.act == "start");
     let below = Below { release, connect };
-    // 답 없는 서비스 시작의 상자는 그 버튼이 있는 화면에서만 그린다. 응답 없음에서는 서비스가 실행 중일 수 있어
-    // 틀린 말이 된다. 기억은 남아 멈춤으로 돌아오면 다시 보인다.
-    let unanswered_start = |failure: &Failure| {
-        failure.kind == FailureKind::Start && failure.lost == Some(Lost::Unanswered)
-    };
     let failure = memory
         .failure
         .as_ref()
-        .filter(|failure| start || !unanswered_start(failure))
+        .filter(|failure| drawn(failure, &screen))
         .map(|failure| failure_notice(failure, &screen, late(memory, now), below));
     view.key = screen_key(&screen);
     if !SHOW_FIREWALL_NOTES {
@@ -1712,6 +1706,14 @@ pub fn closed_toast() -> Toast {
     }
 }
 
+/// 답 없는 서비스 시작의 상자는 "서비스 시작" 버튼이 있는 멈춤 화면에서만 그리고 알린다. 다른 화면에서는 서비스가
+/// 실행 중일 수 있어 틀린 말이 된다. 기억은 남아 멈춤으로 돌아오면 보인다.
+fn drawn(failure: &Failure, screen: &Screen) -> bool {
+    failure.kind != FailureKind::Start
+        || failure.lost != Some(Lost::Unanswered)
+        || matches!(screen, Screen::Unknown(Reach::Stopped))
+}
+
 /// 창이 앞에 없을 때 뜬 실패 상자를 한 번 알린다(명세 15.12절). 상자의 글은 화면을 가리키므로 제목만 옮긴다.
 fn failure_toast(
     observed: &Observed,
@@ -1719,6 +1721,15 @@ fn failure_toast(
     foreground: bool,
     now: u64,
 ) -> Option<Toast> {
+    // 그려지지 않는 동안에는 알릴 것을 남겨 둔다.
+    let screen = Screen::of(observed, memory);
+    if memory
+        .failure
+        .as_ref()
+        .is_some_and(|failure| !drawn(failure, &screen))
+    {
+        return None;
+    }
     if !std::mem::take(&mut memory.told.failure_untold) || foreground {
         return None;
     }

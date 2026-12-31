@@ -583,6 +583,38 @@ fn 받아들여진_연결이_말없이_꺼짐으로_돌아오면_알린다() {
 }
 
 #[test]
+fn 답_없는_서비스_시작의_알림은_상자가_보일_때_한_번_나간다() {
+    // 리뷰 5회차 지적 1. 상자를 그리지 않는 화면에서 "열어서 확인하세요"가 나갔고, 정작 상자가 보일 때는 알림이 없었다.
+    const TITLE: &str = "서비스가 아직 시작되지 않았습니다";
+    let told = |flow: &Flow| flow.toasts.iter().filter(|title| *title == TITLE).count();
+    let mut flow = flow();
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Err(Refused::Unknown));
+    // 시작을 받아들인 서비스는 뜨는 중이라 화면에 "서비스 시작" 버튼이 없다.
+    flow.poll(RUNNING);
+    assert_eq!(flow.failure(), None);
+    assert_eq!(told(&flow), 0);
+    stopped(&mut flow);
+    assert_eq!(flow.failure().as_deref(), Some(TITLE));
+    assert_eq!(told(&flow), 1);
+    flow.poll(RUNNING);
+    stopped(&mut flow);
+    assert_eq!(told(&flow), 1);
+
+    // 서비스가 답하면 알릴 것도 함께 지워진다.
+    let mut flow = self::flow();
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Err(Refused::Unknown));
+    flow.poll(RUNNING);
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.memory.told.failure_untold);
+    stopped(&mut flow);
+    assert_eq!(told(&flow), 0);
+}
+
+#[test]
 fn 창이_앞에_없을_때_뜬_실패_상자는_한_번_알린다() {
     // C2-R5(명세 15.12절). 흐름 시험의 알림은 창이 앞에 없는 때의 것이다.
     let mut flow = flow();
