@@ -82,7 +82,11 @@ fn load_config() -> Result<Config, String> {
 }
 
 fn state_path(config: &Config) -> PathBuf {
-    config.state_dir.join("state.json")
+    state_file_in(&config.state_dir)
+}
+
+fn state_file_in(state_dir: &Path) -> PathBuf {
+    state_dir.join("state.json")
 }
 
 /// 연결 프로세스가 state_dir에 쓰는 파일 전부. 연결하기 전에 검사하므로 쓰는 파일을 늘리면 여기에도 넣는다.
@@ -774,9 +778,13 @@ fn main() -> ExitCode {
             ["service", "uninstall"] => service::uninstall(),
             #[cfg(windows)]
             ["service", "run", sid] => service::run(sid),
-            // 서비스가 자식으로 부른다. 설정과 상태 파일을 쓰지 않고 연결과 차단만 푼다.
+            // 서비스가 자식으로 부른다. 설정을 읽지 않고 연결과 차단을 푼다. 상태 파일은 폴더를 받았을 때만 지운다.
             #[cfg(windows)]
-            ["service", "release"] => service::release_without_files(),
+            ["service", "release"] => service::release_without_config(None),
+            #[cfg(windows)]
+            ["service", "release", state_dir] => {
+                service::release_without_config(Some(Path::new(state_dir)))
+            }
             // 서비스가 띄운다. 직접 실행하면 그 창과 함께 끝나 드라이버가 내려갈 수 있어 사용법에 적지 않는다.
             #[cfg(windows)]
             ["hold-driver"] => net::hold_driver(),
@@ -993,7 +1001,7 @@ mod tests {
         assert_eq!(stop_sending(&seoul_config(), "home", failing), Ok(()));
     }
 
-    fn state_fixture(name: &str) -> (Config, Saved) {
+    pub fn state_fixture(name: &str) -> (Config, Saved) {
         let config = Config {
             private_key_file: PathBuf::new(),
             state_dir: std::env::temp_dir().join(format!("homevpn-{name}-{}", std::process::id())),

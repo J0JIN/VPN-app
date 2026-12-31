@@ -16,6 +16,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -50,6 +53,26 @@ pub struct Commands {
     unresponsive: Mutex<Option<requests::Unresponsive>>,
     /// 이 서비스가 마지막으로 띄운 연결 프로세스와 출구. 기록 파일을 쓰지 못했을 때도 살아 있는지 안다.
     connection: Mutex<Option<(String, Child)>>,
+    /// 그 연결을 띄우기 바로 앞의 상태 파일. 아직 그 파일이면 연결이 상태를 쓰지 않은 것이다. 읽지 못했으면 None.
+    before_start: Mutex<Option<StateFile>>,
+    /// 마지막으로 믿고 읽은 설정의 state_dir. 설정이 사라진 뒤 해제할 때 상태 파일을 지우는 데 쓴다.
+    state_dir: Mutex<Option<PathBuf>>,
+}
+
+/// 상태 파일의 볼륨과 파일 번호. 저장은 새 파일로 바꿔 넣는 것이라 글이 같아도 번호가 바뀐다. 파일이 없으면 None.
+type StateFile = Option<(u32, u64)>;
+
+fn state_file(config: &Config) -> std::io::Result<StateFile> {
+    let file = match File::open(crate::state_path(config)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        opened => opened?,
+    };
+    let mut found = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow);
+    Ok(Some((found.dwVolumeSerialNumber, index)))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,18 +171,27 @@ impl Commands {
 
     /// 조회하고, 아직 시작하지 못한 연결 프로세스가 있는지와 응답 없는 집 연결이 스스로 복구하기를 기다리는 중인지를 더한다.
     fn observe(&self) -> Report {
-        let config = load_config()?;
+        self.observe_with(&load_config()?, net::holder_missing, run_status)
+    }
+
+    fn observe_with(
+        &self,
+        config: &Config,
+        holder_missing: impl FnOnce() -> bool,
+        query: impl FnOnce() -> Report,
+    ) -> Report {
+        *lock(&self.state_dir) = Some(config.state_dir.clone());
         // 조회보다 먼저 본다. 나중에 보면 그 사이 끝난 연결을 시작하는 중으로, 막 소유권을 얻은 연결을 앞 연결의 상태로 알린다.
-        let holder_missing = net::holder_missing();
-        let (mut observed, mut status) = run_status()?;
-        if let Some(exit) = self.running_connection(&config) {
-            if requests::mark_starting(&mut observed, &exit, holder_missing) {
+        let unwritten = holder_missing() || self.state_file_unchanged(config);
+        let (mut observed, mut status) = query()?;
+        if let Some(exit) = self.running_connection(config) {
+            if requests::mark_starting(&mut observed, &exit, unwritten) {
                 status["state"] = json!(observed.state);
                 status["exit"] = json!(observed.exit);
                 status["error"] = Value::Null;
             }
         }
-        let unresponsive = observed.state == State::Blocked && recovers_by_itself(&config);
+        let unresponsive = observed.state == State::Blocked && recovers_by_itself(config);
         let waiting = requests::awaiting_recovery(
             &mut lock(&self.unresponsive),
             unresponsive,
@@ -168,6 +200,16 @@ impl Commands {
         observed.awaiting_recovery = waiting;
         status["awaiting_recovery"] = waiting.into();
         Ok((observed, status))
+    }
+
+    fn remember_state_file(&self, config: &Config) {
+        *lock(&self.before_start) = state_file(config).ok();
+    }
+
+    /// 확인하지 못하면 바뀐 것으로 본다.
+    fn state_file_unchanged(&self, config: &Config) -> bool {
+        let before = *lock(&self.before_start);
+        before.is_some_and(|before| state_file(config).is_ok_and(|now| now == before))
     }
 
     /// 서비스가 띄운 연결 프로세스가 살아 있으면 그 출구. 서비스가 다시 시작했으면 기록에서 찾는다.
@@ -241,7 +283,9 @@ impl Commands {
             )?;
         }
         // 위의 조회와 끝내기에 시간이 걸린다. 그 사이 폴더가 바뀌었을 수 있다.
-        let (mut child, recorded) = start(&load_config()?, exit)?;
+        let config = load_config()?;
+        self.remember_state_file(&config);
+        let (mut child, recorded) = start(&config, exit)?;
         let settled = match recorded {
             Ok(()) => self.wait_until_settled(&config, &mut child),
             Err(error) => Err(stop_unrecorded(
@@ -315,9 +359,10 @@ impl Commands {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다. 상태 파일은 건드리지 않고 남긴다.
+        // 설정이 없거나 깨지거나 믿을 수 없어도 막힌 사람이 풀 수 있어야 한다.
         let Ok(config) = load_config() else {
-            release().map_err(disconnect_failure)?;
+            let state_dir = lock(&self.state_dir).clone();
+            run(&release_arguments(state_dir.as_deref())).map_err(disconnect_failure)?;
             self.check_connection_ended()?;
             return Ok(json!({"seen_checked": seen_checked}));
         };
@@ -450,9 +495,14 @@ fn load_config() -> Result<Config, Failure> {
     crate::load_config().map_err(bad)
 }
 
-/// 설정과 상태 파일을 읽거나 쓰지 않고 연결과 차단만 푼다. 소유권은 프로세스가 끝나야 놓이므로 서비스 안에서 하지 않는다.
-fn release() -> Result<(), String> {
-    run(&["service", "release"])
+/// 설정을 읽지 않고 연결과 차단을 푼다. 소유권은 프로세스가 끝나야 놓이므로 서비스 안에서 하지 않는다.
+/// 상태 파일의 위치를 알면(state_dir) 함께 넘겨 지우게 한다. 두면 설정을 되돌렸을 때 보호되지 않는 것으로 보인다.
+fn release_arguments(state_dir: Option<&Path>) -> Vec<&str> {
+    let state_dir = state_dir.and_then(Path::to_str);
+    ["service", "release"]
+        .into_iter()
+        .chain(state_dir)
+        .collect()
 }
 
 fn run(arguments: &[&str]) -> Result<(), String> {
@@ -779,6 +829,7 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::Saved;
 
     #[test]
     fn reason_is_the_last_line_without_the_prefix() {
@@ -984,6 +1035,129 @@ mod tests {
         );
         observed.killswitch_active = true;
         assert_eq!(status_answer(&observed, status.clone())["status"], status);
+    }
+
+    /// 연결 프로세스 하나가 소유권을 쥐고 살아 있는 서비스. 조회는 상태 파일을 읽어 막힌 채로 답한다.
+    struct Running {
+        commands: Commands,
+        config: Config,
+        saved: Saved,
+    }
+
+    impl Running {
+        fn new(name: &str) -> Self {
+            let (config, saved) = crate::tests::state_fixture(name);
+            let commands = Commands::default();
+            *lock(&commands.connection) = Some(("home".into(), long_process()));
+            Running {
+                commands,
+                config,
+                saved,
+            }
+        }
+
+        fn store(&mut self, state: State) {
+            self.saved.state = state;
+            crate::store(&self.config, &self.saved).unwrap();
+        }
+
+        /// meanwhile은 상태를 읽은 뒤, 조회가 끝나기 전에 일어나는 일이다.
+        fn observe(&self, meanwhile: impl FnOnce()) -> (Observed, Value) {
+            let query = || {
+                let saved = crate::load_saved(&self.config).unwrap();
+                let status = serde_json::to_value(crate::plan::status(saved.as_ref(), None, true));
+                meanwhile();
+                let status = status.unwrap();
+                Ok((Observed::deserialize(&status).unwrap(), status))
+            };
+            let observe = self.commands.observe_with(&self.config, || false, query);
+            observe.unwrap()
+        }
+
+        fn state(&self) -> State {
+            self.observe(|| ()).0.state
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if let Some((_, child)) = lock(&self.commands.connection).as_mut() {
+                let _ = child.kill();
+            }
+            let _ = std::fs::remove_dir_all(&self.config.state_dir);
+        }
+    }
+
+    /// 새 연결이 소유권을 얻고 아직 상태를 쓰지 않은 사이에 읽히는 것은 앞 연결의 상태다.
+    #[test]
+    fn a_state_left_by_the_previous_connection_is_starting() {
+        for left in [State::Blocked, State::Connected, State::Connecting] {
+            let mut running = Running::new("left-state");
+            running.saved.error = Some("까닭".into());
+            running.store(left);
+            running.commands.remember_state_file(&running.config);
+            let (observed, status) = running.observe(|| ());
+            assert!(observed.starting, "{left:?}");
+            assert_eq!(status["state"], "CONNECTING");
+            assert_eq!(status["error"], Value::Null);
+            let seen = requests::check_disconnect(Some(&observed), State::Connecting);
+            assert_eq!(seen, Ok(true));
+        }
+        // 앞에 파일이 없던 것도 아직 쓰지 않은 것이다.
+        let running = Running::new("left-nothing");
+        running.commands.remember_state_file(&running.config);
+        assert!(running.observe(|| ()).0.starting);
+    }
+
+    /// 그 사이 조회가 없었고 글이 같아도 다시 저장했으면 이 연결이 쓴 것이다. 조회가 파일을 열어 두어도 저장된다.
+    #[test]
+    fn the_same_blocked_state_written_again_is_blocked() {
+        let mut running = Running::new("same-state");
+        running.store(State::Blocked);
+        let path = crate::state_path(&running.config);
+        let before = std::fs::read(&path).unwrap();
+        running.commands.remember_state_file(&running.config);
+        assert_eq!(running.state(), State::Connecting);
+        let open = File::open(&path).unwrap();
+        running.store(State::Blocked);
+        drop(open);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let (observed, _) = running.observe(|| ());
+        assert!(!observed.starting);
+        assert_eq!(observed.state, State::Blocked);
+    }
+
+    /// 상태를 읽은 뒤에 저장한 것을 보고 앞 연결의 상태를 이 연결의 것으로 답하지 않는다.
+    #[test]
+    fn a_state_written_during_the_query_is_not_mixed_with_the_old_one() {
+        let mut running = Running::new("during-query");
+        running.store(State::Blocked);
+        running.commands.remember_state_file(&running.config);
+        let store = || crate::store(&running.config, &running.saved).unwrap();
+        assert!(running.observe(store).0.starting);
+        assert_eq!(running.state(), State::Blocked);
+    }
+
+    #[test]
+    fn the_release_gets_the_last_trusted_state_dir() {
+        assert_eq!(release_arguments(None), ["service", "release"]);
+        let running = Running::new("remembered-dir");
+        assert!(lock(&running.commands.state_dir).is_none());
+        running.state();
+        let state_dir = lock(&running.commands.state_dir).clone().unwrap();
+        assert_eq!(
+            release_arguments(Some(&state_dir)),
+            ["service", "release", state_dir.to_str().unwrap()]
+        );
+        assert_eq!(state_dir, running.config.state_dir);
+    }
+
+    /// 서비스가 다시 시작해 앞 파일을 모르면 읽은 그대로 답한다.
+    #[test]
+    fn without_the_memory_the_state_is_reported_as_read() {
+        let mut running = Running::new("no-memory");
+        running.store(State::Blocked);
+        assert_eq!(running.state(), State::Blocked);
     }
 
     #[test]

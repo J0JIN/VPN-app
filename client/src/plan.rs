@@ -156,6 +156,10 @@ pub struct Status {
     pub relay_bytes: Option<u64>,
 }
 
+#[cfg(windows)]
+pub const UNPROTECTED: &str =
+    "차단표가 없어 트래픽이 보호되지 않음(다른 프로그램이 지웠거나 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
+#[cfg(not(windows))]
 pub const UNPROTECTED: &str =
     "차단표가 없어 트래픽이 보호되지 않음(Linux의 재부팅, 외부의 방화벽 초기화, 또는 차단표 적용 실패). homevpn disconnect 뒤 다시 연결할 것";
 
@@ -440,6 +444,7 @@ mod tests {
         let unprotected = status(Some(&saved), Some(&exit()), false);
         assert_eq!(unprotected.state, State::Connected);
         assert_eq!(unprotected.error.as_deref(), Some(UNPROTECTED));
+        assert_eq!(UNPROTECTED.contains("Linux"), cfg!(not(windows)));
     }
 
     #[test]
