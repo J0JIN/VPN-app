@@ -47,6 +47,9 @@ pub enum FailureKind {
     Untidy(bool),
     /// 받아들여진 연결이 연결 중도 보이지 않은 채 꺼짐으로 돌아왔다. 서비스의 문장은 없다.
     ConnectStopped,
+    /// 받아들여진 연결이 연결 중도 보이지 않은 채 차단됨에 머문다. 이 차단됨이 끝난 시도의 것인지
+    /// 앞 연결의 것인지 서비스의 답으로는 가르지 못한다(디자인 3.15).
+    ConnectNotYet,
     Start,
     /// 서비스가 "사용 안 함"으로 설정돼 시작되지 않았다.
     StartDisabled,
@@ -111,9 +114,24 @@ pub struct Told {
     pub reconnect_refused: bool,
     /// 받아들여진 연결이 말없이 꺼짐으로 돌아왔다. 한 번 알린다.
     pub connect_stopped: bool,
+    /// 받아들여진 연결이 연결 중을 보이지 않고 차단됨에 머문다. 한 번 알린다.
+    pub connect_not_yet: bool,
     /// 이 앱이 보낸 명령의 실패 상자가 떴고 아직 알리지 않았다.
     pub failure_untold: bool,
 }
+
+/// 받아들여진 연결의 답 뒤에 본 것.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Accepted {
+    /// 서비스에 닿지 않은 조회가 있었다. 그 사이 서비스가 다시 시작했으면 앞 연결의 차단됨이 그대로 온다.
+    unreached: bool,
+    /// 차단이 있고 복구를 기다리지 않는 차단됨을 처음 받은 때.
+    blocked_since: Option<u64>,
+}
+
+/// 받아들여진 연결 뒤의 차단됨을 이만큼 지난 조회에서 한 번 더 받아야 말한다.
+/// 서비스는 0.5초 안에 다시 물으면 앞의 답을 되풀이한다. 초 단위의 시계로 그보다 길게 잡는다.
+const ACCEPTED_BLOCKED_SECONDS: u64 = 2;
 
 #[derive(Debug, Default)]
 pub struct Memory {
@@ -127,9 +145,9 @@ pub struct Memory {
     /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
-    /// 이 앱이 보낸 연결을 서비스가 받아들였고, 그 뒤 꺼짐이 아닌 상태를 아직 보지 못했다.
+    /// 이 앱이 보낸 연결을 서비스가 받아들였고, 그 연결이 어찌 됐는지 가를 상태를 아직 보지 못했다.
     /// 다음에 보내는 명령(취소 포함)에 지운다.
-    pub accepted: bool,
+    pub accepted: Option<Accepted>,
     /// 이번 조회에 서비스가 답하지 않았다. 본 것 없이 연결을 시작하는 중이면 화면은 "확인하는 중"이어도 답한 것이다.
     /// observe가 넣는다.
     pub unanswered: bool,
@@ -175,18 +193,16 @@ impl Memory {
         if changed && !judging && !kept {
             self.failure = None;
         }
-        // 시작하는 중과 답하지 않은 조회는 지나가는 중이다. 그 밖에 처음 본 상태로 가른다.
-        if !self.starting
-            && !matches!(next, Observed::Unreachable(_))
-            && std::mem::take(&mut self.accepted)
-            && matches!(next, Observed::Off | Observed::OffBlocked(..))
-        {
+        if let Some(kind) = self.accepted_ended(next, now) {
             self.failure = Some(Failure {
-                kind: FailureKind::ConnectStopped,
+                kind,
                 detail: String::new(),
                 lost: None,
             });
-            self.told.connect_stopped = true;
+            match kind {
+                FailureKind::ConnectStopped => self.told.connect_stopped = true,
+                _ => self.told.connect_not_yet = true,
+            }
         }
         // 서비스가 답하지 않은 조회에서는 해제의 기억(busy, leaving)을 건드리지 않는다. 상태가 바뀐 것이 아니다.
         let unreachable = self.unanswered;
@@ -295,6 +311,39 @@ impl Memory {
                 self.firewall_note &= matches!(next, Observed::Unreachable(_));
             }
         }
+    }
+
+    /// 받아들여진 연결이 연결 중을 보이지 않고 어찌 됐는지 가른다. 가를 수 없는 조회는 다음으로 미룬다.
+    fn accepted_ended(&mut self, next: &Observed, now: u64) -> Option<FailureKind> {
+        // 시작하는 중은 지나가는 중이다.
+        if self.starting {
+            return None;
+        }
+        let mut accepted = self.accepted.take()?;
+        match next {
+            Observed::Unreachable(_) => accepted.unreached = true,
+            Observed::Unstated(_) => accepted.blocked_since = None,
+            Observed::Off | Observed::OffBlocked(..) => return Some(FailureKind::ConnectStopped),
+            Observed::Active(active)
+                if active.state == ActiveState::Blocked
+                    && active.killswitch_active
+                    && !accepted.unreached =>
+            {
+                match accepted.blocked_since {
+                    // 서비스가 스스로 복구를 기다린다. 시도는 끝나지 않았다.
+                    _ if active.awaiting_recovery => accepted.blocked_since = None,
+                    Some(since) if now >= since + ACCEPTED_BLOCKED_SECONDS => {
+                        return Some(FailureKind::ConnectNotYet)
+                    }
+                    Some(_) => {}
+                    None => accepted.blocked_since = Some(now),
+                }
+            }
+            // 연결 중을 봤거나 차단이 없다. 그 뒤는 그 화면이 말한다.
+            _ => return None,
+        }
+        self.accepted = Some(accepted);
+        None
     }
 
     /// 연결이나 서비스 시작을 보내기 직전에 부른다. 화면은 그대로 두고 누른 버튼만 진행으로 보인다.

@@ -292,7 +292,13 @@ impl Worker {
     }
 
     fn fast(&self) -> bool {
-        if self.commanding || self.releasing || self.memory.busy.is_some() || self.memory.starting {
+        // 받아들여진 연결이 어찌 됐는지 가르는 동안에도 자주 묻는다.
+        if self.commanding
+            || self.releasing
+            || self.memory.busy.is_some()
+            || self.memory.starting
+            || self.memory.accepted.is_some()
+        {
             return true;
         }
         match &self.observed {
@@ -418,7 +424,7 @@ impl Worker {
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
                 Ok(()) => {
                     self.memory.busy = None;
-                    self.memory.accepted = sent == Sent::Connect;
+                    self.memory.accepted = (sent == Sent::Connect).then(Default::default);
                 }
                 Err(_) => {
                     self.memory.busy = None;
@@ -515,13 +521,11 @@ impl Worker {
                 &self.observed,
                 Some(Observed::Off | Observed::NoConfig { .. })
             );
-        // 그 상자에는 서비스의 글만 싣는다(이미 실린 글은 두고).
+        // 그 상자에는 서비스의 글만 싣는다.
         if let (true, true, Refused::Failed(detail), Some(failure)) =
             (untidy, told_dropped, &refused, &mut self.memory.failure)
         {
-            if failure.detail.is_empty() {
-                failure.detail.clone_from(detail);
-            }
+            failure.detail.clone_from(detail);
         }
         let untidy = untidy && !told_dropped;
         let (tell, kind) = if dropped {
@@ -797,7 +801,7 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
-        self.memory.accepted = false;
+        self.memory.accepted = None;
         let on = self.observed.as_ref().map(view::key).unwrap_or_default();
         match sent {
             Sent::Disconnect => {

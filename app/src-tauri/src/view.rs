@@ -88,7 +88,10 @@ const START_CANCEL_AFTER_SECONDS: u64 = 10;
 const LEAVING_LONG_AFTER_SECONDS: u64 = 10;
 /// 손 복구를 가리키는 끝 문장. 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고
 /// 이 문장이 쓰이는 화면은 그 상태인지 모른다. 다시 시작한 뒤 앱의 해제를 먼저 권한다.
-const BY_HAND_AFTER_RESTART: &str = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+/// 다시 시작한 뒤 막혀 있는 화면의 해제 버튼은 늘 RELEASE다. 그 이름으로 가리킨다(디자인 3.14).
+const BY_HAND_AFTER_RESTART: &str = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+/// 막힌 화면의 해제 버튼. 실패 상자가 이 이름으로 버튼을 가리킨다.
+const RELEASE: &str = "보호 없이 인터넷 쓰기…";
 const START_CANCEL_HINT: &str =
     "서비스가 연결 시작을 마친 뒤에 취소됩니다. 길면 1분 반쯤 걸립니다.";
 
@@ -574,12 +577,12 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
             )
         });
     let exit = exit_name.map(|name| known_words(memory, name));
+    let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
+    let release_shown = buttons(&mut view).any(|action| action.label == RELEASE);
     let failure = memory
         .failure
         .as_ref()
-        .map(|failure| failure_notice(failure, &screen, late(memory, now)));
-
-    let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
+        .map(|failure| failure_notice(failure, &screen, late(memory, now), release_shown));
     view.key = screen_key(&screen);
     if !SHOW_FIREWALL_NOTES {
         view.firewall = None;
@@ -679,7 +682,7 @@ fn main(
         && memory
             .starting_since
             .is_some_and(|since| now.saturating_sub(since) >= START_CANCEL_AFTER_SECONDS);
-    let release = action("보호 없이 인터넷 쓰기…", "askRelease", "txt");
+    let release = action(RELEASE, "askRelease", "txt");
     match screen {
         Screen::NoConfig(unreadable) => View {
             tone: "off",
@@ -717,7 +720,7 @@ fn main(
                 text: "지금은 바로 연결할 수 없습니다. 다시 보호하려면 먼저 차단을 푼 뒤 출구를 골라 연결하세요. 차단을 푼 때부터 새 연결이 확인될 때까지는 VPN 없이 지금 회선으로 나갑니다.".into(),
                 ..Notice::default()
             }),
-            actions: vec![action("보호 없이 인터넷 쓰기…", "askRelease", "")],
+            actions: vec![action(RELEASE, "askRelease", "")],
             ..View::default()
         },
         Screen::Off | Screen::OffBlocked(..) => {
@@ -1189,10 +1192,21 @@ fn exit_row(screen: &Screen, exit: Option<&Words>, can_pick: bool) -> Option<Exi
     }
 }
 
-fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
+/// `release_shown`: 상자가 뜨는 화면에 RELEASE 버튼이 있다. 있을 때만 "아래의" 그 버튼을 가리킨다(디자인 3.14).
+fn failure_notice(failure: &Failure, screen: &Screen, late: bool, release_shown: bool) -> Notice {
     let shown = "지금 상태는 이 화면에 보이는 대로입니다.";
-    let by_hand = "인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+    let after_restart = format!("PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"{RELEASE}\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+    let by_hand = format!("인터넷이 막힌 채 풀리지 않으면 {after_restart}");
+    let again = if release_shown {
+        format!("아래의 \"{RELEASE}\"로 다시 해 보")
+    } else {
+        "다시 해 보".into()
+    };
     let (title, text) = match failure.kind {
+        FailureKind::ConnectNotYet => (
+            "아직 연결되지 않았습니다".into(),
+            "연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 아래에서 다시 연결하거나 차단을 푸세요.".to_string(),
+        ),
         FailureKind::ConnectStopped => (
             "연결되지 않았습니다".into(),
             if matches!(screen, Screen::OffBlocked(..)) {
@@ -1252,22 +1266,26 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
             match (failure.lost, screen) {
                 (Some(Lost::Unanswered), _) => (
                     format!("{verb} 명령의 답을 받지 못했습니다"),
-                    format!("{verb}되지 않았을 수 있습니다. {shown} 조금 뒤에도 바뀌지 않으면 다시 {verb}하세요. {by_hand}"),
+                    if release_shown {
+                        format!("{verb}되지 않았을 수 있습니다. {shown} 조금 뒤에도 바뀌지 않으면 {again}세요. {by_hand}")
+                    } else {
+                        format!("{verb}되지 않았을 수 있습니다. {shown} 조금 뒤에도 바뀌지 않으면 다시 {verb}하세요. {by_hand}")
+                    },
                 ),
                 (Some(Lost::Unsent), _) => (
                     format!("{verb}하지 못했습니다"),
                     format!("서비스에 닿지 못해 {verb} 명령을 보내지 못했습니다. {shown} {by_hand}"),
                 ),
                 (None, screen) => (format!("{verb}하지 못했습니다"), match screen {
-                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요. 되풀이되면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
+                Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => format!("인터넷은 막혀 있습니다. 잠시 뒤 {again}세요. 되풀이되면 {after_restart}"),
                 // 막혔다고도 보호되지 않는다고도 하지 않는다. 다시 조회해 아는 것만 말한다(명세 15.15절).
-                Screen::Unconfigured(_, true) => "차단은 걸려 있습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
-                Screen::Unstated(_) => "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.",
-                Screen::On(_) => "연결은 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
-                Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.",
-                _ => "보호되지 않는 상태 그대로입니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.",
-            }
-            .to_string()),
+                Screen::Unconfigured(_, true) => format!("차단은 걸려 있습니다. 잠시 뒤 {again}세요. {by_hand}"),
+                Screen::Unstated(_) => format!("지금 상태는 알 수 없습니다. 잠시 뒤 {again}세요. {by_hand}"),
+                // "그대로"라고 하지 않는다. 누른 뒤에 바뀐 상태일 수 있다(디자인 3.15).
+                Screen::On(_) => "지금은 연결돼 있습니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요.".into(),
+                Screen::Connecting(_) => "연결을 계속 시도하고 있습니다. 다시 해 보세요.".into(),
+                _ => format!("{shown} 다시 해 보고, 되풀이되면 PC를 다시 시작하세요."),
+            }),
             }
         }
         // 손 복구를 권하지 않는다(다시 시작 전에는 안전하지 않다). 가운데 문장은 다시 조회한 상태로 고른다.
@@ -1278,16 +1296,17 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                 Stopped::ReleaseThenConnect => ("해제하지 못했습니다", "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."),
                 Stopped::Connect => ("연결을 시작하지 못했습니다", "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."),
             };
-            // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 해제를, 연결하려던 것이면 다시 연결을 가리킨다.
+            // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 그 화면의 해제 버튼을, 연결하려던 것이면 다시 연결을 가리킨다.
             let end = match stopped {
-                Stopped::Release | Stopped::Cancel => "해제하세요.",
-                Stopped::ReleaseThenConnect | Stopped::Connect => "다시 연결하세요.",
+                Stopped::Release | Stopped::Cancel if release_shown => format!("{again}고, 되지 않으면 PC를 다시 시작한 뒤 같은 버튼으로 푸세요."),
+                Stopped::Release | Stopped::Cancel => format!("다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작한 뒤 인터넷이 막혀 있으면 \"{RELEASE}\"로 푸세요."),
+                Stopped::ReleaseThenConnect | Stopped::Connect => "다시 연결해 보고, 되지 않으면 PC를 다시 시작한 뒤 다시 연결하세요.".into(),
             };
             let now = match screen {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다.",
                 _ => shown,
             };
-            (title.into(), format!("{first} {now} 다시 해 보고, 되지 않으면 PC를 다시 시작한 뒤 {end}"))
+            (title.into(), format!("{first} {now} {end}"))
         }
         // 막혔다는 말은 다시 조회한 화면이 막힘일 때만 한다. 이 종류라는 것만으로는 하지 않는다.
         // 다시 시작하면 터널이 사라져 인터넷이 열릴 수 있어 그것을 함께 말한다. 손 복구는 권하지 않는다.
@@ -1304,12 +1323,11 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool) -> Notice {
                 Screen::Recovering(_) | Screen::Rechecking(_) | Screen::Blocked(_) | Screen::OffBlocked(..) => "인터넷은 막혀 있습니다.",
                 _ => shown,
             };
-            let end = if stopped == Stopped::Connect {
-                "다시 시작하면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요."
-            } else {
-                "다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다."
+            let end = match stopped {
+                Stopped::Release | Stopped::Cancel => format!("잠시 뒤 {again}고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다."),
+                Stopped::ReleaseThenConnect | Stopped::Connect => "잠시 뒤 다시 연결해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요.".into(),
             };
-            (title.into(), format!("{first} {now} 잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. {end}"))
+            (title.into(), format!("{first} {now} {end}"))
         }
         FailureKind::Busy => (
             "지금은 할 수 없습니다".into(),
@@ -1552,7 +1570,7 @@ fn tray(
         screen,
         Screen::OffBlocked(..) | Screen::Unconfigured(_, true) | Screen::Unstated(_)
     ) {
-        items.push(action("보호 없이 인터넷 쓰기…", "askRelease", ""));
+        items.push(action(RELEASE, "askRelease", ""));
     }
 
     let kept = match screen {
@@ -1604,7 +1622,8 @@ fn failure_toast(
     }
     Some(Toast {
         kind: "failed",
-        title: failure_notice(failure, &Screen::raw(observed), late(memory, now)).title?,
+        // 제목은 화면의 버튼에 따라 달라지지 않는다.
+        title: failure_notice(failure, &Screen::raw(observed), late(memory, now), false).title?,
         text: "HomeVPN을 열어 내용을 확인하세요.".into(),
     })
 }
@@ -1637,7 +1656,7 @@ pub fn toast(
         "unknown" => {
             told.unresolved.get_or_insert(Unresolved::UnknownOnly);
         }
-        "recovering" | "blocked" | "unprotected" | "late" => {
+        "recovering" | "blocked" | "unprotected" | "late" | "notyet" => {
             told.unresolved = Some(Unresolved::Other);
         }
         _ => {}
@@ -1673,6 +1692,13 @@ fn pick_toast(observed: &Observed, memory: &mut Memory, now: u64) -> Option<Toas
             text,
         })
     };
+    if std::mem::take(&mut memory.told.connect_not_yet) && matches!(screen, Screen::Blocked(_)) {
+        return made(
+            "notyet",
+            "아직 연결되지 않았습니다",
+            "연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 다시 연결하거나 해제해야 풀립니다.".into(),
+        );
+    }
     if std::mem::take(&mut memory.told.connect_stopped) {
         match screen {
             Screen::Off => {
@@ -2560,7 +2586,7 @@ mod tests {
         assert_eq!(view.actions, plain_view.actions);
         assert_eq!(view.todo, None);
         let failure = view.failure.unwrap();
-        assert_eq!(failure.text, "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요. 되풀이되면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(failure.text, "인터넷은 막혀 있습니다. 잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요. 되풀이되면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         assert_eq!(
             failure.detail.unwrap(),
             "서비스가 알린 내용: 차단표 삭제 실패"
@@ -2602,9 +2628,101 @@ mod tests {
     }
 
     #[test]
+    fn 실패_상자가_아래의_버튼을_가리키면_그_화면에_그_버튼이_있다() {
+        // 3회 시험 3-10: 상자가 "해제하세요"라고 했는데 그 화면에는 그 이름의 버튼이 없었다.
+        let lost = [None, Some(Lost::Unanswered), Some(Lost::Unsent)];
+        let stopped = [
+            Stopped::Release,
+            Stopped::Cancel,
+            Stopped::ReleaseThenConnect,
+            Stopped::Connect,
+        ];
+        // 꺼짐에서만 뜨는 "정리를 마치지 못했습니다"는 뺀다. 그 상자의 "한 번 더 해제하세요"는 그대로다(디자인 3.15).
+        let mut kinds = vec![
+            FailureKind::Connect,
+            FailureKind::ConnectConfig,
+            FailureKind::ConnectNoExit,
+            FailureKind::Reconnect,
+            FailureKind::ReconnectRefused,
+            FailureKind::Release,
+            FailureKind::Cancel,
+            FailureKind::Start,
+            FailureKind::StartDisabled,
+            FailureKind::Busy,
+        ];
+        kinds.extend(stopped.map(FailureKind::NotHeld));
+        kinds.extend(stopped.map(FailureKind::NotConfirmed));
+        let mut pointed = 0;
+        let mut plain = 0;
+        let rows = matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim());
+        for (row, &kind, lost) in rows.flat_map(|row| {
+            let kinds = kinds.iter();
+            kinds.flat_map(move |kind| lost.map(move |lost| (row, kind, lost)))
+        }) {
+            let (observed, mut memory) = input(row);
+            memory.failure = Some(Failure {
+                kind,
+                detail: String::new(),
+                lost,
+            });
+            let mut view = view(&observed, &memory, NOW);
+            let shown = buttons(&mut view).any(|action| action.label == RELEASE);
+            let text = view.failure.unwrap().text;
+            // 끄려던 상자는 버튼이 있으면 반드시 그 이름으로 가리키고, 없으면 "아래의"라고 하지 않는다.
+            let releasing = matches!(
+                kind,
+                FailureKind::NotHeld(Stopped::Release | Stopped::Cancel)
+                    | FailureKind::NotConfirmed(Stopped::Release | Stopped::Cancel)
+            );
+            let points = text.contains(&format!("아래의 \"{RELEASE}\"로"));
+            assert_eq!(
+                points,
+                shown && (releasing || points),
+                "{row} {kind:?}: {text}"
+            );
+            assert!(
+                !text.contains("해제하세요") || !shown,
+                "{row} {kind:?}: {text}"
+            );
+            assert!(!text.contains("해제를 누르"), "{row} {kind:?}: {text}");
+            pointed += usize::from(points);
+            plain += usize::from(releasing && !points);
+        }
+        assert!(pointed > 0 && plain > 0, "{pointed} {plain}");
+
+        // 받아들여진 연결의 두 상자는 뜨는 화면이 정해져 있다. "아래에서 … 차단을 푸세요"의 두 버튼이 거기 있다.
+        for (row, kind) in [
+            ("차단됨(집)", FailureKind::ConnectNotYet),
+            (
+                "꺼짐인데 막혀 있음(DISCONNECTED + killswitch_active true)",
+                FailureKind::ConnectStopped,
+            ),
+        ] {
+            let (observed, mut memory) = input(row);
+            memory.failure = Some(Failure {
+                kind,
+                detail: String::new(),
+                lost: None,
+            });
+            let mut view = view(&observed, &memory, NOW);
+            assert!(view
+                .failure
+                .clone()
+                .unwrap()
+                .text
+                .contains("아래에서 다시 연결하거나 차단을 푸세요."));
+            let acts: Vec<_> = buttons(&mut view).map(|action| action.act).collect();
+            assert!(
+                acts.contains(&"connect") && acts.contains(&"askRelease"),
+                "{row} {acts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn 손_복구는_다시_시작하고_앱에서_해제해_본_뒤에_권한다() {
         // 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고, 이 화면들은 그 상태인지 모른다.
-        let after_restart = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
+        let after_restart = "다시 시작한 뒤에도 인터넷이 막혀 있으면 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.";
         let todo = |observed: &Observed, memory: &Memory, now| {
             view(observed, memory, now).todo.unwrap().text
         };
@@ -2739,10 +2857,10 @@ mod tests {
             .contains("어느 출구"));
         let (title, body) = text(FailureKind::Cancel, unsent, &blocked);
         assert_eq!(title, "취소하지 못했습니다");
-        assert_eq!(body, "서비스에 닿지 못해 취소 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(body, "서비스에 닿지 못해 취소 명령을 보내지 못했습니다. 지금 상태는 이 화면에 보이는 대로입니다. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         let (title, body) = text(FailureKind::Release, unanswered, &blocked);
         assert_eq!(title, "해제 명령의 답을 받지 못했습니다");
-        assert_eq!(body, "해제되지 않았을 수 있습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 다시 해제하세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(body, "해제되지 않았을 수 있습니다. 지금 상태는 이 화면에 보이는 대로입니다. 조금 뒤에도 바뀌지 않으면 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
         assert_eq!(
             text(FailureKind::Cancel, unanswered, &blocked).0,
             "취소 명령의 답을 받지 못했습니다"
@@ -2753,11 +2871,21 @@ mod tests {
         );
         assert_eq!(
             text(FailureKind::Release, None, &unconfigured(true)).1,
-            "차단은 걸려 있습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
+            "차단은 걸려 있습니다. 잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요."
         );
         assert!(text(FailureKind::Release, None, &unconfigured(false))
             .1
-            .starts_with("보호되지 않는 상태 그대로입니다."));
+            .starts_with("지금 상태는 이 화면에 보이는 대로입니다. 다시 해 보고,"));
+        // "그대로"라고 하지 않는다. 연결 중에 누른 취소가 실패한 사이 연결됨이 됐을 수 있다.
+        assert_eq!(
+            text(
+                FailureKind::Cancel,
+                None,
+                &Observed::Active(active("home", ActiveState::Connected))
+            )
+            .1,
+            "지금은 연결돼 있습니다. 다시 해 보고, 되풀이되면 PC를 다시 시작하세요."
+        );
         // 안전하게 끌 수 없어 멈춘 해제: 막힌 꺼짐(설정을 못 읽어도)은 막혔다고 말하고,
         // 차단과 연결 프로세스가 함께 있는 화면은 막혔다고 말하지 않는다(명세 15.15절).
         let held = FailureKind::NotHeld(Stopped::Release);
@@ -2788,7 +2916,7 @@ mod tests {
         }
         assert!(text(FailureKind::Release, None, &exposed)
             .1
-            .starts_with("보호되지 않는 상태"));
+            .starts_with("지금 상태는 이 화면에 보이는 대로입니다. 다시 해 보고,"));
         assert!(text(FailureKind::Release, None, &unstated)
             .1
             .starts_with("지금 상태는 알 수 없습니다."));
@@ -2796,18 +2924,20 @@ mod tests {
             .1
             .contains(" 지금 상태는 이 화면에 보이는 대로입니다. "));
         let end = "잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다.";
+        // 그 화면에 버튼이 있으면 이름으로 가리킨다(디자인 3.14).
+        let end_here = "잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있습니다.";
         assert_eq!(
             text(unconfirmed, None, &exposed).1,
             format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {end}")
         );
         assert_eq!(
             text(unconfirmed, None, &unstated).1,
-            format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 보호되고 있는지 확인하지 못했습니다. {end}")
+            format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 보호되고 있는지 확인하지 못했습니다. {end_here}")
         );
         assert_eq!(
             text(unconfirmed, None, &blocked).1,
             format!(
-                "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {end}"
+                "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {end_here}"
             )
         );
         let connected = Observed::Active(active("home", ActiveState::Connected));
@@ -3065,7 +3195,7 @@ mod tests {
             ..memory()
         };
         let notice = view(&unstated, &failed, NOW).failure.unwrap();
-        assert_eq!(notice.text, "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 해제를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
+        assert_eq!(notice.text, "지금 상태는 알 수 없습니다. 잠시 뒤 아래의 \"보호 없이 인터넷 쓰기…\"로 다시 해 보세요. 인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 HomeVPN에서 먼저 \"보호 없이 인터넷 쓰기…\"를 누르고, 그래도 풀리지 않으면 사용 설명서의 손 복구 절차를 따르세요.");
 
         // 알림은 확인 불가와 같은 종류다. 10초 뒤 한 번, 닿지 않는 확인 불가를 오가도 다시 내지 않는다.
         let mut memory = self::memory();
