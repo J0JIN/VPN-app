@@ -338,6 +338,8 @@ pub struct Labels {
     pub more: &'static str,
     /// 번호 목록 위에 두는 한 줄.
     pub steps_lead: &'static str,
+    /// 버튼 이름이 아닌 따옴표. 화면은 버튼 이름의 따옴표만 굵은 글씨로 바꾼다.
+    pub plain_quote: &'static str,
     /// 누른 뒤 1초가 지나도 서비스의 답이 없을 때 버튼 아래에 두는 글.
     pub waiting: &'static str,
 }
@@ -686,6 +688,7 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         back: "뒤로",
         more: "자세히",
         steps_lead: "차례로 해 보고, 되면 멈추세요.",
+        plain_quote: "\"사용 안 함\"",
         waiting: WAITING,
     };
     view
@@ -3385,6 +3388,7 @@ mod tests {
         let (title, body) = text(FailureKind::StartDisabled, None, &stopped);
         assert_eq!(title, "서비스를 시작하지 못했습니다");
         assert!(body.starts_with("HomeVPN 서비스가 \"사용 안 함\"으로 설정돼 있습니다. PC를 다시 시작해도 켜지지 않습니다."));
+        assert_eq!(lost_exit.labels.plain_quote, "\"사용 안 함\"");
         let (title, body) = text(FailureKind::Start, unanswered, &stopped);
         assert_eq!(title, "서비스가 아직 시작되지 않았습니다");
         assert_eq!(body, "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다.");

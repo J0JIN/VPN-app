@@ -39,7 +39,7 @@ interface View {
     sections: Section[];
   };
   settings: Section[];
-  labels: { settings: string; detail: string; back: string; more: string; steps_lead: string; waiting: string };
+  labels: { settings: string; detail: string; back: string; more: string; steps_lead: string; plain_quote: string; waiting: string };
 }
 
 declare global {
@@ -105,13 +105,15 @@ let sheet: 'pick' | 'release' | 'cancel' | 'quit' | null = null;
 // 겹친 창을 연 버튼. 닫히면 초점을 그 버튼으로 되돌린다.
 let opener: [string, string] | null = null;
 
-function spans(parts: Span[]): Node[] {
-  return parts.map(part => (part.bold ? element('b', {}, part.text) : document.createTextNode(part.text)));
+function spans(parts: Span[]): (Node | string)[] {
+  return parts.flatMap(part => (part.bold ? [element('b', {}, part.text)] : quoted(part.text)));
 }
 
-// 따옴표로 가리키는 버튼 이름은 줄 끝에서 갈리지 않게 한다.
+// 따옴표로 가리키는 버튼 이름은 따옴표 없이 굵게 그리고 줄 끝에서 갈리지 않게 한다. 버튼이 아닌 것의 따옴표는 둔다.
 function quoted(text: string): (Node | string)[] {
-  return text.split(/("[^"]+")/).map((part, index) => (index % 2 ? element('span', { class: 'nw' }, part) : part));
+  return text
+    .split(/("[^"]+")/)
+    .map((part, index) => (index % 2 && part !== view.labels.plain_quote ? element('span', { class: 'nw' }, part.slice(1, -1)) : part));
 }
 
 // 번호 목록이 있으면 그 아래에 서비스의 글을 한 문단으로 둔다.
