@@ -739,7 +739,7 @@ mod tests {
         }
     }
 
-    /// 감시가 이미 많이 적었어도 첫 줄은 남고, 매초 지워져도 한도에서 멈춘다.
+    /// 매초 지워져도 첫 줄은 남고 한도에서 멈춘다.
     #[test]
     fn repeated_restores_stop_noting() {
         let written = AtomicUsize::new(0);

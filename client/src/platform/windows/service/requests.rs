@@ -110,9 +110,9 @@ pub struct Observed {
     pub starting: bool,
 }
 
-/// 살아 있는 연결 프로세스가 아직 상태를 쓰지 못했으면 읽은 상태는 앞 연결의 것이다. 시작하는 중으로 바꾸고 true.
-pub fn mark_starting(observed: &mut Observed, exit: &str, holder_missing: bool) -> bool {
-    observed.starting = holder_missing || observed.state == State::Disconnected;
+/// 살아 있는 연결 프로세스가 아직 상태를 쓰지 못했으면(unwritten) 읽은 상태는 앞 연결의 것이다. 시작하는 중으로 바꾸고 true.
+pub fn mark_starting(observed: &mut Observed, exit: &str, unwritten: bool) -> bool {
+    observed.starting = unwritten || observed.state == State::Disconnected;
     if observed.starting {
         observed.state = State::Connecting;
         observed.exit = Some(exit.into());
@@ -336,9 +336,9 @@ mod tests {
     #[test]
     fn a_connection_that_has_not_written_its_state_is_starting() {
         // 상태 파일이 없으면 소유권 이름이 있어도(이름과 상태 쓰기 사이) 시작하는 중이다.
-        for holder_missing in [true, false] {
+        for unwritten in [true, false] {
             let mut off = observed(State::Disconnected, None, false);
-            assert!(mark_starting(&mut off, "home", holder_missing));
+            assert!(mark_starting(&mut off, "home", unwritten));
             assert_eq!(off.exit.as_deref(), Some("home"));
             assert_eq!(check_disconnect(Some(&off), State::Connecting), Ok(true));
             assert!(check_disconnect(Some(&off), State::Disconnected).is_err());
