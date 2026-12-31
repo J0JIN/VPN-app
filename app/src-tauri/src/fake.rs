@@ -22,7 +22,7 @@
 //!   fail disabled                          다음 서비스 시작이 "사용 안 함"으로 실패한다
 //!   fail held                              다음 연결이나 해제가 driver_not_held로 실패하고 차단됨으로 남는다
 //!   fail unconfirmed                       다음 연결이나 해제가 block_not_confirmed로 실패하고 차단 없는 차단됨으로 남는다
-//!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
+//!   lose connect|disconnect|start          다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -451,6 +451,9 @@ pub fn start() -> Result<(), Refused> {
             return Err(Refused::Disabled(
                 "서비스를 사용할 수 없도록 설정했습니다. (os error 1058)".into(),
             ));
+        }
+        if fake.lose.take_if(|lose| lose == "start").is_some() {
+            return Err(Refused::Unknown);
         }
         if fake.failing("start") {
             return Err(Refused::Failed("서비스 시작 실패(접근 거부)".into()));
