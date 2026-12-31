@@ -6,8 +6,8 @@
 //! 키가 고정돼 있어 앱이 만든 것만 지운다. 손 복구 스크립트(scripts/windows-unblock.ps1)도 같은 키를 쓴다.
 
 use super::rules::{
-    tunnel_rule, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_STARTS, BOOT_RULES, HOME_KEYS,
-    MAX_FILTERS, TUNNEL_KEY,
+    tunnel_rules, Condition, Layer, Rule, BLOCK_RULES, BOOT_KEY_STARTS, BOOT_RULES, HOME_KEYS,
+    MAX_FILTERS, TUNNEL_KEYS,
 };
 use super::wide;
 use std::ffi::c_void;
@@ -195,6 +195,8 @@ fn layer_key(layer: Layer) -> GUID {
         Layer::IcmpErrorV6 => FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6,
         Layer::DiscardV4 => FWPM_LAYER_INBOUND_TRANSPORT_V4_DISCARD,
         Layer::DiscardV6 => FWPM_LAYER_INBOUND_TRANSPORT_V6_DISCARD,
+        Layer::TransportV4 => FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+        Layer::TransportV6 => FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
     }
 }
 
@@ -474,10 +476,12 @@ impl TunnelPermit {
     /// 차단표를 다시 걸면 함께 지워지므로 같은 세션에 다시 넣는다. 실패해도 세션은 남아 다음에 다시 할 수 있다.
     pub fn renew(&self) -> Result<(), String> {
         let app_id = AppId::current()?;
-        let rule = tunnel_rule(self.luid);
         self.engine.transaction(|engine| {
-            remove_filters(engine, TUNNEL_KEY..TUNNEL_KEY + 1)?;
-            add_filter(engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)
+            remove_filters(engine, TUNNEL_KEYS)?;
+            for (index, rule) in TUNNEL_KEYS.zip(&tunnel_rules(self.luid)) {
+                add_filter(engine, index, rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
+            }
+            Ok(())
         })
     }
 }

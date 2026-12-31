@@ -14,9 +14,10 @@ pub const BOOT_RULES: usize = 12;
 /// 조회는 되는데 BFE에 저장된 부팅용 필터는 사라진다(가상 머신에서 확인). 지우는 범위(MAX_FILTERS) 안이고 다른 키와 겹치지 않아야 한다.
 pub const BOOT_KEY_STARTS: [usize; 2] = [32, 32 + BOOT_RULES];
 /// 집 출구의 단계별 허용이 쓰는 키 번호. 한 단계에 목적지가 최대 넷이다(plan::check_destinations).
-pub const HOME_KEYS: Range<usize> = 59..63;
+/// TCP 목적지는 계층마다 하나씩 둘을 쓴다.
+pub const HOME_KEYS: Range<usize> = 57..62;
 /// 터널 허용의 키 번호.
-pub const TUNNEL_KEY: usize = 63;
+pub const TUNNEL_KEYS: Range<usize> = 62..64;
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -36,6 +37,9 @@ pub enum Layer {
     /// 전송 계층이 버린 받은 패킷. 여기서 막으면 스택이 RST로 답하지 않는다.
     DiscardV4,
     DiscardV6,
+    /// 나가는 전송 계층 패킷. ALE와 달리 연결이 아니라 패킷마다 본다. 프로그램 조건은 쓸 수 없다.
+    TransportV4,
+    TransportV6,
 }
 
 /// 같은 종류의 조건이 여럿이면 WFP는 그중 하나만 맞아도 통과시킨다(OR). 종류가 다르면 모두 맞아야 한다(AND).
@@ -111,6 +115,16 @@ pub fn base_rules() -> Vec<Rule> {
     }
     for layer in [ConnectV4, ConnectV6, AcceptV4, AcceptV6] {
         rules.push(permit("homevpn permit loopback", layer, vec![Loopback]));
+    }
+    // ALE는 이미 닫힌 연결에 스택이 답하는 것을 보지 않는다. 재부팅하면 앞 연결이 없으므로 부팅용(앞의 BOOT_RULES)에는 넣지 않는다.
+    for layer in [TransportV4, TransportV6] {
+        rules.push(Rule {
+            name: "homevpn block TCP packets",
+            layer,
+            permit: false,
+            weight: BLOCK_WEIGHT,
+            conditions: vec![Protocol(TCP), NotLoopback],
+        });
     }
     // DHCP가 막히면 주소 임대가 끝나 바깥 연결이 끊긴다(Linux M1에서 남긴 문제).
     // 나가는 쪽은 브로드캐스트만 허용한다. 서버로 직접 보내는 갱신이 막히면 Windows는 브로드캐스트로 다시 받는다.
@@ -197,38 +211,52 @@ fn own_application_to(name: &'static str, protocol: u8, address: SocketAddrV4) -
 }
 
 /// 집 출구의 단계별 허용. 연결 프로세스와 함께 사라지게 dynamic 세션에만 넣는다.
+/// TCP는 두 계층이 모두 허용해야 나간다. 다른 프로그램의 새 연결은 ALE가 막는다.
 pub fn home_rules(destinations: &[Destination]) -> Vec<Rule> {
     destinations
         .iter()
-        .filter_map(|destination| match destination {
-            Destination::Tcp(address) => {
-                Some(own_application_to("homevpn permit home TCP", TCP, *address))
-            }
+        .flat_map(|destination| match destination {
+            Destination::Tcp(address) => vec![
+                own_application_to("homevpn permit home TCP", TCP, *address),
+                permit(
+                    "homevpn permit home TCP packets",
+                    Layer::TransportV4,
+                    vec![
+                        Condition::Protocol(TCP),
+                        Condition::RemoteAddress(*address.ip()),
+                        Condition::RemotePort(address.port()),
+                    ],
+                ),
+            ],
             Destination::Udp(address) => {
-                Some(own_application_to("homevpn permit home UDP", UDP, *address))
+                vec![own_application_to("homevpn permit home UDP", UDP, *address)]
             }
             // 주소 조건이 하나도 없으면 모든 주소를 허용하는 필터가 된다.
-            Destination::UdpHosts(addresses) if addresses.is_empty() => None,
-            Destination::UdpHosts(addresses) => Some(permit(
+            Destination::UdpHosts(addresses) if addresses.is_empty() => Vec::new(),
+            Destination::UdpHosts(addresses) => vec![permit(
                 "homevpn permit home candidates",
                 Layer::ConnectV4,
                 [Condition::OwnApplication, Condition::Protocol(UDP)]
                     .into_iter()
                     .chain(addresses.iter().copied().map(Condition::RemoteAddress))
                     .collect(),
-            )),
+            )],
         })
         .collect()
 }
 
 /// 터널 어댑터로 나가는 IPv4를 모두 허용한다. DNS도 터널로만 나간다. LUID는 어댑터가 지워진 뒤 다른 어댑터가 받을 수 있으므로
 /// 영구 규칙(killswitch_rules)에 넣지 않는다.
-pub fn tunnel_rule(luid: u64) -> Rule {
-    permit(
-        "homevpn permit tunnel",
-        Layer::ConnectV4,
-        vec![Condition::LocalInterface(luid)],
-    )
+pub fn tunnel_rules(luid: u64) -> [Rule; 2] {
+    let tunnel = Condition::LocalInterface(luid);
+    [
+        permit(
+            "homevpn permit tunnel TCP packets",
+            Layer::TransportV4,
+            vec![Condition::Protocol(TCP), tunnel],
+        ),
+        permit("homevpn permit tunnel", Layer::ConnectV4, vec![tunnel]),
+    ]
 }
 
 #[cfg(test)]
@@ -247,11 +275,17 @@ mod tests {
             .iter()
             .flat_map(|rule| &rule.conditions)
             .any(|condition| matches!(condition, Condition::LocalInterface(_))));
-        let rule = tunnel_rule(77);
-        assert!(rule.permit);
-        assert_eq!(rule.weight, PERMIT_WEIGHT);
-        assert_eq!(rule.layer, Layer::ConnectV4);
-        assert_eq!(rule.conditions, vec![Condition::LocalInterface(77)]);
+        let rules = tunnel_rules(77);
+        assert_eq!(rules.len(), TUNNEL_KEYS.len());
+        for rule in &rules {
+            assert!(rule.permit);
+            assert_eq!(rule.weight, PERMIT_WEIGHT);
+            assert!(rule.conditions.contains(&Condition::LocalInterface(77)));
+        }
+        assert_eq!(rules[0].layer, Layer::TransportV4);
+        assert_eq!(rules[0].conditions[0], Condition::Protocol(TCP));
+        assert_eq!(rules[1].layer, Layer::ConnectV4);
+        assert_eq!(rules[1].conditions.len(), 1);
     }
 
     #[test]
@@ -259,9 +293,22 @@ mod tests {
         let rules = rules();
         assert!(rules.len() <= MAX_FILTERS);
         let blocks: Vec<_> = rules.iter().filter(|rule| !rule.permit).collect();
-        assert_eq!(blocks.len(), BLOCK_RULES);
+        // 앞의 BLOCK_RULES개로 차단이 있는지 본다. TCP 패킷 차단 둘은 부팅용 필터 바로 뒤에 온다.
+        let packets = BOOT_RULES..BOOT_RULES + 2;
+        assert_eq!(blocks.len(), BLOCK_RULES + packets.len());
         for (index, rule) in rules.iter().enumerate() {
-            assert_eq!(!rule.permit, index < BLOCK_RULES, "{index}");
+            let block = index < BLOCK_RULES || packets.contains(&index);
+            assert_eq!(!rule.permit, block, "{index}");
+        }
+        for (rule, layer) in rules[packets]
+            .iter()
+            .zip([Layer::TransportV4, Layer::TransportV6])
+        {
+            assert_eq!(rule.layer, layer);
+            assert_eq!(
+                rule.conditions,
+                [Condition::Protocol(TCP), Condition::NotLoopback]
+            );
         }
         for layer in [
             Layer::ConnectV4,
@@ -291,8 +338,8 @@ mod tests {
         assert!(rules.len() <= BOOT_KEY_STARTS[0]);
         const { assert!(BOOT_KEY_STARTS[0] + BOOT_RULES <= BOOT_KEY_STARTS[1]) };
         const { assert!(BOOT_KEY_STARTS[1] + BOOT_RULES <= HOME_KEYS.start) };
-        const { assert!(HOME_KEYS.end <= TUNNEL_KEY) };
-        const { assert!(TUNNEL_KEY < MAX_FILTERS) };
+        const { assert!(HOME_KEYS.end <= TUNNEL_KEYS.start) };
+        const { assert!(TUNNEL_KEYS.end <= MAX_FILTERS) };
         for rule in &rules[BLOCK_RULES..BOOT_RULES] {
             assert_eq!(rule.conditions, vec![Condition::Loopback]);
         }
@@ -352,13 +399,24 @@ mod tests {
     fn home_rules_are_own_application_to_known_addresses() {
         let address: SocketAddrV4 = "203.0.113.10:8443".parse().unwrap();
         let hosts: Vec<Ipv4Addr> = (1..=32).map(|host| Ipv4Addr::new(10, 2, 0, host)).collect();
-        let rules = home_rules(&[
+        let mut rules = home_rules(&[
             Destination::Tcp(address),
             Destination::UdpHosts(hosts.clone()),
             Destination::Udp(address),
         ]);
+        assert!(rules.iter().all(|rule| rule.permit));
+        // 패킷 계층의 허용은 프로그램을 가리지 못하므로 제어 서버의 주소와 포트로 묶는다.
+        let packets = rules.remove(1);
+        assert_eq!(packets.layer, Layer::TransportV4);
+        assert_eq!(
+            packets.conditions,
+            [
+                Condition::Protocol(TCP),
+                Condition::RemoteAddress(*address.ip()),
+                Condition::RemotePort(8443),
+            ]
+        );
         for rule in &rules {
-            assert!(rule.permit);
             assert_eq!(rule.layer, Layer::ConnectV4);
             assert_eq!(rule.conditions[0], Condition::OwnApplication);
         }
