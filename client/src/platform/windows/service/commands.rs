@@ -1197,6 +1197,9 @@ mod tests {
         // 연결하거나 복구하던 상태로 남았으면 살아 있는 연결로 보여 끝내지 않는다.
         for left in [State::Connecting, State::Recovering] {
             running.store(left);
+            running.commands.remember_state_file(&running.config);
+            running.launched(FIRST_STATE_LIMIT);
+            assert_eq!(running.state(), left);
             assert!(running.plan().is_err(), "{left:?}");
         }
     }
