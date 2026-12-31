@@ -17,6 +17,12 @@ enum Svc {
     On(ActiveState),
     /// 차단됨인데 차단표가 없다.
     Exposed,
+    /// 차단됨인데 서비스가 스스로 복구를 기다린다.
+    Awaiting,
+    /// 차단됨인데 출구를 모른다.
+    Lost,
+    /// 설정 파일을 읽지 못했고 차단만 있다. 소유권을 가진 연결 프로세스는 없다.
+    Unreadable,
     /// 꺼짐인데 차단이 남았다.
     OffBlocked,
     /// 답은 했지만 상태를 주지 못했다.
@@ -112,9 +118,17 @@ fn asked(service: Svc) -> Asked {
             killswitch_active: false,
             connection_process: false,
         }),
+        Svc::Lost => Ok(Reply::BlockedUnknown {
+            killswitch_active: true,
+        }),
+        Svc::Unreadable => Ok(Reply::Unconfigured {
+            unreadable: Some("설정 오류".into()),
+            killswitch_active: true,
+            connection_process: false,
+        }),
         Svc::Starting => Ok(Reply::Starting),
         Svc::Pending => Ok(Reply::Pending),
-        Svc::On(_) | Svc::Exposed => Ok(Reply::Active(Active {
+        Svc::On(_) | Svc::Exposed | Svc::Awaiting => Ok(Reply::Active(Active {
             exit: "home".into(),
             state: match service {
                 Svc::On(state) => state,
@@ -122,7 +136,7 @@ fn asked(service: Svc) -> Asked {
             },
             path: None,
             killswitch_active: !matches!(service, Svc::Exposed),
-            awaiting_recovery: false,
+            awaiting_recovery: matches!(service, Svc::Awaiting),
             last_checked_unix: None,
             error: None,
             relay_bytes: None,
@@ -318,7 +332,8 @@ fn 실패한_서비스_시작은_해제의_기억을_지우지_않는다() {
 #[test]
 fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
     // 5회 지적 4. 본 것 없이 시작하는 중이라 화면은 "확인하는 중" 그대로다.
-    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다.
+    // 답하지 않는 채 판정만 바뀐 것(멈춤 → 확인하는 중)으로는 지우지 않는다. "서비스 시작" 버튼이 없는 동안에는
+    // 그리지 않을 뿐이고, 멈춤으로 돌아오면 다시 보인다.
     for (next, kept) in [(RUNNING, true), (Svc::Starting, false)] {
         let mut flow = flow();
         stopped(&mut flow);
@@ -327,6 +342,10 @@ fn 시작_실패의_상자는_서비스가_답하면_사라진다() {
         flow.poll(STOPPED);
         assert!(flow.failure().is_some());
         flow.poll(next);
+        assert_eq!(flow.failure(), None);
+        assert!(!flow.has("start"));
+        assert_eq!(flow.worker.memory.failure.is_some(), kept);
+        stopped(&mut flow);
         assert_eq!(flow.failure().is_some(), kept);
     }
 }
@@ -564,6 +583,38 @@ fn 받아들여진_연결이_말없이_꺼짐으로_돌아오면_알린다() {
 }
 
 #[test]
+fn 답_없는_서비스_시작의_알림은_상자가_보일_때_한_번_나간다() {
+    // 알림은 "열어서 확인하세요"라고 한다. 열었을 때 그 상자가 있어야 한다.
+    const TITLE: &str = "서비스가 아직 시작되지 않았습니다";
+    let told = |flow: &Flow| flow.toasts.iter().filter(|title| *title == TITLE).count();
+    let mut flow = flow();
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Err(Refused::Unknown));
+    // 시작을 받아들인 서비스는 뜨는 중이라 화면에 "서비스 시작" 버튼이 없다.
+    flow.poll(RUNNING);
+    assert_eq!(flow.failure(), None);
+    assert_eq!(told(&flow), 0);
+    stopped(&mut flow);
+    assert_eq!(flow.failure().as_deref(), Some(TITLE));
+    assert_eq!(told(&flow), 1);
+    flow.poll(RUNNING);
+    stopped(&mut flow);
+    assert_eq!(told(&flow), 1);
+
+    // 서비스가 답하면 알릴 것도 함께 지워진다.
+    let mut flow = self::flow();
+    stopped(&mut flow);
+    flow.act("start", None);
+    flow.worker.done(Sent::Start, Err(Refused::Unknown));
+    flow.poll(RUNNING);
+    flow.poll(Svc::Off);
+    assert!(!flow.worker.memory.told.failure_untold);
+    stopped(&mut flow);
+    assert_eq!(told(&flow), 0);
+}
+
+#[test]
 fn 창이_앞에_없을_때_뜬_실패_상자는_한_번_알린다() {
     // C2-R5(명세 15.12절). 흐름 시험의 알림은 창이 앞에 없는 때의 것이다.
     let mut flow = flow();
@@ -617,8 +668,17 @@ fn 메인_화면이_보이지_않을_때_바빠서_거부된_연결은_해제하
 }
 
 // 먼저 다시 해 보라고 한다(쥐는 프로세스가 사라진 때의 다시 해제는 풀렸다). 손 복구는 권하지 않는다.
-const NOT_HELD_RELEASE_END: &str = "다시 해 보고, 되지 않으면 PC를 다시 시작한 뒤 해제하세요.";
-const NOT_HELD_CONNECT_END: &str = "다시 해 보고, 되지 않으면 PC를 다시 시작한 뒤 다시 연결하세요.";
+// 지금 누르라는 버튼은 그 화면에 있을 때만 이름으로 가리킨다.
+const NOT_HELD_RELEASE_STEPS: [&str; 2] = [
+    "\"보호 없이 인터넷 쓰기…\"를 다시 누르세요.",
+    "PC를 다시 시작한 뒤 같은 버튼으로 푸세요.",
+];
+const NOT_HELD_RELEASE_STEPS_ELSEWHERE: [&str; 2] = [
+    "다시 해 보세요.",
+    "PC를 다시 시작하세요. 켜진 뒤 막혀 있으면 \"보호 없이 인터넷 쓰기…\"로 푸세요.",
+];
+const NOT_HELD_CONNECT_STEPS: [&str; 2] =
+    ["다시 연결하세요.", "PC를 다시 시작한 뒤 다시 연결하세요."];
 
 fn not_held() -> Refused {
     Refused::NotHeld("드라이버를 내릴 수 없음".into())
@@ -636,8 +696,9 @@ fn 안전하게_끌_수_없어_멈춘_해제는_다시_시작을_권한다() {
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다. 인터넷은 막혀 있습니다. {NOT_HELD_RELEASE_END}")
+        "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄습니다. 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_HELD_RELEASE_STEPS);
     assert!(failure.detail.unwrap().ends_with("드라이버를 내릴 수 없음"));
     assert_eq!(failure.action, None);
     // 알림은 처음 차단됨이 된 것과 그 상자의 것, 둘이다. 한 번에 하나씩 나간다.
@@ -661,8 +722,9 @@ fn 안전하게_끌_수_없어_멈춘_취소는_보이는_상태를_가리킨다
     assert_eq!(failure.title.as_deref(), Some("취소하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다. 지금 상태는 이 화면에 보이는 대로입니다. {NOT_HELD_RELEASE_END}")
+        "지금은 VPN을 안전하게 끌 수 없어 취소를 멈췄습니다. 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_HELD_RELEASE_STEPS_ELSEWHERE);
 }
 
 #[test]
@@ -676,8 +738,9 @@ fn 안전하게_끌_수_없어_멈춘_해제_후_다시_연결은_상자_하나�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 인터넷은 막혀 있습니다. {NOT_HELD_CONNECT_END}")
+        "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
     );
+    assert_eq!(failure.steps, NOT_HELD_CONNECT_STEPS);
     // 뒤에 꺼짐을 봐도 예약한 연결은 나가지 않고, 버려진 다시 연결의 상자도 뜨지 않는다.
     flow.poll(Svc::Off);
     assert!(!flow.worker.commanding);
@@ -702,16 +765,24 @@ fn 막힘에서_안전하게_정리할_수_없어_멈춘_다시_연결은_다시
     assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다. 인터넷은 막혀 있습니다. {NOT_HELD_CONNECT_END}")
+        "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."
     );
+    assert_eq!(failure.steps, NOT_HELD_CONNECT_STEPS);
     assert_eq!(
         flow.toasts.last().map(String::as_str),
         Some("연결을 시작하지 못했습니다")
     );
 }
 
-const NOT_CONFIRMED_END: &str =
-    "잠시 뒤 다시 해 보고, 되지 않으면 PC를 다시 시작하세요. 다시 시작하면 인터넷이 VPN 없이 열릴 수 있";
+// 다시 시작하면 열릴 수 있다는 경고는 다시 시작하라는 번호 안에 있다.
+const NOT_CONFIRMED_CONNECT_STEPS: [&str; 2] = [
+    "잠시 뒤 다시 연결하세요.",
+    "PC를 다시 시작하세요. 켜지면 인터넷이 VPN 없이 열릴 수 있으니 바로 다시 연결하세요.",
+];
+const NOT_CONFIRMED_STEPS: [&str; 2] = [
+    "잠시 뒤 다시 해 보세요.",
+    "PC를 다시 시작하세요. 켜지면 인터넷이 VPN 없이 열릴 수 있습니다.",
+];
 
 fn not_confirmed() -> Refused {
     Refused::NotConfirmed("차단을 확인하지 못함".into())
@@ -731,8 +802,9 @@ fn 차단을_확인하지_못해_멈춘_해제는_막혔다고_말하지_않는�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
+        "차단이 걸려 있는지 확인하지 못해 해제를 멈췄습니다. 잠시 뒤 다시 해 보세요."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_STEPS);
     assert!(failure.detail.unwrap().ends_with("차단을 확인하지 못함"));
     assert_eq!(failure.action, None);
     // 그 사이 서비스가 차단을 다시 걸면 상자는 사라지고 차단됨 화면이 말한다.
@@ -751,8 +823,9 @@ fn 차단을_확인하지_못해_멈춘_해제_후_다시_연결은_상자_하�
     assert_eq!(failure.title.as_deref(), Some("해제하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}습니다.")
+        "차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_CONNECT_STEPS);
     // 그 사이 꺼져도 예약한 연결은 나가지 않는다.
     flow.poll(Svc::Off);
     flow.poll(Svc::Off);
@@ -777,8 +850,9 @@ fn 막힘에서_차단을_확인하지_못해_거부된_다시_연결은_곧_다
     assert_eq!(failure.title.as_deref(), Some("연결을 시작하지 못했습니다"));
     assert_eq!(
         failure.text,
-        format!("차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 지금 일부 인터넷이 보호 없이 나갈 수 있습니다. {NOT_CONFIRMED_END}으니 바로 다시 연결하세요.")
+        "차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 잠시 뒤 다시 연결해 보세요."
     );
+    assert_eq!(failure.steps, NOT_CONFIRMED_CONNECT_STEPS);
 }
 
 #[test]
@@ -887,7 +961,7 @@ fn 실패로_답한_해제_뒤의_상자는_다시_조회한_상태로_말한다
             (failure.title.unwrap(), failure.text)
         })
     };
-    let blocked = "인터넷은 막혀 있습니다. 잠시 뒤 다시 해 보세요.";
+    let blocked = "잠시 뒤 다시 해 보세요.";
     let unstated = "지금 상태는 알 수 없습니다. 잠시 뒤 다시 해 보세요.";
     // 꺼졌고 차단도 없다: 해제는 됐다. 예약이 있었으면 버려진 연결을 말한다.
     assert_eq!(
@@ -904,10 +978,10 @@ fn 실패로_답한_해제_뒤의_상자는_다시_조회한_상태로_말한다
     for reserved in [false, true] {
         let (title, text) = after(reserved, Svc::OffBlocked).unwrap();
         assert_eq!(title, "해제하지 못했습니다");
-        assert!(text.starts_with(blocked), "{text}");
+        assert_eq!(text, blocked);
         let (title, text) = after(reserved, Svc::Unstated).unwrap();
         assert_eq!(title, "해제하지 못했습니다");
-        assert!(text.starts_with(unstated), "{text}");
+        assert_eq!(text, unstated);
     }
     // 해제하는 중이면 그 화면이 말한다. 예약이 있었으면 버려진 연결만 말한다.
     assert_eq!(after(false, Svc::Pending), None);
@@ -981,13 +1055,9 @@ fn 먼저_버려진_다시_연결의_상자를_뒤늦은_해제의_실패가_덮
     flow.poll(Svc::Off);
     assert_eq!(flow.failure().as_deref(), Some("다시 연결하지 못했습니다"));
     assert_eq!(flow.toasts.last().map(String::as_str), Some(TURNED_OFF));
-    // 서비스의 글은 그 상자의 "자세히"에 싣는다. 이미 실린 글은 다른 실패가 덮지 않는다.
-    let detail = |flow: &Flow| flow.view().failure.unwrap().detail.unwrap();
-    assert!(detail(&flow).ends_with("연결 프로세스가 남아 있음"));
-    flow.worker
-        .done(Sent::Disconnect, Err(Refused::Failed("다른 글".into())));
-    flow.poll(Svc::Off);
-    assert!(detail(&flow).ends_with("연결 프로세스가 남아 있음"));
+    // 서비스의 글은 그 상자의 "자세히"에 싣는다.
+    let detail = flow.view().failure.unwrap().detail.unwrap();
+    assert!(detail.ends_with("연결 프로세스가 남아 있음"));
 }
 
 #[test]
@@ -1047,4 +1117,242 @@ fn 정리를_마치지_못한_상자는_꺼짐을_확인한_까닭_없는_실패
         cancelled(Svc::Off).as_deref(),
         Some("취소는 됐지만 정리를 마치지 못했습니다")
     );
+}
+
+const NOT_YET: &str = "아직 연결되지 않았습니다";
+
+/// 차단됨에서 누른 다시 연결을 서비스가 받아들였고, 그 답 뒤의 첫 조회까지 왔다.
+fn reconnect_accepted(first: Svc) -> Flow {
+    let mut flow = flow();
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Ok(()));
+    flow.poll(first);
+    flow
+}
+
+#[test]
+fn 받아들여진_다시_연결이_연결_중_없이_차단됨에_머물면_아직_연결되지_않았다고_말한다() {
+    // 디자인 3.15. 화면은 이 차단됨이 끝난 시도의 것인지 가르지 못한다. 멈췄다고 하지 않는다.
+    let blocked = Svc::On(ActiveState::Blocked);
+    let mut flow = reconnect_accepted(blocked);
+    assert_eq!(flow.failure(), None);
+    // 가르는 동안은 자주 묻는다.
+    assert!(flow.worker.fast());
+    // 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 같은 때의 답은 두 번째로 치지 않는다.
+    flow.poll(blocked);
+    assert_eq!(flow.failure(), None);
+    flow.wait(1);
+    flow.poll(blocked);
+    assert_eq!(flow.failure(), None);
+    flow.wait(1);
+    flow.poll(blocked);
+    let failure = flow.view().failure.unwrap();
+    assert_eq!(failure.title.as_deref(), Some(NOT_YET));
+    assert_eq!(
+        failure.text,
+        "연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 아래에서 다시 연결하거나 차단을 푸세요."
+    );
+    assert_eq!(flow.toasts, ["보호를 위해 인터넷을 막았습니다", NOT_YET]);
+    assert!(!flow.worker.fast());
+    // 이어지는 차단됨에는 남고 다시 알리지 않는다.
+    flow.wait(5);
+    flow.poll(blocked);
+    assert_eq!(flow.failure().as_deref(), Some(NOT_YET));
+    assert_eq!(flow.toasts.len(), 2);
+    // 시도가 살아 있었다. 뒤늦게 연결 중이 되면 상자를 거둔다.
+    flow.poll(Svc::On(ActiveState::Connecting));
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 받아들여진_다시_연결이_연결_중을_보인_뒤의_차단됨에는_상자가_없다() {
+    let blocked = Svc::On(ActiveState::Blocked);
+    for seen in [
+        ActiveState::Connecting,
+        ActiveState::Recovering,
+        ActiveState::Connected,
+    ] {
+        let mut flow = reconnect_accepted(Svc::On(seen));
+        flow.poll(blocked);
+        flow.wait(3);
+        flow.poll(blocked);
+        assert_eq!(flow.failure(), None, "{seen:?}");
+    }
+}
+
+#[test]
+fn 받아들여진_다시_연결의_판단은_복구를_기다리는_동안과_상태를_받지_못한_동안_미룬다() {
+    let blocked = Svc::On(ActiveState::Blocked);
+    for waiting in [Svc::Awaiting, Svc::Unstated] {
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(3);
+        flow.poll(waiting);
+        assert_ne!(flow.failure().as_deref(), Some(NOT_YET));
+        // 미룬 동안은 차단됨을 본 것으로 세지 않는다.
+        flow.poll(blocked);
+        assert_ne!(flow.failure().as_deref(), Some(NOT_YET));
+        flow.wait(2);
+        flow.poll(blocked);
+        assert_eq!(flow.failure().as_deref(), Some(NOT_YET));
+
+        // 차단됨 사이에 끼어도 같다. 이어 받은 두 번만 센다.
+        let mut flow = reconnect_accepted(blocked);
+        flow.wait(3);
+        flow.poll(waiting);
+        flow.poll(blocked);
+        assert_ne!(flow.failure().as_deref(), Some(NOT_YET));
+        flow.wait(2);
+        flow.poll(blocked);
+        assert_eq!(flow.failure().as_deref(), Some(NOT_YET));
+    }
+}
+
+#[test]
+fn 받아들여진_다시_연결_뒤_서비스에_닿지_않았으면_차단됨을_두고_말하지_않는다() {
+    // 그 사이 서비스가 다시 시작했을 수 있다. 앞 연결의 상태가 그대로 온다(m5-pipe.md).
+    let blocked = Svc::On(ActiveState::Blocked);
+    let mut flow = reconnect_accepted(RUNNING);
+    flow.poll(blocked);
+    flow.wait(3);
+    flow.poll(blocked);
+    assert_eq!(flow.failure(), None);
+
+    // 첫 차단됨 뒤에 닿지 않은 때도 같다.
+    let mut flow = reconnect_accepted(blocked);
+    flow.poll(RUNNING);
+    flow.wait(3);
+    flow.poll(blocked);
+    flow.wait(3);
+    flow.poll(blocked);
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 받아들여진_다시_연결이_보호되지_않음으로_돌아오면_상자가_없다() {
+    // 차단이 없으면 앞 연결의 상태가 그대로 올 수 있다. 화면이 스스로 말한다.
+    let mut flow = reconnect_accepted(Svc::Exposed);
+    flow.wait(3);
+    flow.poll(Svc::Exposed);
+    assert_eq!(flow.failure(), None);
+    // 그 뒤의 차단됨도 이 연결의 것으로 세지 않는다.
+    flow.poll(Svc::On(ActiveState::Blocked));
+    flow.wait(3);
+    flow.poll(Svc::On(ActiveState::Blocked));
+    assert_eq!(flow.failure(), None);
+}
+
+#[test]
+fn 받아들여진_연결_뒤_차단됨이던_것이_꺼지면_이_연결이_멈췄다고_하지_않는다() {
+    // 서비스는 스스로 차단을 풀지 않는다. 차단됨에서 꺼짐으로 가는 것은 다른 곳의 해제다.
+    const OFF: &str = "VPN이 꺼졌습니다";
+    let blocked = Svc::On(ActiveState::Blocked);
+    let released = |mut flow: Flow| {
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure(), None);
+        assert_eq!(flow.toasts.last().map(String::as_str), Some(OFF));
+        assert!(!flow
+            .toasts
+            .iter()
+            .any(|title| title == "연결되지 않았습니다"));
+    };
+    released(reconnect_accepted(blocked));
+    released(reconnect_accepted(Svc::Awaiting));
+    // 누른 때가 차단됨이었으면 그 뒤 차단됨을 보지 못했어도 같다.
+    released(reconnect_accepted(Svc::Starting));
+    // 꺼짐에서 누른 연결이 차단됨으로 끝난 뒤.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Ok(()));
+    flow.poll(blocked);
+    released(flow);
+    // 답이 오기 전의 조회가 화면을 바꿔도 누른 때가 차단됨이었던 것은 남는다.
+    for before_answer in [RUNNING, Svc::On(ActiveState::Connecting)] {
+        let mut flow = self::flow();
+        flow.poll(blocked);
+        flow.act("connect", Some("home"));
+        flow.poll(before_answer);
+        flow.worker.done(Sent::Connect, Ok(()));
+        released(flow);
+    }
+
+    // "해제 후 다시 연결"은 해제가 끝난 꺼짐에서 연결을 보낸다. 그 연결이 꺼짐으로 돌아오면 말한다.
+    let mut flow = self::flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Ok(()));
+    flow.poll(Svc::Off);
+    flow.worker.done(Sent::Connect, Ok(()));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+}
+
+#[test]
+fn 받아들여진_연결의_판단은_오래_미루지_않는다() {
+    // 서비스가 새 연결의 첫 상태를 쓰기까지는 길어야 30초다. 그보다 늦은 꺼짐이나
+    // 차단됨은 이 연결의 것이라고 말할 수 없다(다른 창의 해제일 수 있다).
+    for waiting in [Svc::Unstated, RUNNING] {
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(41);
+        flow.poll(waiting);
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure(), None);
+        assert!(flow
+            .toasts
+            .iter()
+            .all(|toast| toast != "연결되지 않았습니다"));
+
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(41);
+        flow.poll(Svc::On(ActiveState::Blocked));
+        flow.wait(3);
+        flow.poll(Svc::On(ActiveState::Blocked));
+        assert_eq!(flow.failure(), None);
+        assert!(!flow.worker.fast());
+
+        // 한도 안의 꺼짐은 말한다. 꺼짐에서 누른 연결이다(차단됨에서 누른 것의 꺼짐은 다른 곳의 해제다).
+        let mut flow = self::flow();
+        flow.poll(Svc::Off);
+        flow.act("connect", Some("home"));
+        flow.worker.done(Sent::Connect, Ok(()));
+        flow.poll(waiting);
+        flow.wait(30);
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+    }
+}
+
+#[test]
+fn 받아들여진_연결_뒤_연결_버튼이_없는_막힌_화면에서는_멈췄다고_하지_않는다() {
+    // 두 답은 연결 프로세스가 살아 있는 동안에도 올 수 있다(서비스 쪽이 코드로 확인).
+    for stuck in [Svc::Lost, Svc::Unreadable] {
+        let mut flow = reconnect_accepted(stuck);
+        let failure = flow.view().failure.unwrap();
+        assert_eq!(failure.title.as_deref(), Some(NOT_YET));
+        assert_eq!(
+            failure.text,
+            "연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 아래에서 차단을 풀 수 있습니다."
+        );
+        assert!(!flow.has("connect") && flow.has("askRelease"));
+        // 알림은 막힌 화면의 것 그대로다.
+        flow.poll(stuck);
+        assert!(flow.toasts.iter().all(|toast| toast != NOT_YET));
+    }
+}
+
+#[test]
+fn 시작하는_중이_길었던_연결이_꺼지면_멈췄다고_말한다() {
+    // 시작하는 중은 서비스가 이 연결을 아직 붙들고 있다는 답이다. 그동안은 한도를 세지 않는다.
+    let mut flow = flow();
+    flow.poll(Svc::Off);
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Ok(()));
+    for _ in 0..45 {
+        flow.wait(1);
+        flow.poll(Svc::Starting);
+    }
+    assert_eq!(flow.failure(), None);
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
 }

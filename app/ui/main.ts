@@ -3,7 +3,7 @@
 
 interface Span { text: string; bold: boolean }
 interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
-interface Notice { title: string | null; text: string; detail: string | null; action: Action | null }
+interface Notice { title: string | null; text: string; steps: string[]; detail: string | null; action: Action | null }
 interface Toggle { act: string; on: boolean; failed: string | null }
 interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null }
 interface Card { icon: string; name: string; description: string; action: Action }
@@ -39,7 +39,7 @@ interface View {
     sections: Section[];
   };
   settings: Section[];
-  labels: { settings: string; detail: string; back: string; more: string; waiting: string };
+  labels: { settings: string; detail: string; back: string; more: string; steps_lead: string; plain_quote: string; waiting: string };
 }
 
 declare global {
@@ -105,12 +105,38 @@ let sheet: 'pick' | 'release' | 'cancel' | 'quit' | null = null;
 // 겹친 창을 연 버튼. 닫히면 초점을 그 버튼으로 되돌린다.
 let opener: [string, string] | null = null;
 
-function spans(parts: Span[]): Node[] {
-  return parts.map(part => (part.bold ? element('b', {}, part.text) : document.createTextNode(part.text)));
+function spans(parts: Span[]): (Node | string)[] {
+  return parts.flatMap(part => (part.bold ? [element('b', {}, part.text)] : quoted(part.text)));
 }
 
-function details(text: string | null): Node | null {
-  return text === null ? null : element('details', {}, element('summary', {}, view.labels.more), text);
+// 따옴표로 가리키는 버튼 이름은 따옴표 없이 굵게 그리고 줄 끝에서 갈리지 않게 한다. 버튼이 아닌 것의 따옴표는 둔다.
+function quoted(text: string): (Node | string)[] {
+  return text
+    .split(/("[^"]+")/)
+    .map((part, index) => (index % 2 && part !== view.labels.plain_quote ? element('span', { class: 'nw' }, part.slice(1, -1)) : part));
+}
+
+// 번호 목록이 있으면 그 아래에 서비스의 글을 한 문단으로 둔다.
+function details(text: string | null, steps: string[] = []): Node | null {
+  if (text === null && steps.length === 0) return null;
+  const summary = element('summary', {}, view.labels.more);
+  const node = element(
+    'details',
+    {},
+    summary,
+    steps.length > 0 && element('p', {}, view.labels.steps_lead),
+    steps.length > 0 && element('ol', {}, ...steps.map(step => element('li', {}, ...quoted(step)))),
+    steps.length > 0 && text !== null ? element('p', {}, text) : text,
+  );
+  // 사용자가 펼친 때에만 펼친 글이 보이게 스크롤한다. 다시 그리며 펼침을 되살릴 때는 읽던 자리를 움직이지 않는다.
+  // 가운데 영역보다 길면 "자세히" 줄이 위에 오게 해 처음부터 읽게 한다.
+  summary.addEventListener('click', () =>
+    requestAnimationFrame(() => {
+      const scroller = node.closest('.page, .body');
+      if (node.hasAttribute('open') && scroller) node.scrollIntoView({ block: node.offsetHeight > scroller.clientHeight ? 'start' : 'nearest' });
+    }),
+  );
+  return node;
 }
 
 function isBusy(action: Action): boolean {
@@ -137,7 +163,7 @@ function button(action: Action, extra = ''): HTMLElement {
 }
 
 function notice(kind: string, content: Notice, alert = false): HTMLElement {
-  const text = element('span', {}, content.text, details(content.detail));
+  const text = element('span', {}, ...quoted(content.text), details(content.detail, content.steps));
   const box = element(
     'div',
     { class: `reason ${kind}`, role: alert ? 'alert' : null },
@@ -195,7 +221,8 @@ function mainScreen(): HTMLElement[] {
     element(
       'div',
       { class: `hero t-${view.tone}`, 'aria-live': 'polite' },
-      element('span', { class: 'badge' }, icon(view.icon, 26)),
+      // 실패 상자가 뜬 동안에는 큰 아이콘을 접어 상자의 글이 가려지지 않게 한다. 띠에 같은 뜻의 아이콘이 있다.
+      !view.failure && element('span', { class: 'badge' }, icon(view.icon, 26)),
       element('h1', { tabindex: '-1' }, view.title),
       element('p', {}, ...spans(view.sub), details(view.sub_detail)),
     ),
@@ -322,15 +349,23 @@ function render(): void {
   const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
   const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
-  const opened = [...app.querySelectorAll('details')].map(node => node.open);
+  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 제목과 접힌 글로 기억한다.
+  // 다른 글의 상자로 바뀌면 접힌 채 나온다.
+  const holder = (node: Element) => {
+    const box = node.closest('.reason');
+    return box ? box.textContent!.replace(node.textContent!, '') : '';
+  };
+  const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
+  const onSummary = focused?.tagName === 'SUMMARY' ? holder(focused.parentElement!) : null;
   const open = sheet && view.sheets[sheet];
   const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();
   // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
   app.replaceChildren(element('div', { class: 'win' }, element('div', { class: 'screen', inert: !!open }, ...content), open ? sheetNode(open) : null));
   const scroller = app.querySelector('.page, .body');
-  if (scroller) scroller.scrollTop = scroll;
   // 펼쳐 둔 "자세히"가 다시 그릴 때마다 접히지 않게 한다.
-  app.querySelectorAll('details').forEach((node, index) => (node.open = opened[index] ?? false));
+  app.querySelectorAll('details').forEach(node => (node.open = opened.has(holder(node))));
+  // 높이가 정해진 뒤에 스크롤 위치를 되돌린다.
+  if (scroller) scroller.scrollTop = scroll;
   const dialog = app.querySelector<HTMLElement>('.sheet');
   const same = key && find(...key);
   const target = dialog
@@ -338,7 +373,8 @@ function render(): void {
     : key || onTitle
       ? // 누른 버튼이 없어졌으면 그 화면의 첫 주 버튼, 없으면 제목. 제목에 가 있던 초점도 주 버튼이 생기면 그리로 간다.
         (same || null) ?? app.querySelector<HTMLElement>('.btn.pri:not([aria-disabled])') ?? app.querySelector<HTMLElement>('h1') ?? app.querySelector('button')
-      : null;
+      : // "자세히" 줄의 초점은 같은 상자가 다시 그려지면 그 줄로 되돌린다.
+        [...app.querySelectorAll('details')].find(node => holder(node) === onSummary)?.querySelector('summary');
   target?.focus({ preventScroll: true });
 }
 

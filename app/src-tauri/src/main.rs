@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use memory::{Failure, FailureKind, Lost, Memory, Stopped};
+use memory::{Accepted, Failure, FailureKind, Lost, Memory, Stopped};
 use service::{ActiveState, Exits, Health, Refused, Reply, Unreachable};
 use view::{Config, Observed, Reach, View, Vpn};
 
@@ -189,6 +189,8 @@ fn now() -> u64 {
 struct Pressed {
     /// 보던 상태(view::key).
     on: String,
+    /// 보던 것이 차단됨이었다.
+    blocked: bool,
     /// 연결을 시작하는 중에 누른 취소다. 서비스가 시작을 마친 뒤의 상태는 누른 때와 다르다.
     waited_start: bool,
 }
@@ -292,7 +294,13 @@ impl Worker {
     }
 
     fn fast(&self) -> bool {
-        if self.commanding || self.releasing || self.memory.busy.is_some() || self.memory.starting {
+        // 받아들여진 연결이 어찌 됐는지 가르는 동안에도 자주 묻는다.
+        if self.commanding
+            || self.releasing
+            || self.memory.busy.is_some()
+            || self.memory.starting
+            || self.memory.accepted.is_some()
+        {
             return true;
         }
         match &self.observed {
@@ -418,7 +426,8 @@ impl Worker {
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
                 Ok(()) => {
                     self.memory.busy = None;
-                    self.memory.accepted = sent == Sent::Connect;
+                    self.memory.accepted =
+                        (sent == Sent::Connect).then(|| Accepted::at(now(), pressed.blocked));
                 }
                 Err(_) => {
                     self.memory.busy = None;
@@ -515,13 +524,11 @@ impl Worker {
                 &self.observed,
                 Some(Observed::Off | Observed::NoConfig { .. })
             );
-        // 그 상자에는 서비스의 글만 싣는다(이미 실린 글은 두고).
+        // 그 상자에는 서비스의 글만 싣는다.
         if let (true, true, Refused::Failed(detail), Some(failure)) =
             (untidy, told_dropped, &refused, &mut self.memory.failure)
         {
-            if failure.detail.is_empty() {
-                failure.detail.clone_from(detail);
-            }
+            failure.detail.clone_from(detail);
         }
         let untidy = untidy && !told_dropped;
         let (tell, kind) = if dropped {
@@ -797,19 +804,25 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
-        self.memory.accepted = false;
+        self.memory.accepted = None;
         let on = self.observed.as_ref().map(view::key).unwrap_or_default();
+        let blocked = self.observed.as_ref().is_some_and(memory::blocked_state);
         match sent {
             Sent::Disconnect => {
                 self.releasing = true;
                 let waited_start =
                     matches!(&self.memory.leaving, Some(leaving) if leaving.waited_start);
-                self.release_pressed = Pressed { on, waited_start };
+                self.release_pressed = Pressed {
+                    on,
+                    blocked,
+                    waited_start,
+                };
             }
             Sent::Connect | Sent::Start => {
                 self.commanding = true;
                 self.command_pressed = Pressed {
                     on,
+                    blocked,
                     waited_start: false,
                 };
             }
