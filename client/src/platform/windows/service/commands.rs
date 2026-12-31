@@ -912,12 +912,14 @@ mod tests {
         let mut texts = Vec::new();
         for (command, _) in APP_WORDS {
             let before = texts.len();
-            // 코드 줄에서 글만 남긴다. 주석에는 따옴표가 없다.
+            // 줄마다 첫 따옴표 안의 글만 본다.
             let lines = sources.iter().flat_map(|source| source.lines());
             let written = lines.filter_map(|line| line.split('"').nth(1));
             texts.extend(written.filter(|text| text.contains(command)));
             assert!(texts.len() > before, "명령줄의 글에 없음: {command}");
         }
+        // 문구 셋은 두 곳에 있다. 한쪽만 고쳐도 알아챈다.
+        assert_eq!(texts.len(), APP_WORDS.len() + 3, "{texts:#?}");
         for text in texts {
             let shown = for_app(text);
             for command in ["homevpn ", "connect", "scripts"] {
