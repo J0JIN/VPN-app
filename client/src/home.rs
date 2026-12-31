@@ -64,12 +64,12 @@ pub fn alive(home: &Home) -> bool {
         && (0..3).any(|_| net::ping(home.tunnel_check_ip))
 }
 
-fn relay_bytes_path(config: &Config) -> PathBuf {
+pub fn relay_bytes_path(config: &Config) -> PathBuf {
     config.state_dir.join("relay_bytes")
 }
 
 /// 상태 파일과 따로 두고 fsync하지 않는다. 어댑터와 같은 스레드라 디스크를 기다리면 그동안 온 패킷을 잃는다.
-fn store_relay_bytes(config: &Config, bytes: u64) {
+pub fn store_relay_bytes(config: &Config, bytes: u64) {
     let _ = std::fs::write(relay_bytes_path(config), bytes.to_string());
 }
 

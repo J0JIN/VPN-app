@@ -82,13 +82,30 @@ fn load_config() -> Result<Config, String> {
 }
 
 fn state_path(config: &Config) -> PathBuf {
-    config.state_dir.join("state.json")
+    state_file_in(&config.state_dir)
 }
+
+fn state_file_in(state_dir: &Path) -> PathBuf {
+    state_dir.join("state.json")
+}
+
+/// 연결 프로세스가 state_dir에 쓰는 파일 전부. 연결하기 전에 검사하므로 쓰는 파일을 늘리면 여기에도 넣는다.
+#[cfg(windows)]
+fn written_paths(config: &Config) -> [PathBuf; 3] {
+    let state = state_path(config);
+    let temporary = net::temporary_path(&state);
+    [state, temporary, home::relay_bytes_path(config)]
+}
+
+/// 해제할 때 지우기 전에 상태 파일의 앞부분에 덮어쓰는 표시. 뒤에는 옛 내용이 남는다. 전원이 끊겨 지운 파일이 되살아나도 해제된 것으로 읽는다.
+/// scripts/windows-unblock.ps1도 같은 값을 쓴다.
+const RELEASED: &str = "RELEASED";
 
 fn load_saved(config: &Config) -> Result<Option<Saved>, String> {
     let path = state_path(config);
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
+    match fs::read(&path) {
+        Ok(bytes) if bytes.starts_with(RELEASED.as_bytes()) => Ok(None),
+        Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| format!("상태 파일 {} 해석 실패: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -110,6 +127,43 @@ fn write_durable(config: &Config, path: &Path, text: &str) -> Result<(), String>
 fn store(config: &Config, saved: &Saved) -> Result<(), String> {
     let text = serde_json::to_string_pretty(saved).expect("상태는 항상 JSON으로 바뀜");
     write_durable(config, &state_path(config), &text)
+}
+
+/// 해제한 뒤 상태 파일을 지운다. 지우기만 하면 곧바로 전원이 끊겼을 때 되살아나므로 먼저 표시를 쓴다.
+/// 관리자 권한으로 쓰므로 trusted가 받아들인 파일에만 쓴다. 표시를 쓰지 못해도 지운다. 여기서 멈추면 해제가 끝나지 않는다.
+#[cfg(windows)]
+fn forget_state(
+    path: &Path,
+    trusted: impl FnOnce(&Path) -> Result<(), String>,
+    warn: impl FnOnce(&str),
+) -> Result<(), String> {
+    let missing = matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    if missing {
+        return Ok(());
+    }
+    if let Err(error) =
+        trusted(path).and_then(|()| mark_released(path).map_err(|error| error.to_string()))
+    {
+        warn(&format!("경고: 해제한 것을 상태 파일에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 막힌 것으로 보일 수 있음. 그때는 homevpn disconnect"));
+    }
+    remove_state(path)
+}
+
+fn remove_state(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("상태 파일 삭제 실패: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 있던 파일에 덮어쓰고 디스크에 내린다. 비우고 쓰면 도중에 전원이 끊겼을 때 빈 파일이 남을 수 있다. 새 파일로 바꿔 넣으면 바꾼 이름이 디스크에 남는다는 보장이 없다.
+#[cfg(windows)]
+fn mark_released(path: &Path) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    std::io::Write::write_all(&mut file, RELEASED.as_bytes())?;
+    file.sync_all()
 }
 
 fn read_private_key(path: &Path) -> Result<[u8; 32], String> {
@@ -259,6 +313,8 @@ fn close_tunnel(_config: &Config, _saved: &mut Saved) -> Result<(), String> {
 /// 끝내 되지 않으면 돌아오지 않고, 해제는 시간이 지나 실패한다.
 #[cfg(windows)]
 fn close_tunnel(config: &Config, saved: &mut Saved) -> Result<(), String> {
+    // 켜 두면 여기서 거둔 허용을 다시 열 수 있다.
+    net::stop_watching();
     // 지울 터널이 없으면 기다릴 까닭도 없다. 기다리면 차단을 걸 수 없는 PC에서 실패한 연결이 끝나지 않는다.
     if !net::has_tunnel() {
         return net::remove_tunnel();
@@ -373,6 +429,9 @@ fn keep_until_safe(
 
 fn connect(config: &Config, name: &str, mode: PathMode) -> Result<ExitCode, String> {
     config.check_names()?;
+    // 연결하는 동안 관리자 권한으로 이 폴더에 쓴다. 소유권을 얻기 전에 거부해 도는 연결을 건드리지 않는다.
+    #[cfg(windows)]
+    service::check_state_dir(&config.state_dir, &written_paths(config))?;
     if let Some(home) = config.homes.get(name) {
         #[cfg(windows)]
         net::claim_connection()?;
@@ -539,7 +598,8 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
         }
     }
     // 앞 단계가 실패했으면 차단표를 남겨 평문으로 나가지 않게 한다. 다시 disconnect하면 이어서 정리한다.
-    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다(터널 허용을 더할 때의 엔진은 세지 않음).
+    // 연결 중인 connect는 검증을 마친 뒤에야 요청을 본다. 그 앞의 필터 엔진, 디스크 저장, 어댑터를 각각 5초까지 기다린다
+    // (터널 허용을 더할 때의 엔진과, 사라진 차단을 되돌리는 중이라 잠금을 기다리는 시간은 세지 않음).
     #[cfg(windows)]
     net::stop_holder(Duration::from_secs(config.connect_timeout_seconds + 15))?;
     #[cfg(windows)]
@@ -548,12 +608,10 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
     #[cfg(target_os = "linux")]
     restore_dns(config)?;
     net::remove_killswitch()?;
-    match fs::remove_file(state_path(config)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("상태 파일 삭제 실패: {error}"))
-        }
-        _ => {}
-    }
+    #[cfg(windows)]
+    forget_state(&state_path(config), service::check_admin_only, log)?;
+    #[cfg(target_os = "linux")]
+    remove_state(&state_path(config))?;
     home::forget_relay_bytes(config);
     log(if saved.is_some() {
         "DISCONNECTED"
@@ -565,8 +623,9 @@ fn disconnect(config: &Config) -> Result<ExitCode, String> {
 
 /// 연결 상태라면 터널이 살아 있는지 다시 확인해 마지막 확인 시각을 갱신한다. 조회는 터널을 바꾸지 않는다.
 /// 상주 서비스가 없으므로 조회할 때 확인하지 않으면 끊긴 터널을 연결로 보고하게 된다.
-/// record가 false면 상태 파일을 쓰지 않는다. 자주 묻는 서비스가 연결 프로세스나 disconnect의 쓰기와 겹치지 않게 한다.
-fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String> {
+/// Windows에서는 상태 파일을 쓰지 않는다. 연결 프로세스나 disconnect의 쓰기와 겹치면 지운 상태가 되살아난다.
+/// Linux의 클라우드 출구에는 연결 프로세스가 없어, 확인한 시각을 조회가 남긴다.
+fn status(config: &Config, json: bool) -> Result<ExitCode, String> {
     let mut saved = match load_saved(config) {
         Ok(saved) => saved,
         // 조회가 실패로 끝나면 화면에서 해제할 수도 없다. disconnect는 깨진 상태 파일도 정리한다.
@@ -606,7 +665,7 @@ fn status(config: &Config, json: bool, record: bool) -> Result<ExitCode, String>
             .filter(|current| current.state == State::Connected)
         {
             current.last_checked_unix = Some(now_unix());
-            if record {
+            if cfg!(target_os = "linux") {
                 store(config, current)?;
             }
             tunnel_dead = !alive;
@@ -711,19 +770,21 @@ fn main() -> ExitCode {
             #[cfg(target_os = "linux")]
             ["relay", rest @ ..] => relay::run(rest),
             ["disconnect"] => disconnect(&load_config()?),
-            ["status"] => status(&load_config()?, false, true),
-            ["status", "--json"] => status(&load_config()?, true, true),
-            #[cfg(windows)]
-            ["status", "--json", "--read-only"] => status(&load_config()?, true, false),
+            ["status"] => status(&load_config()?, false),
+            ["status", "--json"] => status(&load_config()?, true),
             #[cfg(windows)]
             ["service", "install", sid] => service::install(sid),
             #[cfg(windows)]
             ["service", "uninstall"] => service::uninstall(),
             #[cfg(windows)]
             ["service", "run", sid] => service::run(sid),
-            // 서비스가 자식으로 부른다. 설정과 상태 파일을 쓰지 않고 연결과 차단만 푼다.
+            // 서비스가 자식으로 부른다. 설정을 읽지 않고 연결과 차단을 푼다. 상태 파일은 폴더를 받았을 때만 지운다.
             #[cfg(windows)]
-            ["service", "release"] => service::release_without_files(),
+            ["service", "release"] => service::release_without_config(None),
+            #[cfg(windows)]
+            ["service", "release", state_dir] => {
+                service::release_without_config(Some(Path::new(state_dir)))
+            }
             // 서비스가 띄운다. 직접 실행하면 그 창과 함께 끝나 드라이버가 내려갈 수 있어 사용법에 적지 않는다.
             #[cfg(windows)]
             ["hold-driver"] => net::hold_driver(),
@@ -940,12 +1001,10 @@ mod tests {
         assert_eq!(stop_sending(&seoul_config(), "home", failing), Ok(()));
     }
 
-    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
-    #[test]
-    fn damaged_state_file_is_never_read_as_disconnected() {
+    pub fn state_fixture(name: &str) -> (Config, Saved) {
         let config = Config {
             private_key_file: PathBuf::new(),
-            state_dir: std::env::temp_dir().join(format!("homevpn-state-{}", std::process::id())),
+            state_dir: std::env::temp_dir().join(format!("homevpn-{name}-{}", std::process::id())),
             connect_timeout_seconds: 1,
             exits: Default::default(),
             homes: Default::default(),
@@ -959,6 +1018,13 @@ mod tests {
             error: None,
             path: None,
         };
+        (config, saved)
+    }
+
+    /// 쓰다 만 상태 파일이 꺼짐으로 읽히면 안 된다. 어디서 잘려도, 0으로 채워져도 읽기 실패다.
+    #[test]
+    fn damaged_state_file_is_never_read_as_disconnected() {
+        let (config, saved) = state_fixture("state");
         let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
         let read = |bytes: &[u8]| {
             fs::write(state_path(&config), bytes).unwrap();
@@ -976,5 +1042,123 @@ mod tests {
         assert!(report.killswitch_active);
         let report = plan::unreadable("깨짐".into(), false);
         assert!(report.error.unwrap().contains(plan::UNPROTECTED));
+    }
+
+    /// 앞에 있는 다 쓰인 표시만 해제된 것이다. 쓰다 만 표시는 읽기 실패이고, 다른 자리의 표시는 뜻이 없다.
+    #[test]
+    fn only_a_complete_mark_is_read_as_released() {
+        let (config, saved) = state_fixture("released");
+        let path = state_path(&config);
+        let text = serde_json::to_string_pretty(&saved).unwrap().into_bytes();
+        for length in 1..RELEASED.len() {
+            let half = [&RELEASED.as_bytes()[..length], &text[length..]].concat();
+            fs::write(&path, half).unwrap();
+            assert!(load_saved(&config).is_err(), "표시를 {length}바이트만 씀");
+        }
+        for start in 1..=text.len() {
+            let elsewhere = [&text[..start], RELEASED.as_bytes(), &text[start..]].concat();
+            fs::write(&path, elsewhere).unwrap();
+            assert_ne!(
+                load_saved(&config),
+                Ok(None),
+                "표시가 {start}바이트 뒤에 있음"
+            );
+        }
+        let rest = &text[RELEASED.len()..];
+        fs::write(&path, [RELEASED.as_bytes(), rest].concat()).unwrap();
+        assert_eq!(load_saved(&config), Ok(None));
+        fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
+    /// 표시는 파일을 비우지 않고 앞부분에만 쓴다.
+    #[cfg(windows)]
+    #[test]
+    fn the_mark_overwrites_only_the_beginning() {
+        let (config, saved) = state_fixture("mark");
+        store(&config, &saved).unwrap();
+        let path = state_path(&config);
+        let text = fs::read(&path).unwrap();
+        mark_released(&path).unwrap();
+        let rest = &text[RELEASED.len()..];
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [RELEASED.as_bytes(), rest].concat()
+        );
+        fs::remove_dir_all(&config.state_dir).unwrap();
+
+        let script = include_str!("../../scripts/windows-unblock.ps1");
+        assert!(script.contains(&format!("'{RELEASED}'")));
+    }
+
+    /// 지운 뒤에도 내용을 볼 수 있게 같은 파일에 이름을 하나 더 붙여 둔다.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_state_is_marked_only_where_it_is_trusted() {
+        let (config, saved) = state_fixture("forget");
+        let path = state_path(&config);
+        let kept = config.state_dir.join("kept");
+        for (trusted, refuses) in [(true, false), (false, true)] {
+            store(&config, &saved).unwrap();
+            fs::hard_link(&path, &kept).unwrap();
+            let before = fs::read(&kept).unwrap();
+            let warnings = std::cell::Cell::new(0);
+            let warn = |_: &str| warnings.set(warnings.get() + 1);
+            if trusted {
+                forget_state(&path, |_| Ok(()), warn).unwrap();
+            } else {
+                // 임시 폴더는 일반 사용자가 바꿀 수 있다.
+                forget_state(&path, service::check_admin_only, warn).unwrap();
+            }
+            assert!(!path.exists());
+            assert_eq!(fs::read(&kept).unwrap() == before, refuses);
+            assert_eq!(warnings.get() == 1, refuses);
+            fs::remove_file(&kept).unwrap();
+        }
+        // 없는 파일은 알릴 것이 없다.
+        let unexpected = |_: &str| panic!("없는 파일에 경고함");
+        forget_state(&path, |_| Err("부르면 안 됨".into()), unexpected).unwrap();
+        fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
+    /// 이 설정에는 reach_check가 없다. 거부가 빠져도 소유권을 얻기 전에 그 오류로 끝나므로 이 PC의 차단을 건드리지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn an_untrusted_state_dir_is_refused_before_anything_changes() {
+        let (mut config, _) = state_fixture("refused");
+        fs::remove_dir_all(&config.state_dir).unwrap();
+        config.exits = seoul_config().exits;
+        let error = connect(&config, "seoul", PathMode::Auto).unwrap_err();
+        assert!(error.contains("관리자만 바꿀 수 있어야"), "{error}");
+        assert!(!config.state_dir.exists());
+    }
+
+    /// 상태 파일 자리에 폴더가 있으면 바꿔 넣기가 실패해 임시 파일이 남는다. 그래서 쓰는 파일이 모두 보인다.
+    #[cfg(windows)]
+    #[test]
+    fn every_file_a_connection_writes_is_checked() {
+        let (config, saved) = state_fixture("written");
+        fs::create_dir(state_path(&config)).unwrap();
+        assert!(store(&config, &saved).is_err());
+        home::store_relay_bytes(&config, 1);
+        let mut written: Vec<PathBuf> = fs::read_dir(&config.state_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        written.sort();
+        let mut checked = written_paths(&config);
+        checked.sort();
+        assert_eq!(written, checked);
+        fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
+    /// 조회의 나머지(차단 읽기)는 권한에 따라 실패할 수 있어 결과는 보지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn status_does_not_write_the_state() {
+        let (config, saved) = state_fixture("status");
+        store(&config, &saved).unwrap();
+        let _ = status(&config, false);
+        assert_eq!(load_saved(&config), Ok(Some(saved)));
+        fs::remove_dir_all(&config.state_dir).unwrap();
     }
 }

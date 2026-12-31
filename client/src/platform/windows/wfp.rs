@@ -63,14 +63,13 @@ const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// 바꾼 필터를 디스크에 내려쓴다. Windows는 레지스트리에 바로 쓰지만 디스크에는 늦게 내리므로, 그 사이 전원이 끊기면
 /// 재부팅 뒤에 건 차단이 없거나 푼 차단이 되살아난다(가상 머신에서 확인).
-fn flush() -> Result<(), String> {
+fn flush() -> Result<String, String> {
     let started = Instant::now();
     within(FLUSH_WAIT, || flush_key(STORE))??;
-    crate::log(&format!(
+    Ok(format!(
         "차단 설정을 디스크에 저장함({}ms)",
         started.elapsed().as_millis()
-    ));
-    Ok(())
+    ))
 }
 
 fn flush_key(path: &str) -> Result<(), String> {
@@ -423,6 +422,12 @@ fn remove_all(engine: &Engine) -> Result<(), String> {
 /// 이전 차단표를 지우고 새로 거는 것을 한 트랜잭션으로 한다. 반복 적용해도 규칙이 겹치지 않고, 그 사이 차단이 빈틈 없이 유지된다.
 /// 디스크에 내려쓰지 못하면 실패한다. 그때도 차단은 걸려 있다.
 pub fn apply(rules: &[Rule]) -> Result<(), String> {
+    crate::log(&apply_quietly(rules)?);
+    Ok(())
+}
+
+/// 저장했다는 글을 적지 않고 돌려준다. 다른 프로그램이 계속 지우면 감시가 매초 부르기 때문이다.
+pub fn apply_quietly(rules: &[Rule]) -> Result<String, String> {
     let engine = Engine::open()?;
     let app_id = AppId::current()?;
     engine.transaction(|engine| {
@@ -453,35 +458,59 @@ pub fn apply(rules: &[Rule]) -> Result<(), String> {
 
 /// 터널 어댑터로 나가는 IPv4 허용. 놓으면 세션이 닫히며 지워진다.
 /// 다른 프로세스가 차단표를 지우면 이 필터도 함께 지워진다(remove_all). 연결 프로세스를 먼저 끝내는 순서로만 막는다.
-pub struct TunnelPermit(#[allow(dead_code)] Engine);
+pub struct TunnelPermit {
+    engine: Engine,
+    luid: u64,
+}
 
 impl TunnelPermit {
     pub fn add(luid: u64) -> Result<Self, String> {
         let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+        let permit = TunnelPermit { engine, luid };
+        permit.renew()?;
+        Ok(permit)
+    }
+
+    /// 차단표를 다시 걸면 함께 지워지므로 같은 세션에 다시 넣는다. 실패해도 세션은 남아 다음에 다시 할 수 있다.
+    pub fn renew(&self) -> Result<(), String> {
         let app_id = AppId::current()?;
-        let rule = tunnel_rule(luid);
-        add_filter(&engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
-        Ok(TunnelPermit(engine))
+        let rule = tunnel_rule(self.luid);
+        self.engine.transaction(|engine| {
+            remove_filters(engine, TUNNEL_KEY..TUNNEL_KEY + 1)?;
+            add_filter(engine, TUNNEL_KEY, &rule, FWPM_FILTER_FLAG_NONE, &app_id)
+        })
     }
 }
 
 /// 집 출구의 단계별 허용. 놓으면 세션이 닫히며 지워진다. 차단표를 건 뒤에 연다.
-pub struct HomePermits(Engine);
+pub struct HomePermits {
+    engine: Engine,
+    rules: Vec<Rule>,
+}
 
 impl HomePermits {
     pub fn open() -> Result<Self, String> {
-        Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC).map(HomePermits)
+        Ok(HomePermits {
+            engine: Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?,
+            rules: Vec::new(),
+        })
     }
 
     /// 이전 단계의 허용을 새 허용으로 한 번에 바꾼다. 차단 필터는 건드리지 않는다.
-    pub fn replace(&self, rules: &[Rule]) -> Result<(), String> {
+    pub fn replace(&mut self, rules: Vec<Rule>) -> Result<(), String> {
         if rules.len() > HOME_KEYS.len() {
             return Err(format!("단계별 허용이 너무 많음({}개)", rules.len()));
         }
+        self.rules = rules;
+        self.renew()
+    }
+
+    /// 차단표를 다시 걸면 함께 지워지므로 마지막 단계의 허용을 다시 넣는다.
+    pub fn renew(&self) -> Result<(), String> {
         let app_id = AppId::current()?;
-        self.0.transaction(|engine| {
+        self.engine.transaction(|engine| {
             remove_filters(engine, HOME_KEYS)?;
-            for (index, rule) in HOME_KEYS.zip(rules) {
+            for (index, rule) in HOME_KEYS.zip(&self.rules) {
                 add_filter(engine, index, rule, FWPM_FILTER_FLAG_NONE, &app_id)?;
             }
             Ok(())
@@ -492,11 +521,11 @@ impl HomePermits {
 /// 디스크에 내려쓰지 못해도 차단은 이미 풀렸으므로 성공하고 경고만 남긴다.
 pub fn remove() -> Result<(), String> {
     Engine::open()?.transaction(remove_all)?;
-    if let Err(error) = flush() {
-        crate::log(&format!(
+    crate::log(&flush().unwrap_or_else(|error| {
+        format!(
             "경고: 차단은 풀었지만 디스크에 저장하지 못함({error}). 곧바로 PC가 꺼지면 다시 켰을 때 인터넷이 막혀 있을 수 있음. 그때는 homevpn disconnect나 scripts\\windows-unblock.ps1"
-        ));
-    }
+        )
+    }));
     Ok(())
 }
 

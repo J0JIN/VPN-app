@@ -8,9 +8,11 @@ mod requests;
 
 use crate::net::{self, wide};
 use access::User;
+pub use access::{check_admin_only, check_state_dir};
 pub use commands::stop_starting;
 use commands::Commands;
 use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -320,9 +322,9 @@ fn check_files() -> Result<(), String> {
     let program =
         std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
     // 실행 파일 옆에 새 DLL을 넣을 수 있어도 안 된다.
-    access::check_admin_only(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
-    access::check_admin_only(&program)?;
-    access::check_admin_only(&program.with_file_name("wireguard.dll"))?;
+    access::check_program(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
+    access::check_program(&program)?;
+    access::check_program(&program.with_file_name("wireguard.dll"))?;
     let config = std::path::PathBuf::from(crate::config_path());
     let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
     access::check_admin_only(directory)?;
@@ -406,14 +408,71 @@ fn release() -> Result<(), String> {
         Ok(config) => crate::disconnect(&config).map(|_| ()),
         Err(error) => {
             crate::log(&format!("{error}. 차단만 풀고 상태 파일은 남김"));
-            release_without_files().map(|_| ())
+            release_without_config(None).map(|_| ())
         }
     }
 }
 
-/// 설정을 읽지 못하거나 믿을 수 없어도 연결과 차단은 풀 수 있다. 파일은 건드리지 않는다.
-pub fn release_without_files() -> Result<ExitCode, String> {
-    net::stop_holder(STATE_TIMEOUT)?;
-    net::remove_killswitch()?;
+/// 설정을 읽지 못하거나 믿을 수 없어도 연결과 차단은 풀 수 있다. 상태 파일은 그 폴더를 알 때만 지운다.
+pub fn release_without_config(state_dir: Option<&Path>) -> Result<ExitCode, String> {
+    let released = net::stop_holder(STATE_TIMEOUT).and_then(|()| net::remove_killswitch());
+    forget_released_state(released, state_dir, check_state_dir)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// 연결을 끝내고 차단까지 지운 뒤에만 상태 파일을 지운다. 소유권을 쥐고 있어 그 파일을 쓸 다른 연결은 없다.
+/// 그 사이 폴더를 믿을 수 없게 됐으면 파일을 그대로 남긴다. 해제는 이미 됐으므로 지우지 못해도 실패가 아니다.
+fn forget_released_state(
+    released: Result<(), String>,
+    state_dir: Option<&Path>,
+    trusted: impl FnOnce(&Path, &[PathBuf]) -> Result<(), String>,
+) -> Result<(), String> {
+    released?;
+    let Some(state_dir) = state_dir else {
+        return Ok(());
+    };
+    let path = crate::state_file_in(state_dir);
+    let forgotten = trusted(state_dir, std::slice::from_ref(&path))
+        .and_then(|()| crate::forget_state(&path, |_| Ok(()), crate::log));
+    if let Err(error) = forgotten {
+        crate::log(&format!("상태 파일을 남김: {error}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_state_is_forgotten_only_after_a_release_in_a_trusted_folder() {
+        let (config, saved) = crate::tests::state_fixture("release");
+        let directory = Some(config.state_dir.as_path());
+        let path = crate::state_file_in(&config.state_dir);
+        crate::store(&config, &saved).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let unchanged = || std::fs::read(&path).is_ok_and(|now| now == before);
+
+        let failed = || Err("차단이 남음".to_string());
+        assert_eq!(
+            forget_released_state(failed(), directory, |_, _| Ok(())),
+            failed()
+        );
+        assert!(unchanged());
+        assert_eq!(forget_released_state(Ok(()), None, |_, _| Ok(())), Ok(()));
+        assert!(unchanged());
+        // 임시 폴더는 일반 사용자가 바꿀 수 있다.
+        assert_eq!(
+            forget_released_state(Ok(()), directory, check_state_dir),
+            Ok(())
+        );
+        assert!(unchanged());
+
+        assert_eq!(
+            forget_released_state(Ok(()), directory, |_, _| Ok(())),
+            Ok(())
+        );
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
 }
