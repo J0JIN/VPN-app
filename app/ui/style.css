@@ -49,6 +49,8 @@ button:focus-visible,summary:focus-visible,h1:focus-visible{outline:2px solid va
 .na{color:var(--text2)}
 details{margin-top:4px;color:var(--text2);font-size:12px;user-select:text}
 summary{cursor:pointer}
+/* 줄 간격이 좁아 바깥으로 띄운 테두리가 위아래 글에 겹친다. */
+summary:focus-visible{outline-offset:0}
 
 .hero{padding:8px 20px 12px;display:flex;flex-direction:column;gap:6px}
 .hero .badge{width:44px;height:44px;margin-bottom:2px}
