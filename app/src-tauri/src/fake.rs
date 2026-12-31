@@ -10,7 +10,8 @@
 //!   path direct|relay
 //!   rules on|off                           차단 규칙(off면 보호되지 않음. 꺼짐에서 on이면 꺼짐인데 차단이 남음)
 //!   wait on|off                            차단됨인데 서비스가 스스로 복구를 기다리는 구간
-//!   next direct|relay|fail|stay            다음 연결의 결과(stay는 연결 중에 머문다)
+//!   next direct|relay|fail|stay|stop       다음 연결의 결과(stay는 연결 중에 머문다.
+//!                                          stop은 받아들여진 뒤 12초 동안 시작하는 중이다가 말없이 앞의 꺼짐으로 돌아온다)
 //!   leave fast|never|instant               해제에 걸리는 시간(서울 연결의 취소는 fast여도 느리다.
 //!                                          instant는 해제하는 중을 보이지 않고 바로 꺼진다)
 //!   pending connect|long|off               다른 곳에서 시작한 연결을 서비스가 막 받은 때(10초 동안, long은 30초. 상태는 그대로 둔다)
@@ -18,6 +19,9 @@
 //!   tray <항목의 글>                         트레이 메뉴의 그 항목을 누른 것처럼 한다(예: tray 연결 해제…)
 //!   tray (창 닫기)                           창의 닫기 단추를 누른 것처럼 한다
 //!   fail connect|disconnect|start          다음 그 명령이 실패한다
+//!   fail disabled                          다음 서비스 시작이 "사용 안 함"으로 실패한다
+//!   fail held                              다음 연결이나 해제가 driver_not_held로 실패하고 차단됨으로 남는다
+//!   fail unconfirmed                       다음 연결이나 해제가 block_not_confirmed로 실패하고 차단 없는 차단됨으로 남는다
 //!   lose connect|disconnect                다음 그 명령이 답 없이 끊긴다(가짜에서는 명령도 실행되지 않는다)
 
 use std::sync::Mutex;
@@ -29,6 +33,7 @@ use crate::service::{
 
 const START_TIME: Duration = Duration::from_secs(1);
 const CONNECT_TIME: Duration = Duration::from_secs(3);
+const STOP_TIME: Duration = Duration::from_secs(12);
 const LEAVE_TIME: Duration = Duration::from_secs(1);
 const CLOUD_CANCEL_TIME: Duration = Duration::from_secs(6);
 
@@ -208,6 +213,25 @@ impl Fake {
         self.service.is_empty() || self.service == "ok"
     }
 
+    /// 드라이버를 내리지 못한 서비스는 차단을 둔 채 멈춘다.
+    fn not_held(&mut self) -> Refused {
+        if let Some(active) = &mut self.active {
+            active.state = ActiveState::Blocked;
+        }
+        Refused::NotHeld(
+            "WireGuard 드라이버를 안전하게 내릴 수 없음. 차단은 유지됨. PC를 다시 시작한 뒤 해제할 것".into(),
+        )
+    }
+
+    /// 차단을 확인하지 못한 서비스는 터널을 둔 채 멈춘다. 차단표는 없다.
+    fn not_confirmed(&mut self) -> Refused {
+        if let Some(active) = &mut self.active {
+            active.state = ActiveState::Blocked;
+            active.killswitch_active = false;
+        }
+        Refused::NotConfirmed("차단이 걸려 있는지 확인하지 못해 멈춤".into())
+    }
+
     fn failing(&mut self, command: &str) -> bool {
         if self.fail.as_deref() == Some(command) {
             self.fail = None;
@@ -316,6 +340,12 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
         if fake.lose.take_if(|lose| lose == "connect").is_some() {
             return Err(Refused::Unknown);
         }
+        if fake.failing("held") {
+            return Err(fake.not_held());
+        }
+        if fake.failing("unconfirmed") {
+            return Err(fake.not_confirmed());
+        }
         if fake.failing("connect") {
             return Err(Refused::NoConfig("설정 오류: exits.seoul.endpoint".into()));
         }
@@ -331,6 +361,10 @@ pub fn connect(exit: &str) -> Result<(), Refused> {
             .is_some_and(|active| active.state != ActiveState::Blocked)
         {
             return Err(Refused::Failed("이미 연결돼 있음".into()));
+        }
+        if fake.next == "stop" {
+            fake.starting_until = Some(Instant::now() + STOP_TIME);
+            return Ok(());
         }
         fake.off_rules = false;
         fake.lost = false;
@@ -350,6 +384,12 @@ pub fn disconnect(seen: Option<ActiveState>, _wait: Duration) -> Result<(), Refu
         }
         if fake.lose.take_if(|lose| lose == "disconnect").is_some() {
             return Err(Refused::Unknown);
+        }
+        if fake.failing("held") {
+            return Err(fake.not_held());
+        }
+        if fake.failing("unconfirmed") {
+            return Err(fake.not_confirmed());
         }
         if fake.failing("disconnect") {
             return Err(Refused::Failed("차단표 삭제 실패".into()));
@@ -407,6 +447,11 @@ pub fn health() -> Health {
 
 pub fn start() -> Result<(), Refused> {
     with(|fake| {
+        if fake.failing("disabled") {
+            return Err(Refused::Disabled(
+                "서비스를 사용할 수 없도록 설정했습니다. (os error 1058)".into(),
+            ));
+        }
         if fake.failing("start") {
             return Err(Refused::Failed("서비스 시작 실패(접근 거부)".into()));
         }

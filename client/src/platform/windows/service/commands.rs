@@ -111,6 +111,54 @@ fn failed(failure: &Failure, killswitch: impl FnOnce() -> Result<bool, String>) 
     response
 }
 
+/// 명령줄의 글에 나오는 명령과 앱 사용자에게 할 말. 낱말로 바꾸면 파일 이름과 Windows의 오류까지 바뀌므로 문구로 찾는다.
+const APP_WORDS: [(&str, &str); 10] = [
+    (
+        "homevpn disconnect 뒤 다시 연결할 것",
+        "해제한 뒤 다시 연결할 것",
+    ),
+    ("disconnect하면 풀림", "해제하면 풀림"),
+    ("disconnect하면 정리됨", "해제하면 정리됨"),
+    ("다시 connect하거나 disconnect", "다시 연결하거나 해제할 것"),
+    (
+        "계속되면 disconnect 뒤 다시 connect",
+        "계속되면 해제한 뒤 다시 연결할 것",
+    ),
+    (
+        "homevpn status로 확인하고, 끊으려면 homevpn disconnect",
+        "잠시 뒤 상태를 다시 보고, 끊으려면 해제할 것",
+    ),
+    (
+        "출구를 바꾸려면 먼저 homevpn disconnect",
+        "출구를 바꾸려면 먼저 해제할 것",
+    ),
+    (
+        "터널을 유지하는 connect 프로세스",
+        "터널을 유지하는 연결 프로세스",
+    ),
+    ("잠시 뒤 다시 homevpn disconnect", "잠시 뒤 다시 해제할 것"),
+    (
+        "scripts/fetch-wireguard-nt.ps1로 받아 실행 파일 옆에 둘 것",
+        "HomeVPN을 다시 설치할 것",
+    ),
+];
+
+fn use_app_words(response: &mut Value) {
+    for place in ["/error", "/status/error"] {
+        if let Some(Value::String(text)) = response.pointer_mut(place) {
+            *text = for_app(text);
+        }
+    }
+}
+
+fn for_app(text: &str) -> String {
+    APP_WORDS
+        .iter()
+        .fold(text.to_string(), |text, (command, words)| {
+            text.replace(command, words)
+        })
+}
+
 /// 차단이 없는 CONNECTING은 화면에 차단이 사라진 것으로 보인다. 아직 걸지 않은 것은 pending으로 구분해 준다.
 fn status_answer(observed: &Observed, status: Value) -> Value {
     if observed.starting && !observed.killswitch_active {
@@ -126,6 +174,7 @@ impl Commands {
             .handle(line)
             .unwrap_or_else(|failure| failed(&failure, net::killswitch_leftover));
         response["ok"] = response.get("error").is_none().into();
+        use_app_words(&mut response);
         response.to_string()
     }
 
@@ -848,6 +897,43 @@ mod tests {
             "설정에 없는 출구: x"
         );
         assert_eq!(reason(b""), "homevpn이 이유 없이 끝남");
+    }
+
+    /// 명령줄의 글을 고쳐 표와 어긋나면 앱에 명령이 그대로 나온다.
+    #[test]
+    fn answers_do_not_tell_app_users_to_type_commands() {
+        let sources = [
+            include_str!("../../../main.rs"),
+            include_str!("../../../home.rs"),
+            include_str!("../../../plan.rs"),
+            include_str!("../mod.rs"),
+            include_str!("../tunnel.rs"),
+        ];
+        let mut texts = Vec::new();
+        for (command, _) in APP_WORDS {
+            let before = texts.len();
+            // 줄마다 첫 따옴표 안의 글만 본다.
+            let lines = sources.iter().flat_map(|source| source.lines());
+            let written = lines.filter_map(|line| line.split('"').nth(1));
+            texts.extend(written.filter(|text| text.contains(command)));
+            assert!(texts.len() > before, "명령줄의 글에 없음: {command}");
+        }
+        // 문구 셋은 두 곳에 있다. 한쪽만 고쳐도 알아챈다.
+        assert_eq!(texts.len(), APP_WORDS.len() + 3, "{texts:#?}");
+        for text in texts {
+            let shown = for_app(text);
+            for command in ["homevpn ", "connect", "scripts"] {
+                assert!(!shown.contains(command), "{shown}");
+            }
+        }
+        // 명령이 아닌 것은 그대로 둔다.
+        let other = "service-connect.json 쓰기 실패: connection refused";
+        assert_eq!(for_app(other), other);
+        let mut answer =
+            json!({"error": "disconnect하면 풀림", "status": {"error": "disconnect하면 풀림"}});
+        use_app_words(&mut answer);
+        assert_eq!(answer["error"], "해제하면 풀림");
+        assert_eq!(answer["status"]["error"], "해제하면 풀림");
     }
 
     #[test]

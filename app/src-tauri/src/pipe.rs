@@ -191,6 +191,8 @@ pub fn read_command(line: &str) -> Result<(), Refused> {
         Some("busy") => Refused::Busy,
         Some("state_changed") => Refused::Stale(sentence),
         Some("no_config" | "bad_config") => Refused::NoConfig(sentence),
+        Some("driver_not_held") => Refused::NotHeld(sentence),
+        Some("block_not_confirmed") => Refused::NotConfirmed(sentence),
         _ => Refused::Failed(sentence),
     })
 }
@@ -380,6 +382,14 @@ mod tests {
         assert_eq!(
             read_command(&refused(r#""no_config""#)),
             Err(Refused::NoConfig("문장".into()))
+        );
+        assert_eq!(
+            read_command(&refused(r#""driver_not_held""#)),
+            Err(Refused::NotHeld("문장".into()))
+        );
+        assert_eq!(
+            read_command(&refused(r#""block_not_confirmed""#)),
+            Err(Refused::NotConfirmed("문장".into()))
         );
         for kind in ["null", r#""새 종류""#] {
             assert_eq!(
