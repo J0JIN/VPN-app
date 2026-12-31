@@ -1276,7 +1276,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
         "아래에서 차단을 풀 수 있습니다."
     };
     let retry = if below.release { RETRY_BELOW } else { RETRY };
-    // 누를 연결 버튼이 없으면 다시 연결하라는 말과 번호를 뺀다. 차단이 있는 것을 아는 화면에서는 푸는 길을 가리킨다.
+    // 누를 연결 버튼이 없으면 연결의 실패는 다시 연결하라는 말과 번호를 뺀다. 차단이 있는 것을 아는 화면에서는 푸는 길을 가리킨다.
     let release_instead = if matches!(
         screen,
         Screen::OffBlocked(..) | Screen::Unconfigured(_, true)
@@ -1428,10 +1428,11 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
                 Stopped::Connect => ("연결을 시작하지 못했습니다", "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."),
             };
             // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 그 화면의 해제 버튼을, 연결하려던 것이면 다시 연결을 가리킨다.
+            // 누를 연결 버튼이 없는 화면에서 멈춘 "해제 후 다시 연결"은 끄려던 것으로 친다.
             let steps = match stopped.without_connect(below) {
                 Stopped::Release | Stopped::Cancel if below.release => vec![NOT_HELD_BELOW, NOT_HELD_RESTART_SAME],
                 Stopped::Release | Stopped::Cancel => vec![NOT_HELD_AGAIN, NOT_HELD_RESTART],
-                Stopped::ReleaseThenConnect | Stopped::Connect if !below.connect => Vec::new(),
+                Stopped::Connect if !below.connect => Vec::new(),
                 Stopped::ReleaseThenConnect | Stopped::Connect => vec![NOT_HELD_CONNECT, NOT_HELD_RESTART_CONNECT],
             };
             let unblock = if steps.is_empty() { release_instead } else { "" };
@@ -1448,7 +1449,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
             };
             let steps = match stopped.without_connect(below) {
                 Stopped::Release | Stopped::Cancel => vec![retry, NOT_CONFIRMED_RESTART],
-                Stopped::ReleaseThenConnect | Stopped::Connect if !below.connect => Vec::new(),
+                Stopped::Connect if !below.connect => Vec::new(),
                 Stopped::ReleaseThenConnect | Stopped::Connect => vec![NOT_CONFIRMED_CONNECT, NOT_CONFIRMED_RESTART_CONNECT],
             };
             let unblock = if steps.is_empty() { release_instead } else { "" };
@@ -2817,6 +2818,7 @@ mod tests {
 
     #[test]
     fn 연결_버튼이_없는_화면에서_명세_15_19절의_다섯_상자는_다시_연결하라고_하지_않는다() {
+        // 표의 다섯 줄. "해제 후 다시 연결"의 해제 단계는 한 줄에 종류가 둘이다.
         let kinds = [
             (FailureKind::Connect, None),
             (FailureKind::Connect, Some(Lost::Unanswered)),
@@ -2949,6 +2951,10 @@ mod tests {
             "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
         );
         assert_eq!(
+            text(FailureKind::NotConfirmed(Stopped::ReleaseThenConnect), None),
+            "차단이 걸려 있는지 확인하지 못해 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
+        );
+        assert_eq!(
             text(FailureKind::Connect, None),
             "지금은 이 화면에서 다시 연결할 수 없습니다. 아래에서 차단을 풀 수 있습니다."
         );
@@ -3079,7 +3085,7 @@ mod tests {
             {
                 assert_eq!(step.contains("VPN 없이 열릴 수 있"), unconfirmed, "{note}");
             }
-            // 연결 버튼이 없는 화면의 연결 실패 상자에는 번호가 없어 그 경고도 없다(명세 15.19절의 3).
+            // 연결 버튼이 없는 화면에서 멈춘 연결의 상자에는 번호가 없어 그 경고도 없다(명세 15.19절의 3).
             assert_eq!(
                 said.contains("VPN 없이 열릴 수 있"),
                 unconfirmed && !failure.steps.is_empty(),
