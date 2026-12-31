@@ -143,7 +143,8 @@ const ACCEPTED_BLOCKED_SECONDS: u64 = 2;
 /// 동안은 세지 않고, 그 답이 끝난 때부터 센다.
 const ACCEPTED_WAIT_SECONDS: u64 = 40;
 
-pub fn blocked(observed: &Observed) -> bool {
+/// 차단이 있든 없든 서비스가 차단됨이라고 답했다.
+pub fn blocked_state(observed: &Observed) -> bool {
     matches!(observed, Observed::Active(active) if active.state == ActiveState::Blocked)
 }
 
@@ -352,7 +353,7 @@ impl Memory {
         if now > accepted.since + ACCEPTED_WAIT_SECONDS {
             return None;
         }
-        accepted.blocked |= blocked(next);
+        accepted.blocked |= blocked_state(next);
         match next {
             Observed::Unreachable(_) => accepted.unreached = true,
             Observed::Unstated(_) => accepted.blocked_since = None,

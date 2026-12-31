@@ -1267,6 +1267,25 @@ fn 받아들여진_연결_뒤_차단됨이던_것이_꺼지면_이_연결이_멈
     flow.worker.done(Sent::Connect, Ok(()));
     flow.poll(blocked);
     released(flow);
+    // 답이 오기 전의 조회가 화면을 바꿔도 누른 때가 차단됨이었던 것은 남는다.
+    for before_answer in [RUNNING, Svc::On(ActiveState::Connecting)] {
+        let mut flow = self::flow();
+        flow.poll(blocked);
+        flow.act("connect", Some("home"));
+        flow.poll(before_answer);
+        flow.worker.done(Sent::Connect, Ok(()));
+        released(flow);
+    }
+
+    // "해제 후 다시 연결"은 해제가 끝난 꺼짐에서 연결을 보낸다. 그 연결이 꺼짐으로 돌아오면 말한다.
+    let mut flow = self::flow();
+    flow.poll(Svc::On(ActiveState::Connected));
+    flow.act("reconnect", Some("home"));
+    flow.worker.done(Sent::Disconnect, Ok(()));
+    flow.poll(Svc::Off);
+    flow.worker.done(Sent::Connect, Ok(()));
+    flow.poll(Svc::Off);
+    assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
 }
 
 #[test]
