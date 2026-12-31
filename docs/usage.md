@@ -244,7 +244,7 @@ homevpn: home: CONNECTED (경로 direct)
 
 ### `homevpn status [--json]`
 
-CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인하고 `last_checked`를 갱신한다. 터널은 바꾸지 않는다. 응답이 없으면 그 조회 결과만 BLOCKED로 보고하고, 회복되면 다음 조회에서 CONNECTED로 돌아온다. 종료 코드는 조회에 성공하면 항상 0이다.
+CONNECTED이면 조회할 때 핸드셰이크와 터널 응답을 다시 확인하고 `last_checked`를 갱신한다. 터널은 바꾸지 않는다. 응답이 없으면 그 조회 결과만 BLOCKED로 보고하고, 회복되면 다음 조회에서 CONNECTED로 돌아온다. 종료 코드는 조회에 성공하면 항상 0이다. 확인한 시각을 Linux에서는 상태 파일에 남기고, Windows에서는 그 조회의 출력에만 넣는다.
 
 연결된 상태의 출력(실험망에서 실제 관측):
 
@@ -383,7 +383,7 @@ nft delete table inet homevpn
 
 시험판이다. 대부분 가상 머신에서 확인했고, 실제 노트북은 한 대에서만 확인했다. 클라우드 출구와 집 출구가 된다. 명령과 설정 형식은 위와 같고, 다른 점만 적는다.
 
-**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 직접 실행하는 명령은 폴더 권한을 검사하지 않는다. 서비스는 등록할 때와 요청을 받을 때마다 프로그램 폴더와 설정 폴더(안의 파일까지)를 검사한다. 관리자가 아닌 계정이 바꿀 수 있으면 등록, 연결, 상태 조회를 거부하고, 해제는 파일을 건드리지 않고 연결과 차단만 푼다. 서비스는 `HOMEVPN_CONFIG`를 쓰지 않고 늘 `C:\ProgramData\HomeVPN\config.json`을 읽는다.
+**준비.** 프로그램과 설정은 관리자만 쓸 수 있는 폴더에 둔다. 일반 사용자가 쓸 수 있는 곳에 두면 DLL이나 설정을 바꿔치기해 관리자 권한을 얻거나 다른 출구로 보낼 수 있다. 직접 실행하는 `connect`는 `state_dir`만 검사한다(아래 3번). 프로그램, 설정, 키의 폴더는 검사하지 않는다. 서비스는 등록할 때와 요청을 받을 때마다 프로그램 폴더와 설정 폴더(안의 파일까지)를 검사한다. 관리자가 아닌 계정이 바꿀 수 있으면 등록, 연결, 상태 조회를 거부하고, 해제는 파일을 건드리지 않고 연결과 차단만 푼다. 서비스는 `HOMEVPN_CONFIG`를 쓰지 않고 늘 `C:\ProgramData\HomeVPN\config.json`을 읽는다.
 
 1. 일반 창에서 빌드한다. `client` 폴더 안에서 해야 C 런타임이 정적으로 링크된다.
 
@@ -405,8 +405,33 @@ nft delete table inet homevpn
    ```
 
    마지막 줄은 개인키를 `C:\ProgramData\HomeVPN\private.key`에 만들고 공개키만 출력한다. 그 공개키를 게이트웨이에 등록한다.
-3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다. 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
-4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다.
+3. 설정 파일을 `C:\ProgramData\HomeVPN\config.json`에 두고 `state_dir`도 그 아래로 정한다(예: `"state_dir": "C:\\ProgramData\\HomeVPN\\state"`. 폴더는 연결할 때 생긴다). 다른 곳의 파일은 옮기지 말고 복사한다. 옮긴 파일은 원래 권한을 그대로 가져온다.
+   - `state_dir`이 관리자만 바꿀 수 있는 폴더가 아니면 `connect`가 시스템을 바꾸기 전에 거부한다(`관리자만 바꿀 수 있어야 씀`, 종료 코드 2). 연결이 쓰는 파일(`state.json`, `state.tmp`, `relay_bytes`)이 이미 있으면 그것도 본다. 상대 경로와 `..`이 든 경로도 거부한다. `status`와 `disconnect`는 그대로 된다.
+   - Windows가 없는 드라이브(`D:` 등)에 두면 그 드라이브 최상위의 권한도 본다. 최상위의 권한을 바꾼 드라이브나 권한이 없는 파일 시스템(FAT 등)에서는 거부될 수 있다. 그때는 드라이브의 권한을 바꾸지 말고 위의 폴더로 복사한다(프로그램은 `C:\Program Files` 아래). 서비스가 보는 프로그램과 키의 폴더도 같다. 네트워크 드라이브나 다른 폴더를 드라이브로 보이게 한 곳에는 두지 않는다.
+   - 전에 다른 폴더를 쓰고 있었으면: 지금 설정으로 먼저 `homevpn disconnect` → 위 2번대로 폴더를 만듦(이미 2번대로 만들어 설정과 키를 두었으면 `state_dir`만 고치고 끝) → 설정과 키, 인증서를 새 폴더로 **복사** → 설정의 `state_dir`과 파일 경로를 새 폴더로 고침 → 다시 `connect`.
+4. `icacls C:\ProgramData\HomeVPN /T`에 SYSTEM과 Administrators만 나오는지 확인한다. 소유자는 여기에 나오지 않으므로 따로 본다. 모두 `BUILTIN\Administrators`(또는 `NT AUTHORITY\SYSTEM`)여야 한다.
+
+   ```
+   Get-Acl C:\ProgramData\HomeVPN | Format-Table PSChildName, Owner
+   Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force | Get-Acl | Format-Table PSChildName, Owner
+   ```
+
+   고치기 전에 폴더 안에 링크가 있는지 본다. 아래의 고치는 줄은 링크를 따라가 **HomeVPN 폴더 밖의 권한까지 바꾼다**. `다른 곳을 가리키는 링크`로 거부될 때도 이것으로 찾는다.
+
+   ```
+   Get-ChildItem C:\ProgramData\HomeVPN -Recurse -Force -Attributes ReparsePoint | Format-Table Mode, FullName
+   ```
+
+   나오면 링크만 지우고(폴더는 `cmd /c rmdir "<경로>"`, 파일은 `cmd /c del "<경로>"`. 가리키는 쪽은 남는다) 아무것도 나오지 않을 때 이어 간다.
+
+   다른 소유자가 나오거나 `소유자가 S-1-5-21-…`로 거부되면 아래 첫 줄로 소유자를 바꾼다. 다른 계정이 나오거나 `…가 바꿀 수 있음`으로 거부되면(복사하지 않고 옮긴 파일에는 원래 권한이 남는다) 둘째 줄로 안에 든 것의 권한을 HomeVPN 폴더에서 다시 물려받게 한다. HomeVPN 폴더 자체의 권한은 바뀌지 않는다. **이 설명서대로 새로 만든 HomeVPN 폴더에만 쓴다.** 다른 폴더나 드라이브에 쓰면 그곳을 못 쓰게 될 수 있다.
+
+   ```
+   icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
+   icacls C:\ProgramData\HomeVPN\* /reset /T
+   ```
+
+   둘째 줄 뒤에도 `C:\ProgramData\HomeVPN` 자체가 걸리면 폴더를 2번대로 만들지 않은 것이다. 새로 만들어 복사한다.
 
 **집 출구를 쓰려면** 제어 서버용 기기 키와 인증서가 더 필요하다. 관리자 PowerShell에서 Git for Windows에 든 openssl로 키와 CSR을 만들고 공개키 지문을 읽는다.
 
@@ -416,7 +441,10 @@ cd C:\ProgramData\HomeVPN
 & $openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout control.key -out device.csr -subj /CN=<이름>
 & $openssl pkey -in control.key -pubout -outform DER -out control.der
 (Get-FileHash control.der).Hash.ToLower()
+icacls C:\ProgramData\HomeVPN /setowner *S-1-5-32-544 /T
 ```
+
+마지막 줄은 소유자를 Administrators로 바꾼다. 폴더 안에 링크가 있으면 그것부터 지운다(위 준비 4번). 이 openssl이 만든 파일은 관리자 창에서도 소유자가 사용자 계정이 될 수 있고, 그러면 서비스가 거부한다.
 
 `device.csr`과 지문, WireGuard 공개키를 관리자에게 주고 기기 인증서와 CA 인증서를 받아 같은 폴더에 복사한다(절차는 아래 "기기 승인"). `control.key`는 이 PC 밖으로 보내지 않는다. 설정의 `homes`에는 이 파일들의 Windows 경로를 적는다(JSON이라 `\\`로 쓴다).
 
@@ -450,7 +478,7 @@ cd C:\ProgramData\HomeVPN
   - `차단은 걸었지만 디스크에 저장하지 못함`: 연결은 멈추고 막힌 채(BLOCKED)로 끝난다. 지금은 막혀 있지만 PC가 갑자기 꺼지면 다시 켰을 때 차단이 없을 수 있다. 다시 `connect`하거나 `disconnect`한다.
   - `경고: 차단은 풀었지만 디스크에 저장하지 못함`: 해제는 끝났다. 곧바로 PC가 꺼지면 다시 켰을 때 인터넷이 막혀 있을 수 있다. 그때는 `disconnect`나 복구 스크립트를 실행한다. 이 경고는 명령줄 출력과 `disconnect.log`에만 남고 화면에는 나오지 않는다.
   - 해제할 때와 복구 스크립트에 `-StateDir`을 주었을 때는 상태 파일을 지우기 전에 해제됨 표시를 써서 디스크에 내린다. 직후에 전원이 끊겨 파일이 되살아나도 꺼짐으로 보이게 하려는 것이다. 가상 머신에서 해제나 복구 스크립트 뒤 2초 안에 전원을 30번 끊어, 막힘으로 되살아난 것은 0번이었다. 해제 직후만 견주면 이 표시가 없던 이전 판은 6번 중 3번, 지금은 12번 중 0번이다.
-  - 그래도 해제의 답이 나오기 전에 전원이 끊기거나, 표시를 쓰지 못했다는 경고(`해제한 것을 상태 파일에 저장하지 못함`)가 나온 직후에 끊기면, 인터넷은 되는데 상태가 `BLOCKED`(`killswitch_active: false`)로 남을 수 있다. 이 경고도 명령줄이나 스크립트의 출력과 `disconnect.log`에만 남고 화면에는 나오지 않는다. `disconnect`를 한 번 실행하면 지워진다. 남은 상태와 다른 출구로 연결하려면 먼저 `disconnect`해야 한다.
+  - 그래도 해제의 답이 나오기 전에 전원이 끊기거나, 표시를 쓰지 못했다는 경고(`해제한 것을 상태 파일에 저장하지 못함`)가 나온 직후에 끊기면, 인터넷은 되는데 상태가 `BLOCKED`(`killswitch_active: false`)로 남을 수 있다. 이 경고도 명령줄이나 스크립트의 출력과 `disconnect.log`에만 남고 화면에는 나오지 않는다. `disconnect`를 한 번 실행하면 지워진다. 설명서대로 두지 않은 폴더에서는 표시를 쓰지 않고 이 경고를 남기며, 상태 파일을 다루는 일의 안전도 보장하지 않는다. 남은 상태와 다른 출구로 연결하려면 먼저 `disconnect`해야 한다.
   - 이 표시를 모르는 이전 판으로 되돌릴 때는 먼저 한 번 `disconnect`한다. 표시가 든 파일이 남아 있으면 이전 판은 막힌 것으로 보고 연결을 거부한다(`disconnect` 한 번으로 정리됨).
 - **이 수정이 들어가기 전 판에는 결함이 있었다.** 차단을 건 지 얼마 안 되어 전원이 끊기거나 Windows가 멈추면, 다시 켰을 때 차단이 없어 평문이 나갈 수 있었다(가상 머신에서 전원을 끊어 확인: 10초 안에는 자주, 30초 뒤에는 10번 중 0번. Windows가 멈춘 경우는 추정). 새 판으로 바꾼다.
 - **2026-12-25의 이 수정이 들어가기 전 판(PR #55까지)에는 결함이 있었다.** `disconnect` 없이 다시 `connect`하면 부팅용 필터가 사라져, 재부팅 직후 약 2초 동안 평문이 나갈 수 있었다. 새 판으로 바꾼 뒤 한 번 `disconnect`하고 다시 `connect`한다. 이전 판으로 되돌릴 때는 먼저 `disconnect`한다.

@@ -8,6 +8,7 @@ mod requests;
 
 use crate::net::{self, wide};
 use access::User;
+pub use access::{check_admin_only, check_state_dir};
 pub use commands::stop_starting;
 use commands::Commands;
 use std::os::windows::ffi::OsStrExt;
@@ -320,9 +321,9 @@ fn check_files() -> Result<(), String> {
     let program =
         std::env::current_exe().map_err(|error| format!("실행 파일 경로 확인 실패: {error}"))?;
     // 실행 파일 옆에 새 DLL을 넣을 수 있어도 안 된다.
-    access::check_admin_only(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
-    access::check_admin_only(&program)?;
-    access::check_admin_only(&program.with_file_name("wireguard.dll"))?;
+    access::check_program(program.parent().ok_or("프로그램 폴더를 알 수 없음")?)?;
+    access::check_program(&program)?;
+    access::check_program(&program.with_file_name("wireguard.dll"))?;
     let config = std::path::PathBuf::from(crate::config_path());
     let directory = config.parent().ok_or("설정 폴더를 알 수 없음")?;
     access::check_admin_only(directory)?;

@@ -545,7 +545,7 @@ fn reason(output: &[u8]) -> String {
 }
 
 fn run_status() -> Report {
-    let mut child = command(&["status", "--json", "--read-only"])?
+    let mut child = command(&["status", "--json"])?
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
