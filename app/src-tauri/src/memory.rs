@@ -130,6 +130,8 @@ pub struct Accepted {
     unreached: bool,
     /// 차단이 있고 복구를 기다리지 않는 차단됨을 처음 받은 때.
     blocked_since: Option<u64>,
+    /// 누른 때나 그 뒤에 차단됨을 봤다. 서비스는 스스로 차단을 풀지 않으니 그 뒤의 꺼짐은 다른 곳의 해제다.
+    blocked: bool,
 }
 
 /// 받아들여진 연결 뒤의 차단됨을 이만큼 지난 조회에서 한 번 더 받아야 말한다.
@@ -141,10 +143,15 @@ const ACCEPTED_BLOCKED_SECONDS: u64 = 2;
 /// 동안은 세지 않고, 그 답이 끝난 때부터 센다.
 const ACCEPTED_WAIT_SECONDS: u64 = 40;
 
+pub fn blocked(observed: &Observed) -> bool {
+    matches!(observed, Observed::Active(active) if active.state == ActiveState::Blocked)
+}
+
 impl Accepted {
-    pub fn at(since: u64) -> Self {
+    pub fn at(since: u64, blocked: bool) -> Self {
         Self {
             since,
+            blocked,
             ..Self::default()
         }
     }
@@ -345,9 +352,11 @@ impl Memory {
         if now > accepted.since + ACCEPTED_WAIT_SECONDS {
             return None;
         }
+        accepted.blocked |= blocked(next);
         match next {
             Observed::Unreachable(_) => accepted.unreached = true,
             Observed::Unstated(_) => accepted.blocked_since = None,
+            Observed::Off if accepted.blocked => return None,
             Observed::Off | Observed::OffBlocked(Config::Listed, Vpn::Off) => {
                 return Some(FailureKind::ConnectStopped)
             }

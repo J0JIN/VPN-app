@@ -1243,10 +1243,30 @@ fn 받아들여진_다시_연결이_보호되지_않음으로_돌아오면_상�
 }
 
 #[test]
-fn 받아들여진_다시_연결이_차단됨을_거쳐_꺼지면_멈췄다고_말한다() {
-    let mut flow = reconnect_accepted(Svc::On(ActiveState::Blocked));
+fn 받아들여진_연결_뒤_차단됨이던_것이_꺼지면_이_연결이_멈췄다고_하지_않는다() {
+    // 서비스는 스스로 차단을 풀지 않는다. 차단됨에서 꺼짐으로 가는 것은 다른 곳의 해제다.
+    const OFF: &str = "VPN이 꺼졌습니다";
+    let blocked = Svc::On(ActiveState::Blocked);
+    let released = |mut flow: Flow| {
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure(), None);
+        assert_eq!(flow.toasts.last().map(String::as_str), Some(OFF));
+        assert!(!flow
+            .toasts
+            .iter()
+            .any(|title| title == "연결되지 않았습니다"));
+    };
+    released(reconnect_accepted(blocked));
+    released(reconnect_accepted(Svc::Awaiting));
+    // 누른 때가 차단됨이었으면 그 뒤 차단됨을 보지 못했어도 같다.
+    released(reconnect_accepted(Svc::Starting));
+    // 꺼짐에서 누른 연결이 차단됨으로 끝난 뒤.
+    let mut flow = flow();
     flow.poll(Svc::Off);
-    assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+    flow.act("connect", Some("home"));
+    flow.worker.done(Sent::Connect, Ok(()));
+    flow.poll(blocked);
+    released(flow);
 }
 
 #[test]
@@ -1272,8 +1292,12 @@ fn 받아들여진_연결의_판단은_오래_미루지_않는다() {
         assert_eq!(flow.failure(), None);
         assert!(!flow.worker.fast());
 
-        // 한도 안의 꺼짐은 말한다.
-        let mut flow = reconnect_accepted(waiting);
+        // 한도 안의 꺼짐은 말한다. 꺼짐에서 누른 연결이다(차단됨에서 누른 것의 꺼짐은 다른 곳의 해제다).
+        let mut flow = self::flow();
+        flow.poll(Svc::Off);
+        flow.act("connect", Some("home"));
+        flow.worker.done(Sent::Connect, Ok(()));
+        flow.poll(waiting);
         flow.wait(30);
         flow.poll(Svc::Off);
         assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
