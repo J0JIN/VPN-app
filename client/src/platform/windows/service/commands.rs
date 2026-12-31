@@ -115,34 +115,31 @@ fn failed(failure: &Failure, killswitch: impl FnOnce() -> Result<bool, String>) 
 const APP_WORDS: [(&str, &str); 10] = [
     (
         "homevpn disconnect 뒤 다시 연결할 것",
-        "해제한 뒤 다시 연결하세요",
+        "해제한 뒤 다시 연결할 것",
     ),
-    ("disconnect하면 풀림", "해제하면 풀립니다"),
-    ("disconnect하면 정리됨", "해제하면 정리됩니다"),
-    (
-        "다시 connect하거나 disconnect",
-        "다시 연결하거나 해제하세요",
-    ),
+    ("disconnect하면 풀림", "해제하면 풀림"),
+    ("disconnect하면 정리됨", "해제하면 정리됨"),
+    ("다시 connect하거나 disconnect", "다시 연결하거나 해제할 것"),
     (
         "계속되면 disconnect 뒤 다시 connect",
-        "계속되면 해제한 뒤 다시 연결하세요",
+        "계속되면 해제한 뒤 다시 연결할 것",
     ),
     (
         "homevpn status로 확인하고, 끊으려면 homevpn disconnect",
-        "잠시 뒤 상태를 다시 보고, 끊으려면 해제하세요",
+        "잠시 뒤 상태를 다시 보고, 끊으려면 해제할 것",
     ),
     (
         "출구를 바꾸려면 먼저 homevpn disconnect",
-        "출구를 바꾸려면 먼저 해제하세요",
+        "출구를 바꾸려면 먼저 해제할 것",
     ),
     (
         "터널을 유지하는 connect 프로세스",
         "터널을 유지하는 연결 프로세스",
     ),
-    ("잠시 뒤 다시 homevpn disconnect", "잠시 뒤 다시 해제하세요"),
+    ("잠시 뒤 다시 homevpn disconnect", "잠시 뒤 다시 해제할 것"),
     (
         "scripts/fetch-wireguard-nt.ps1로 받아 실행 파일 옆에 둘 것",
-        "HomeVPN을 다시 설치하세요",
+        "HomeVPN을 다시 설치할 것",
     ),
 ];
 
@@ -933,8 +930,8 @@ mod tests {
         let mut answer =
             json!({"error": "disconnect하면 풀림", "status": {"error": "disconnect하면 풀림"}});
         use_app_words(&mut answer);
-        assert_eq!(answer["error"], "해제하면 풀립니다");
-        assert_eq!(answer["status"]["error"], "해제하면 풀립니다");
+        assert_eq!(answer["error"], "해제하면 풀림");
+        assert_eq!(answer["status"]["error"], "해제하면 풀림");
     }
 
     #[test]
