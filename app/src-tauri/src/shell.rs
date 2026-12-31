@@ -222,13 +222,19 @@ pub fn closed(app: &AppHandle) {
     notify(app, &view::closed_toast());
 }
 
+/// 창이 숨지도 최소화되지도 않았다.
+pub fn visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+    })
+}
+
 /// 알리지 않는 때: 창이 보이고, 최소화되지 않았고, 초점이 있고, 메인 화면일 때.
 pub fn foreground(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {
         return false;
     };
-    window.is_visible().unwrap_or(false)
-        && !window.is_minimized().unwrap_or(true)
+    visible(app)
         && window.is_focused().unwrap_or(false)
         && app.state::<Shell>().main_screen.load(Ordering::Relaxed)
 }

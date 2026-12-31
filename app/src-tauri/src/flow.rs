@@ -670,7 +670,7 @@ fn 메인_화면이_보이지_않을_때_바빠서_거부된_연결은_해제하
 // 먼저 다시 해 보라고 한다(쥐는 프로세스가 사라진 때의 다시 해제는 풀렸다). 손 복구는 권하지 않는다.
 // 지금 누르라는 버튼은 그 화면에 있을 때만 이름으로 가리킨다.
 const NOT_HELD_RELEASE_STEPS: [&str; 2] = [
-    "\"보호 없이 인터넷 쓰기…\"를 다시 누르세요.",
+    "\"보호 없이 인터넷 쓰기…\"를 누르세요.",
     "PC를 다시 시작한 뒤 같은 버튼으로 푸세요.",
 ];
 const NOT_HELD_RELEASE_STEPS_ELSEWHERE: [&str; 2] = [
@@ -1320,6 +1320,12 @@ fn 받아들여진_연결의_판단은_오래_미루지_않는다() {
         flow.wait(30);
         flow.poll(Svc::Off);
         assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+
+        // 차단됨을 본 뒤의 막힌 꺼짐은 차단이 남아 있어 다른 곳의 해제가 아니다. 멈췄다고 말한다.
+        let mut flow = reconnect_accepted(Svc::On(ActiveState::Blocked));
+        flow.wait(1);
+        flow.poll(Svc::OffBlocked);
+        assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
     }
 }
 
@@ -1355,4 +1361,57 @@ fn 시작하는_중이_길었던_연결이_꺼지면_멈췄다고_말한다() {
     assert_eq!(flow.failure(), None);
     flow.poll(Svc::Off);
     assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+}
+
+#[test]
+fn 차단이_있는_화면은_창이_보일_때만_자주_묻는다() {
+    for (row, (service, blocking)) in [
+        (Svc::On(ActiveState::Blocked), true),
+        (Svc::OffBlocked, true),
+        (Svc::Lost, true),
+        (Svc::Unreadable, true),
+        (Svc::On(ActiveState::Connected), false),
+        (Svc::Off, false),
+        (Svc::Exposed, false),
+        (Svc::NoConfig, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut flow = flow();
+        flow.poll(service);
+        assert!(!flow.worker.fast(), "{row}: 숨은 창");
+        // 숨어 있던 창이 보이면 그 박자에 한 번 묻고, 이어서 보이는 동안에는 상태로만 가른다.
+        assert!(flow.worker.shown(true), "{row}");
+        assert!(!flow.worker.shown(true), "{row}");
+        assert_eq!(flow.worker.fast(), blocking, "{row}: 보이는 창");
+        assert!(!flow.worker.shown(false), "{row}");
+        assert!(!flow.worker.fast(), "{row}: 다시 숨은 창");
+    }
+    // 설정을 읽지 못하는데 연결 프로세스가 있는 답은 차단이 있을 때만 든다.
+    for killswitch_active in [true, false] {
+        let mut flow = flow();
+        flow.worker.observed = Some(Observed::Unconfigured {
+            unreadable: None,
+            killswitch_active,
+        });
+        assert!(!flow.worker.fast());
+        flow.worker.shown(true);
+        assert_eq!(flow.worker.fast(), killswitch_active);
+    }
+    // 전부터 자주 묻던 상태는 창이 숨어 있어도 그대로 자주 묻는다.
+    for (row, service) in [
+        Svc::On(ActiveState::Connecting),
+        Svc::On(ActiveState::Recovering),
+        Svc::Awaiting,
+        Svc::Pending,
+        Svc::Down(Health::Stopped),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut flow = flow();
+        flow.poll(service);
+        assert!(flow.worker.fast(), "{row}");
+    }
 }
