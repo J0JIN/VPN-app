@@ -53,26 +53,23 @@ pub struct Commands {
     unresponsive: Mutex<Option<requests::Unresponsive>>,
     /// 이 서비스가 마지막으로 띄운 연결 프로세스와 출구. 기록 파일을 쓰지 못했을 때도 살아 있는지 안다.
     connection: Mutex<Option<(String, Child)>>,
-    /// 그 연결을 띄우기 바로 앞의 상태 파일. 아직 그 파일이면 연결이 상태를 쓰지 않은 것이다. 읽지 못했으면 None.
+    /// 그 연결을 띄우기 바로 앞의 상태 파일. 아직 그 파일이면 연결이 상태를 쓰지 않은 것이다. 없었거나 읽지 못했으면 None.
     before_start: Mutex<Option<StateFile>>,
     /// 마지막으로 믿고 읽은 설정의 state_dir. 설정이 사라진 뒤 해제할 때 상태 파일을 지우는 데 쓴다.
     state_dir: Mutex<Option<PathBuf>>,
 }
 
-/// 상태 파일의 볼륨과 파일 번호. 저장은 새 파일로 바꿔 넣는 것이라 글이 같아도 번호가 바뀐다. 파일이 없으면 None.
-type StateFile = Option<(u32, u64)>;
+/// 상태 파일의 볼륨과 파일 번호. 저장은 새 파일로 바꿔 넣는 것이라 글이 같아도 번호가 바뀐다.
+type StateFile = (u32, u64);
 
 fn state_file(config: &Config) -> std::io::Result<StateFile> {
-    let file = match File::open(crate::state_path(config)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        opened => opened?,
-    };
+    let file = File::open(crate::state_path(config))?;
     let mut found = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     let index = u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow);
-    Ok(Some((found.dwVolumeSerialNumber, index)))
+    Ok((found.dwVolumeSerialNumber, index))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -206,7 +203,7 @@ impl Commands {
         *lock(&self.before_start) = state_file(config).ok();
     }
 
-    /// 확인하지 못하면 바뀐 것으로 본다.
+    /// 없거나 확인하지 못하면 바뀐 것으로 본다. 파일이 없으면 상태가 꺼짐으로 읽혀 어차피 시작하는 중으로 답한다.
     fn state_file_unchanged(&self, config: &Config) -> bool {
         let before = *lock(&self.before_start);
         before.is_some_and(|before| state_file(config).is_ok_and(|now| now == before))
@@ -1157,7 +1154,12 @@ mod tests {
     fn without_the_memory_the_state_is_reported_as_read() {
         let mut running = Running::new("no-memory");
         running.store(State::Blocked);
-        assert_eq!(running.state(), State::Blocked);
+        let (observed, status) = running.observe(|| ());
+        assert_eq!(observed.state, State::Blocked);
+        // 소유권을 쥔 프로세스가 없으면 몰라도 아직 쓰지 않은 것이다.
+        let query = || Ok((observed, status));
+        let asked = (running.commands).observe_with(&running.config, || true, query);
+        assert!(asked.unwrap().0.starting);
     }
 
     #[test]
