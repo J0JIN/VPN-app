@@ -105,6 +105,7 @@ h3{font-size:12px;color:var(--text2);font-weight:600}
 .sheet p{font-size:13px;color:var(--text2)}
 .sheet .acts{display:flex;gap:8px;justify-content:flex-end}
 .nw{white-space:nowrap}
+.reason .nw{color:inherit}
 .reason details{margin-top:0}
 /* 겹쳐 뜨는 막대는 넘친 것을 알리지 못한다. 넘치면 막대가 늘 보이게 한다. */
 .body::-webkit-scrollbar,.page::-webkit-scrollbar{width:8px}

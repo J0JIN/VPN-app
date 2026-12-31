@@ -86,9 +86,6 @@ const RELEASE_SHOWS_LEAVING_AT_ONCE: bool = true;
 const START_CANCEL_AFTER_SECONDS: u64 = 10;
 /// "해제하는 중"이 이만큼 이어지면 "곧 끝납니다"라고 말하지 않는다. 늦은 취소 버튼과 같은 값이다.
 const LEAVING_LONG_AFTER_SECONDS: u64 = 10;
-/// 손 복구를 가리키는 끝 문장. 드라이버를 안전하게 내릴 수 없는 상태에서는 손 복구가 안전하지 않고
-/// 이 문장이 쓰이는 화면은 그 상태인지 모른다. 다시 시작한 뒤 앱의 해제를 먼저 권한다.
-/// 다시 시작한 뒤 막혀 있는 화면의 해제 버튼은 늘 RELEASE다. 그 이름으로 가리킨다(디자인 3.14).
 // "자세히"를 펼치면 나오는 번호 항목. 지금 RELEASE를 누르라는 항목과 "같은 버튼"은 그 화면에 그 버튼이 있을 때만 쓴다.
 const RETRY_BELOW: &str = "잠시 뒤 \"보호 없이 인터넷 쓰기…\"를 다시 누르세요.";
 const RETRY: &str = "잠시 뒤 다시 해 보세요.";
@@ -96,8 +93,8 @@ const RETRY_BELOW_SOON: &str = "조금 뒤 \"보호 없이 인터넷 쓰기…\"
 const RELEASE_SOON: &str = "조금 뒤 다시 해제하세요.";
 const CANCEL_SOON: &str = "조금 뒤 다시 취소하세요.";
 // 다시 시작하면 상자가 사라져 다음 번호를 볼 수 없다. 다시 시작과 그 뒤에 누를 것은 한 번호에 둔다.
+// "같은 버튼"은 다시 켠 뒤에도 그 버튼이 있을 막힌 화면에서만 쓴다.
 const RESTART_SAME: &str = "PC를 다시 시작한 뒤 같은 버튼을 누르세요.";
-const RESTART_THEN_RELEASE: &str = "PC를 다시 시작한 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.";
 const RESTART_IF_BLOCKED: &str =
     "인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.";
 const RESTART_AND_RELEASE: &str =
@@ -618,7 +615,12 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     let mut view = main(&screen, exit.as_ref(), exit_name, memory, now);
     let release = buttons(&mut view).any(|action| action.label == RELEASE);
     let connect = buttons(&mut view).any(|action| action.act == "connect");
-    let below = Below { release, connect };
+    let start = buttons(&mut view).any(|action| action.act == "start");
+    let below = Below {
+        release,
+        connect,
+        start,
+    };
     let failure = memory
         .failure
         .as_ref()
@@ -1255,6 +1257,8 @@ struct Below {
     release: bool,
     /// 연결이나 다시 연결.
     connect: bool,
+    /// 서비스 시작.
+    start: bool,
 }
 
 fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) -> Notice {
@@ -1345,7 +1349,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
                 (Some(Lost::Unanswered), _) if below.release => (
                     format!("{verb} 명령의 답을 받지 못했습니다"),
                     format!("{verb}되지 않았을 수 있습니다. 조금 뒤에도 그대로면 다시 해 보세요."),
-                    vec![RETRY_BELOW_SOON, RESTART_SAME, BY_HAND],
+                    vec![RETRY_BELOW_SOON, if unsure { RESTART_IF_BLOCKED } else { RESTART_SAME }, BY_HAND],
                 ),
                 (Some(Lost::Unanswered), _) => (
                     format!("{verb} 명령의 답을 받지 못했습니다"),
@@ -1387,7 +1391,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
                 (None, _) => (
                     format!("{verb}하지 못했습니다"),
                     "잠시 뒤 다시 해 보세요.".into(),
-                    vec![retry, if below.release { RESTART_SAME } else { RESTART_THEN_RELEASE }, BY_HAND],
+                    vec![retry, if below.release { RESTART_SAME } else { RESTART_IF_BLOCKED }, BY_HAND],
                 ),
             }
         }
@@ -1435,7 +1439,8 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
             Some(Lost::Unanswered) => (
                 "서비스가 아직 시작되지 않았습니다".into(),
                 "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다.".to_string(),
-                vec![START_AGAIN, RESTART],
+                // 서비스가 뜨는 중이거나 응답이 없는 화면에는 그 버튼이 없다. 없는 버튼을 누르라고 하지 않는다.
+                if below.start { vec![START_AGAIN, RESTART] } else { Vec::new() },
             ),
             _ => (
                 "서비스를 시작하지 못했습니다".into(),
@@ -2779,6 +2784,16 @@ mod tests {
                     || step.ends_with(&format!("\"{RELEASE}\"로 연결과 차단을 푸세요."))
             })
         };
+        // 이름으로 가리키는 다른 버튼도 그 화면에 있다.
+        let named = |said: &str, labels: &[String]| {
+            for name in ["서비스 시작", "다시 확인"] {
+                assert!(
+                    !said.contains(&format!("\"{name}\""))
+                        || labels.iter().any(|label| label == name),
+                    "{said}"
+                );
+            }
+        };
         let mut pointed = 0;
         let mut plain = 0;
         let rows = matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim());
@@ -2793,10 +2808,19 @@ mod tests {
                 lost,
             });
             let mut view = view(&observed, &memory, NOW);
-            let shown = buttons(&mut view).any(|action| action.label == RELEASE);
+            let labels: Vec<String> = buttons(&mut view)
+                .map(|action| action.label.to_string())
+                .collect();
+            let shown = labels.iter().any(|label| label == RELEASE);
             let failure = view.failure.take().unwrap();
             let said = format!("{} {}", failure.text, failure.steps.join(" "));
             let note = format!("{row} {kind:?} {lost:?}: {said}");
+            // 서비스 시작의 상자는 서비스에 닿지 않는 화면에서만 뜬다.
+            if row.starts_with("확인 불가")
+                || !matches!(kind, FailureKind::Start | FailureKind::StartDisabled)
+            {
+                named(&said, &labels);
+            }
             // 끄려던 상자의 목록은 버튼이 있으면 반드시 그 이름으로 가리키고, 없으면 가리키지 않는다.
             let releasing = !failure.steps.is_empty()
                 && match kind {
@@ -2868,9 +2892,13 @@ mod tests {
         for row in matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim()) {
             let (observed, memory) = input(row);
             let mut view = view(&observed, &memory, NOW);
-            let shown = buttons(&mut view).any(|action| action.label == RELEASE);
+            let labels: Vec<String> = buttons(&mut view)
+                .map(|action| action.label.to_string())
+                .collect();
+            let shown = labels.iter().any(|label| label == RELEASE);
             for notice in view.todo.iter().chain(&view.firewall) {
                 let said = format!("{row}: {} {}", notice.text, notice.steps.join(" "));
+                named(&said, &labels);
                 assert!(!presses(&notice.steps) || shown, "{said}");
                 assert!(
                     !said.contains("같은 버튼") && !said.contains("아래의"),
@@ -3157,6 +3185,13 @@ mod tests {
         };
         let blocked = Observed::Active(active("home", ActiveState::Blocked));
         let (unsent, unanswered) = (Some(Lost::Unsent), Some(Lost::Unanswered));
+        let lost_exit = input("차단됨인데 출구를 모름(BLOCKED, 출구 없음: 상태 파일을 읽지 못함)");
+        let lost_exit = view(&lost_exit.0, &lost_exit.1, NOW);
+        assert_eq!(lost_exit.todo.unwrap().text, "다시 보호하려면 먼저 차단을 푼 뒤 출구를 골라 연결하세요. 차단을 푼 때부터 새 연결이 확인될 때까지는 VPN 없이 나갑니다.");
+        assert_eq!(
+            lost_exit.labels.steps_lead,
+            "차례로 해 보고, 되면 멈추세요."
+        );
         assert_eq!(
             text(FailureKind::ConnectConfig, None, &Observed::Off).1,
             "설정 파일을 확인한 뒤 다시 해 보세요."
@@ -3289,6 +3324,17 @@ mod tests {
                 [
                     first,
                     "PC를 다시 시작하세요. 켜지면 인터넷이 VPN 없이 열릴 수 있습니다."
+                ]
+            );
+        }
+        // 막혔는지 모르는 화면에서는 답 없는 해제의 다시 시작에도 조건을 단다. 다시 켠 뒤 그 버튼이 없을 수 있다.
+        for observed in [&unstated, &unconfigured(true)] {
+            assert_eq!(
+                steps(FailureKind::Release, unanswered, observed),
+                [
+                    "조금 뒤 \"보호 없이 인터넷 쓰기…\"를 다시 누르세요.",
+                    "인터넷이 막힌 채 풀리지 않으면 PC를 다시 시작한 뒤 \"보호 없이 인터넷 쓰기…\"를 누르세요.",
+                    "그래도 안 되면 사용 설명서의 손 복구 절차를 따르세요."
                 ]
             );
         }

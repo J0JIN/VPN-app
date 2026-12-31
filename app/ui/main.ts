@@ -117,14 +117,24 @@ function quoted(text: string): (Node | string)[] {
 // 번호 목록이 있으면 그 아래에 서비스의 글을 한 문단으로 둔다.
 function details(text: string | null, steps: string[] = []): Node | null {
   if (text === null && steps.length === 0) return null;
-  return element(
+  const summary = element('summary', {}, view.labels.more);
+  const node = element(
     'details',
     {},
-    element('summary', {}, view.labels.more),
+    summary,
     steps.length > 0 && element('p', {}, view.labels.steps_lead),
     steps.length > 0 && element('ol', {}, ...steps.map(step => element('li', {}, ...quoted(step)))),
     steps.length > 0 && text !== null ? element('p', {}, text) : text,
   );
+  // 사용자가 펼친 때에만 펼친 글이 보이게 스크롤한다. 다시 그리며 펼침을 되살릴 때는 읽던 자리를 움직이지 않는다.
+  // 가운데 영역보다 길면 "자세히" 줄이 위에 오게 해 처음부터 읽게 한다.
+  summary.addEventListener('click', () =>
+    requestAnimationFrame(() => {
+      const scroller = node.closest('.page, .body');
+      if (node.hasAttribute('open') && scroller) node.scrollIntoView({ block: node.offsetHeight > scroller.clientHeight ? 'start' : 'nearest' });
+    }),
+  );
+  return node;
 }
 
 function isBusy(action: Action): boolean {
@@ -151,7 +161,7 @@ function button(action: Action, extra = ''): HTMLElement {
 }
 
 function notice(kind: string, content: Notice, alert = false): HTMLElement {
-  const text = element('span', {}, ...(alert ? quoted(content.text) : [content.text]), details(content.detail, content.steps));
+  const text = element('span', {}, ...quoted(content.text), details(content.detail, content.steps));
   const box = element(
     'div',
     { class: `reason ${kind}`, role: alert ? 'alert' : null },
@@ -337,11 +347,11 @@ function render(): void {
   const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
   const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
-  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 제목으로 기억한다(제목이 없으면 종류).
-  // 다른 실패의 상자로 바뀌면 접힌 채 나온다.
+  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 제목과 접힌 글로 기억한다.
+  // 다른 글의 상자로 바뀌면 접힌 채 나온다.
   const holder = (node: Element) => {
     const box = node.closest('.reason');
-    return box ? box.querySelector('b')?.textContent ?? box.className : '';
+    return box ? box.textContent!.replace(node.textContent!, '') : '';
   };
   const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
   const open = sheet && view.sheets[sheet];
