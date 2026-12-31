@@ -289,7 +289,9 @@ fn watch_killswitch(rules: Vec<rules::Rule>) {
 }
 
 fn watch_note(text: &str) {
-    watch::note(&WATCH_LINES, text, crate::log);
+    watch::note(&WATCH_LINES, text, |line| {
+        crate::log(&format!("감시: {line}"))
+    });
 }
 
 /// 터널을 내리기 전에 부른다. 되돌리는 중이면 그것은 끝까지 하고, 부르는 쪽이 터널의 잠금을 얻을 때 기다리게 된다.
@@ -335,9 +337,9 @@ pub fn apply_home_killswitch(destinations: &[Destination]) -> Result<(), String>
     Ok(())
 }
 
-/// 바깥 허용이 없는 차단표를 다시 건다. 터널 허용도 함께 지우므로 터널을 내렸거나 곧 내릴 때만 부른다.
+/// 바깥 허용이 없는 차단표를 다시 건다. 해제가 드라이버를 기다리는 동안 매초 부를 수 있어 저장했다는 글은 적지 않는다. 터널 허용도 함께 지우므로 터널을 내렸거나 곧 내릴 때만 부른다.
 pub fn restore_home_killswitch() -> Result<(), String> {
-    wfp::apply(&rules::base_rules())
+    wfp::apply_quietly(&rules::base_rules()).map(drop)
 }
 
 /// 재부팅 뒤에도 영구 필터는 남지만, 다른 프로그램이 지웠을 수 있어 보고 전에 실제로 확인한다.
@@ -352,6 +354,19 @@ pub fn when_blocked<T>(
     restore: impl FnOnce() -> Result<(), String>,
     then: impl FnOnce() -> T,
 ) -> Result<T, String> {
+    // 감시와 따로 센다. 감시가 다 썼어도 여기의 첫 줄은 남아야 한다.
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    let note = |text: &str| watch::note(&LINES, text, crate::log);
+    when_blocked_noting(blocked, restore, then, note)
+}
+
+/// 해제가 기다리는 동안 매초 부를 수 있어 note는 적는 줄 수를 제한한다.
+fn when_blocked_noting<T>(
+    blocked: impl Fn() -> bool,
+    restore: impl FnOnce() -> Result<(), String>,
+    then: impl FnOnce() -> T,
+    note: impl Fn(&str),
+) -> Result<T, String> {
     if blocked() {
         return Ok(then());
     }
@@ -361,10 +376,10 @@ pub fn when_blocked<T>(
             .err()
             .unwrap_or_else(|| "다시 걸었지만 확인되지 않음".into()));
     }
-    crate::log("차단이 없거나 확인하지 못해 다시 걸었음. 그 사이 보호되지 않았을 수 있음");
+    note("차단이 없거나 확인하지 못해 다시 걸었음. 그 사이 보호되지 않았을 수 있음");
     // 차단은 걸었지만 디스크에 저장하지 못한 것이다.
     if let Err(error) = restored {
-        crate::log(&error);
+        note(&error);
     }
     Ok(then())
 }
@@ -722,6 +737,32 @@ mod tests {
             assert_eq!(result.is_ok(), expected.contains(&"함"));
             assert_ne!(result, Err(String::new()));
         }
+    }
+
+    /// 매초 지워져도 첫 줄은 남고 한도에서 멈춘다.
+    #[test]
+    fn repeated_restores_stop_noting() {
+        let written = AtomicUsize::new(0);
+        let lines = std::cell::RefCell::new(Vec::new());
+        let note = |text: &str| {
+            watch::note(&written, text, |line| {
+                lines.borrow_mut().push(line.to_string())
+            })
+        };
+        for _ in 0..1000 {
+            let blocked = std::cell::Cell::new(false);
+            let restore = || {
+                blocked.set(true);
+                Err("저장 실패".to_string())
+            };
+            let result = when_blocked_noting(|| blocked.get(), restore, || (), note);
+            assert_eq!(result, Ok(()));
+        }
+        let lines = lines.into_inner();
+        assert!(lines[0].contains("다시 걸었음"));
+        assert_eq!(lines[1], "저장 실패");
+        assert!(lines.last().unwrap().contains("더 적지 않음"));
+        assert_eq!(lines.len(), 201);
     }
 
     fn release(held_at: u64, released_at: u64, blocked: bool, alone: bool) -> Result<(), String> {

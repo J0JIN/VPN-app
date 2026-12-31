@@ -131,12 +131,12 @@ pub fn run(
     }
 }
 
-/// 한 연결에서 LINES줄까지만 적는다. written은 지금까지 적으려 한 줄 수다.
+/// 한 연결에서 LINES줄까지만 적는다. 누가 적었는지는 log가 붙인다. written은 지금까지 적으려 한 줄 수다.
 pub fn note(written: &AtomicUsize, text: &str, log: impl FnOnce(&str)) {
     match written.fetch_add(1, Ordering::Relaxed) {
-        before if before < LINES => log(&format!("감시: {text}")),
+        before if before < LINES => log(text),
         LINES => log(&format!(
-            "감시: 기록이 많아 이 연결에서는 더 적지 않음(UTC {})",
+            "기록이 많아 이 연결에서는 더 적지 않음(UTC {})",
             utc_clock()
         )),
         _ => {}
@@ -266,6 +266,25 @@ mod tests {
         assert_eq!(fake.took(), [TunnelPermit, HomePermits]);
         assert_eq!(fake.turn(), Ok(()));
         assert_eq!(fake.took(), []);
+    }
+
+    /// 연결 단계는 turn을 거치지 않고 부른다. 확인하지 못한 것을 없는 것으로 보고 다시 걸면 안 된다.
+    #[test]
+    fn repairs_nothing_when_the_block_is_unreadable() {
+        for owed in [false, true] {
+            let fake = Fake::default();
+            fake.owed.store(owed, Ordering::Relaxed);
+            let result = repair(
+                &fake.owed,
+                || Err("잠김".into()),
+                |step| fake.act(step),
+                |text| fake.note(text),
+            );
+            assert!(result.unwrap_err().contains("확인하지 못함"));
+            assert_eq!(fake.took(), []);
+            assert!(fake.notes.take().is_empty());
+            assert_eq!(fake.owed.load(Ordering::Relaxed), owed);
+        }
     }
 
     /// 사라졌던 것은 허용을 넣지 못했거나 다시 건 뒤 확인하지 못했어도 적힌다.

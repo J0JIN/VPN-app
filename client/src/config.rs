@@ -260,7 +260,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -329,7 +329,7 @@ mod tests {
         }
     }
 
-    fn with_home(home_override: &str) -> String {
+    pub fn with_home(home_override: &str) -> String {
         sample("").replacen(
             r#""exits""#,
             &format!(
