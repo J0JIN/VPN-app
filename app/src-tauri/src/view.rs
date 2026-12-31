@@ -2787,6 +2787,7 @@ mod tests {
             FailureKind::Cancel,
             FailureKind::Start,
             FailureKind::StartDisabled,
+            FailureKind::StartDisabled,
             FailureKind::Busy,
         ];
         kinds.extend(stopped.map(FailureKind::NotHeld));
@@ -2835,6 +2836,11 @@ mod tests {
                 assert!(!labels.iter().any(|label| label == "서비스 시작"), "{row}");
                 continue;
             };
+            assert!(
+                !matches!(kind, FailureKind::Start | FailureKind::StartDisabled)
+                    || labels.iter().any(|label| label == "서비스 시작"),
+                "{row} {kind:?}"
+            );
             let said = format!("{} {}", failure.text, failure.steps.join(" "));
             let note = format!("{row} {kind:?} {lost:?}: {said}");
             named(&said, &labels);
