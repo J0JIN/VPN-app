@@ -2543,7 +2543,6 @@ mod tests {
         }
     }
 
-    /// 머리 줄과 구분 줄을 뺀 표의 줄.
     const BUTTON_NAMES: [&str; 5] = [RELEASE, "서비스 시작", "다시 확인", "연결", "계속 켜 두기"];
 
     fn quoted_names(value: &serde_json::Value, names: &mut Vec<String>) {
@@ -2561,6 +2560,7 @@ mod tests {
         }
     }
 
+    /// 머리 줄과 구분 줄을 뺀 표의 줄.
     fn matrix_rows() -> impl Iterator<Item = &'static str> {
         MATRIX.lines().filter(|line| {
             line.starts_with('|') && !line.starts_with("| 상태") && !line.starts_with("|---")
