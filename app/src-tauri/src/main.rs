@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use memory::{Failure, FailureKind, Lost, Memory, Stopped};
+use memory::{Accepted, Failure, FailureKind, Lost, Memory, Stopped};
 use service::{ActiveState, Exits, Health, Refused, Reply, Unreachable};
 use view::{Config, Observed, Reach, View, Vpn};
 
@@ -424,7 +424,7 @@ impl Worker {
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
                 Ok(()) => {
                     self.memory.busy = None;
-                    self.memory.accepted = (sent == Sent::Connect).then(Default::default);
+                    self.memory.accepted = (sent == Sent::Connect).then(|| Accepted::at(now()));
                 }
                 Err(_) => {
                     self.memory.busy = None;

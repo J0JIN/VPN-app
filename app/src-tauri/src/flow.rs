@@ -19,6 +19,10 @@ enum Svc {
     Exposed,
     /// 차단됨인데 서비스가 스스로 복구를 기다린다.
     Awaiting,
+    /// 차단됨인데 출구를 모른다.
+    Lost,
+    /// 설정 파일을 읽지 못했고 차단만 있다. 소유권을 가진 연결 프로세스는 없다.
+    Unreadable,
     /// 꺼짐인데 차단이 남았다.
     OffBlocked,
     /// 답은 했지만 상태를 주지 못했다.
@@ -112,6 +116,14 @@ fn asked(service: Svc) -> Asked {
         Svc::NoConfig => Ok(Reply::Unconfigured {
             unreadable: None,
             killswitch_active: false,
+            connection_process: false,
+        }),
+        Svc::Lost => Ok(Reply::BlockedUnknown {
+            killswitch_active: true,
+        }),
+        Svc::Unreadable => Ok(Reply::Unconfigured {
+            unreadable: Some("설정 오류".into()),
+            killswitch_active: true,
             connection_process: false,
         }),
         Svc::Starting => Ok(Reply::Starting),
@@ -1181,4 +1193,53 @@ fn 받아들여진_다시_연결이_차단됨을_거쳐_꺼지면_멈췄다고_�
     let mut flow = reconnect_accepted(Svc::On(ActiveState::Blocked));
     flow.poll(Svc::Off);
     assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+}
+
+#[test]
+fn 받아들여진_연결의_판단은_오래_미루지_않는다() {
+    // 리뷰 1회차 지적 3. 서비스가 새 연결의 첫 상태를 쓰기까지는 길어야 30초다. 그보다 늦은 꺼짐이나
+    // 차단됨은 이 연결의 것이라고 말할 수 없다(다른 창의 해제일 수 있다).
+    for waiting in [Svc::Unstated, RUNNING] {
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(41);
+        flow.poll(waiting);
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure(), None);
+        assert!(flow
+            .toasts
+            .iter()
+            .all(|toast| toast != "연결되지 않았습니다"));
+
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(41);
+        flow.poll(Svc::On(ActiveState::Blocked));
+        flow.wait(3);
+        flow.poll(Svc::On(ActiveState::Blocked));
+        assert_eq!(flow.failure(), None);
+        assert!(!flow.worker.fast());
+
+        // 한도 안의 꺼짐은 말한다.
+        let mut flow = reconnect_accepted(waiting);
+        flow.wait(30);
+        flow.poll(Svc::Off);
+        assert_eq!(flow.failure().as_deref(), Some("연결되지 않았습니다"));
+    }
+}
+
+#[test]
+fn 받아들여진_연결_뒤_연결_버튼이_없는_막힌_화면에서는_멈췄다고_하지_않는다() {
+    // 리뷰 1회차 지적 4. 두 답은 연결 프로세스가 살아 있는 동안에도 올 수 있다(서비스 쪽이 코드로 확인).
+    for stuck in [Svc::Lost, Svc::Unreadable] {
+        let mut flow = reconnect_accepted(stuck);
+        let failure = flow.view().failure.unwrap();
+        assert_eq!(failure.title.as_deref(), Some(NOT_YET));
+        assert_eq!(
+            failure.text,
+            "연결을 시작했지만 인터넷은 막혀 있습니다. 조금 뒤에도 그대로면 아래에서 차단을 풀 수 있습니다."
+        );
+        assert!(!flow.has("connect") && flow.has("askRelease"));
+        // 알림은 막힌 화면의 것 그대로다.
+        flow.poll(stuck);
+        assert!(flow.toasts.iter().all(|toast| toast != NOT_YET));
+    }
 }

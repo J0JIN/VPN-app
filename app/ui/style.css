@@ -64,7 +64,7 @@ footer{padding:12px 20px 16px;display:flex;flex-direction:column;gap:10px}
 .cap{font-size:12.5px;color:var(--text2)}
 .more{align-self:flex-start;padding:0;min-height:0}
 h3{font-size:12px;color:var(--text2);font-weight:600}
-.pickcards{display:flex;flex-direction:column;gap:8px;margin-top:6px}
+.pickcards{display:flex;flex-direction:column;gap:8px;margin-top:4px}
 .pick{display:flex;align-items:center;gap:12px;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .pick div{flex:1}
 .pick b{font-size:16px}
@@ -104,3 +104,8 @@ h3{font-size:12px;color:var(--text2);font-weight:600}
 .sheet h2{font-size:16px}
 .sheet p{font-size:13px;color:var(--text2)}
 .sheet .acts{display:flex;gap:8px;justify-content:flex-end}
+.nw{white-space:nowrap}
+.reason details{margin-top:0}
+/* 겹쳐 뜨는 막대는 넘친 것을 알리지 못한다. 넘치면 막대가 늘 보이게 한다. */
+.body::-webkit-scrollbar,.page::-webkit-scrollbar{width:8px}
+.body::-webkit-scrollbar-thumb,.page::-webkit-scrollbar-thumb{background:var(--text2);border-radius:4px}

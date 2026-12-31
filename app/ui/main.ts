@@ -137,7 +137,11 @@ function button(action: Action, extra = ''): HTMLElement {
 }
 
 function notice(kind: string, content: Notice, alert = false): HTMLElement {
-  const text = element('span', {}, content.text, details(content.detail));
+  // 실패 상자가 따옴표로 가리키는 버튼 이름은 줄 끝에서 갈리지 않게 한다.
+  const words = alert
+    ? content.text.split(/("[^"]+")/).map((part, index) => (index % 2 ? element('span', { class: 'nw' }, part) : part))
+    : [content.text];
+  const text = element('span', {}, ...words, details(content.detail));
   const box = element(
     'div',
     { class: `reason ${kind}`, role: alert ? 'alert' : null },
@@ -195,7 +199,8 @@ function mainScreen(): HTMLElement[] {
     element(
       'div',
       { class: `hero t-${view.tone}`, 'aria-live': 'polite' },
-      element('span', { class: 'badge' }, icon(view.icon, 26)),
+      // 실패 상자가 뜬 동안에는 큰 아이콘을 접어 상자의 글이 가려지지 않게 한다. 띠에 같은 뜻의 아이콘이 있다.
+      !view.failure && element('span', { class: 'badge' }, icon(view.icon, 26)),
       element('h1', { tabindex: '-1' }, view.title),
       element('p', {}, ...spans(view.sub), details(view.sub_detail)),
     ),
