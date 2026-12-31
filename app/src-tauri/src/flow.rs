@@ -1373,6 +1373,7 @@ fn 차단이_있는_화면은_창이_보일_때만_자주_묻는다() {
         (Svc::On(ActiveState::Connected), false),
         (Svc::Off, false),
         (Svc::Exposed, false),
+        (Svc::Unstated, false),
         (Svc::NoConfig, false),
     ]
     .into_iter()

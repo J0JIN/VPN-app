@@ -1258,6 +1258,16 @@ struct Below {
     connect: bool,
 }
 
+impl Stopped {
+    /// 누를 연결 버튼이 없는 화면에서 멈춘 "해제 후 다시 연결"의 해제는 여느 해제처럼 안내한다.
+    fn without_connect(self, below: Below) -> Stopped {
+        match self {
+            Stopped::ReleaseThenConnect if !below.connect => Stopped::Release,
+            stopped => stopped,
+        }
+    }
+}
+
 fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) -> Notice {
     // 연결 버튼이 없는 막힌 화면에서는 푸는 길만 말한다.
     let unblock = if below.connect {
@@ -1269,7 +1279,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
     // 누를 연결 버튼이 없으면 다시 연결하라는 말과 번호를 뺀다. 차단이 있는 것을 아는 화면에서는 푸는 길을 가리킨다.
     let release_instead = if matches!(
         screen,
-        Screen::Blocked(_) | Screen::OffBlocked(..) | Screen::Unconfigured(_, true)
+        Screen::OffBlocked(..) | Screen::Unconfigured(_, true)
     ) {
         " 아래에서 차단을 풀 수 있습니다."
     } else {
@@ -1418,7 +1428,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
                 Stopped::Connect => ("연결을 시작하지 못했습니다", "앞의 연결을 안전하게 정리할 수 없어 새로 연결하지 못했습니다."),
             };
             // 다시 시작한 뒤에는 차단됨이다. 끄려던 것이면 그 화면의 해제 버튼을, 연결하려던 것이면 다시 연결을 가리킨다.
-            let steps = match stopped {
+            let steps = match stopped.without_connect(below) {
                 Stopped::Release | Stopped::Cancel if below.release => vec![NOT_HELD_BELOW, NOT_HELD_RESTART_SAME],
                 Stopped::Release | Stopped::Cancel => vec![NOT_HELD_AGAIN, NOT_HELD_RESTART],
                 Stopped::ReleaseThenConnect | Stopped::Connect if !below.connect => Vec::new(),
@@ -1436,7 +1446,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
                 Stopped::Connect if !below.connect => ("연결을 시작하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다."),
                 Stopped::Connect => ("연결을 시작하지 못했습니다", "차단이 걸려 있는지 확인하지 못해 새로 연결하지 못했습니다. 잠시 뒤 다시 연결해 보세요."),
             };
-            let steps = match stopped {
+            let steps = match stopped.without_connect(below) {
                 Stopped::Release | Stopped::Cancel => vec![retry, NOT_CONFIRMED_RESTART],
                 Stopped::ReleaseThenConnect | Stopped::Connect if !below.connect => Vec::new(),
                 Stopped::ReleaseThenConnect | Stopped::Connect => vec![NOT_CONFIRMED_CONNECT, NOT_CONFIRMED_RESTART_CONNECT],
@@ -2806,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn 연결_버튼이_없는_화면의_연결_실패_상자는_다시_연결하라고_하지_않는다() {
+    fn 연결_버튼이_없는_화면에서_명세_15_19절의_다섯_상자는_다시_연결하라고_하지_않는다() {
         let kinds = [
             (FailureKind::Connect, None),
             (FailureKind::Connect, Some(Lost::Unanswered)),
@@ -2816,7 +2826,7 @@ mod tests {
             (FailureKind::NotConfirmed(Stopped::ReleaseThenConnect), None),
         ];
         let unblock = "아래에서 차단을 풀 수 있습니다.";
-        let (mut without, mut pointed, mut with) = (0, 0, 0);
+        let (mut without, mut pointed, mut with, mut released) = (0, 0, 0, 0);
         for row in matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim()) {
             for (kind, lost) in kinds {
                 let (observed, mut memory) = input(row);
@@ -2837,6 +2847,25 @@ mod tests {
                     continue;
                 }
                 without += 1;
+                // 멈춘 것이 해제이면 여느 해제 상자의 번호를 쓰고, 방금 거부된 해제를 풀 길로 가리키지 않는다.
+                if let FailureKind::NotHeld(Stopped::ReleaseThenConnect)
+                | FailureKind::NotConfirmed(Stopped::ReleaseThenConnect) = kind
+                {
+                    memory.failure = Some(Failure {
+                        kind: match kind {
+                            FailureKind::NotHeld(_) => FailureKind::NotHeld(Stopped::Release),
+                            _ => FailureKind::NotConfirmed(Stopped::Release),
+                        },
+                        detail: String::new(),
+                        lost,
+                    });
+                    let release = super::view(&observed, &memory, NOW).failure.unwrap();
+                    assert_eq!(failure.steps, release.steps, "{note}");
+                    assert!(!failure.steps.is_empty(), "{note}");
+                    assert!(!failure.text.contains(unblock), "{note}");
+                    released += 1;
+                    continue;
+                }
                 assert!(failure.steps.is_empty(), "{note}");
                 assert!(
                     !failure.text.contains("다시 연결하세요")
@@ -2847,7 +2876,7 @@ mod tests {
                 // 푸는 길은 차단이 있는 것을 아는 화면에서만 가리킨다. 그 화면들에는 해제 버튼이 있다.
                 let known_block = matches!(
                     Screen::of(&observed, &memory),
-                    Screen::Blocked(_) | Screen::OffBlocked(..) | Screen::Unconfigured(_, true)
+                    Screen::OffBlocked(..) | Screen::Unconfigured(_, true)
                 );
                 assert_eq!(failure.text.ends_with(unblock), known_block, "{note}");
                 assert!(!known_block || acts.contains(&"askRelease"), "{note}");
@@ -2855,8 +2884,8 @@ mod tests {
             }
         }
         assert!(
-            without > pointed && pointed > 0 && with > 0,
-            "{without} {pointed} {with}"
+            without > pointed && pointed > 0 && with > 0 && released > 0,
+            "{without} {pointed} {with} {released}"
         );
 
         // 잠시 뒤 풀릴 수 있는 까닭의 상자는 글이 하나다. 어느 화면에서도 연결 버튼을 가리키지 않는다.
@@ -2886,6 +2915,15 @@ mod tests {
             drawn.failure.unwrap().steps,
             [NOT_HELD_CONNECT, NOT_HELD_RESTART_CONNECT]
         );
+        unprotected.failure = Some(Failure {
+            kind: FailureKind::NotConfirmed(Stopped::Connect),
+            detail: String::new(),
+            lost: None,
+        });
+        assert_eq!(
+            view(&observed, &unprotected, NOW).failure.unwrap().steps,
+            [NOT_CONFIRMED_CONNECT, NOT_CONFIRMED_RESTART_CONNECT]
+        );
 
         // 연결 버튼이 없는 막힌 꺼짐의 글 다섯.
         let blocked_off = Observed::OffBlocked(Config::Unreadable, Vpn::Off);
@@ -2908,7 +2946,7 @@ mod tests {
         );
         assert_eq!(
             text(FailureKind::NotHeld(Stopped::ReleaseThenConnect), None),
-            "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다. 아래에서 차단을 풀 수 있습니다."
+            "지금은 VPN을 안전하게 끌 수 없어 해제를 멈췄고, 다시 연결도 보내지 않았습니다."
         );
         assert_eq!(
             text(FailureKind::Connect, None),
@@ -2945,7 +2983,8 @@ mod tests {
         ];
         kinds.extend(stopped.map(FailureKind::NotHeld));
         kinds.extend(stopped.map(FailureKind::NotConfirmed));
-        // 지금 그 버튼을 누르라는 항목. 다시 시작한 뒤에 누르라는 항목은 세지 않는다.
+        // 지금 그 버튼을 누르라는 항목. 다시 시작한 뒤에 누르라는 항목과 끝이 같아 글로 가르지 못한다.
+        // 지금 누르라는 새 문장을 더하면 여기에도 더한다.
         let presses = |steps: &[String]| {
             steps.iter().any(|step| {
                 [RETRY_BELOW, RETRY_BELOW_SOON, NOT_HELD_BELOW].contains(&step.as_str())
@@ -2990,6 +3029,8 @@ mod tests {
                 .map(|action| action.label.to_string())
                 .collect();
             let shown = labels.iter().any(|label| label == RELEASE);
+            let connectable =
+                buttons(&mut view).any(|action| matches!(action.act, "connect" | "reconnect"));
             // 서비스 시작이 실패한 상자만 그 버튼이 없는 화면에서 그려지지 않는다.
             let Some(failure) = view.failure.take() else {
                 assert!(
@@ -3011,8 +3052,10 @@ mod tests {
             let releasing = !failure.steps.is_empty()
                 && match kind {
                     FailureKind::Release | FailureKind::Cancel => lost != Some(Lost::Unsent),
+                    // 연결 버튼이 없는 화면에서는 "해제 후 다시 연결"의 멈춘 해제도 여느 해제처럼 안내한다.
                     FailureKind::NotHeld(stopped) | FailureKind::NotConfirmed(stopped) => {
                         matches!(stopped, Stopped::Release | Stopped::Cancel)
+                            || (stopped == Stopped::ReleaseThenConnect && !connectable)
                     }
                     _ => false,
                 };
