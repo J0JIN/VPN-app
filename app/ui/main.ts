@@ -327,8 +327,12 @@ function render(): void {
   const key = focused?.hasAttribute(ACT) ? pressed(focused) : null;
   const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
-  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 종류로 기억한다.
-  const holder = (node: Element) => node.closest('.reason')?.className ?? '';
+  // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 제목으로 기억한다(제목이 없으면 종류).
+  // 다른 실패의 상자로 바뀌면 접힌 채 나온다.
+  const holder = (node: Element) => {
+    const box = node.closest('.reason');
+    return box ? box.querySelector('b')?.textContent ?? box.className : '';
+  };
   const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
   const open = sheet && view.sheets[sheet];
   const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();

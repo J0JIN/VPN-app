@@ -2762,7 +2762,15 @@ mod tests {
                     lost: None,
                 });
                 let mut view = view(&observed, &memory, NOW);
-                let text = view.failure.clone().unwrap().text;
+                let failure = view.failure.clone().unwrap();
+                // 화면은 펼친 "자세히"를 상자의 제목으로 기억한다. 함께 서는 두 상자의 제목이 같으면 안 된다.
+                assert!(
+                    view.todo
+                        .as_ref()
+                        .is_none_or(|todo| todo.title != failure.title),
+                    "{row} {kind:?}"
+                );
+                let text = failure.text;
                 let acts: Vec<_> = buttons(&mut view).map(|action| action.act).collect();
                 let connect =
                     text.contains("아래에서 다시 연결하") || text.contains("아래에서 연결하");
@@ -2832,7 +2840,7 @@ mod tests {
             let screen = Screen::raw(&observed);
             if matches!(
                 screen,
-                Screen::OffBlocked(Config::Missing | Config::Unreadable, _)
+                Screen::OffBlocked(Config::Missing | Config::Unreadable, Vpn::Off)
             ) {
                 let todo = failed.todo.clone().unwrap();
                 assert_eq!(Some(&todo), plain.todo.as_ref(), "{row}");
