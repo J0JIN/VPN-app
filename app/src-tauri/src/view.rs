@@ -1436,11 +1436,16 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
             Vec::new(),
         ),
         FailureKind::Start => match failure.lost {
-            Some(Lost::Unanswered) => (
+            Some(Lost::Unanswered) if below.start => (
                 "서비스가 아직 시작되지 않았습니다".into(),
                 "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다.".to_string(),
-                // 서비스가 뜨는 중이거나 응답이 없는 화면에는 그 버튼이 없다. 없는 버튼을 누르라고 하지 않는다.
-                if below.start { vec![START_AGAIN, RESTART] } else { Vec::new() },
+                vec![START_AGAIN, RESTART],
+            ),
+            // 서비스가 뜨는 중이거나 응답이 없는 화면에는 그 버튼이 없다. 없는 버튼을 누르라고 하지 않는다.
+            Some(Lost::Unanswered) => (
+                "서비스가 아직 시작되지 않았습니다".into(),
+                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 PC를 다시 시작하세요.".to_string(),
+                Vec::new(),
             ),
             _ => (
                 "서비스를 시작하지 못했습니다".into(),
@@ -3382,6 +3387,16 @@ mod tests {
                 "PC를 다시 시작하세요."
             ]
         );
+        for observed in [
+            Observed::Unreachable(Reach::Checking),
+            Observed::Unreachable(Reach::Hung),
+        ] {
+            assert_eq!(
+                text(FailureKind::Start, unanswered, &observed).1,
+                "시작을 요청했지만 서비스가 아직 실행 중이 아닙니다. 조금 뒤에도 그대로면 PC를 다시 시작하세요."
+            );
+            assert!(steps(FailureKind::Start, unanswered, &observed).is_empty());
+        }
         let (title, body) = text(FailureKind::Reconnect, None, &Observed::Off);
         assert_eq!(title, "다시 연결하지 못했습니다");
         assert!(body.contains("지금은 VPN 없이 나갑니다"));
