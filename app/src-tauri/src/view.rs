@@ -2544,6 +2544,23 @@ mod tests {
     }
 
     /// 머리 줄과 구분 줄을 뺀 표의 줄.
+    const BUTTON_NAMES: [&str; 5] = [RELEASE, "서비스 시작", "다시 확인", "연결", "계속 켜 두기"];
+
+    fn quoted_names(value: &serde_json::Value, names: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => {
+                names.extend(text.split('"').skip(1).step_by(2).map(String::from))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| quoted_names(item, names))
+            }
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|field| quoted_names(field, names))
+            }
+            _ => {}
+        }
+    }
+
     fn matrix_rows() -> impl Iterator<Item = &'static str> {
         MATRIX.lines().filter(|line| {
             line.starts_with('|') && !line.starts_with("| 상태") && !line.starts_with("|---")
@@ -2787,7 +2804,6 @@ mod tests {
             FailureKind::Cancel,
             FailureKind::Start,
             FailureKind::StartDisabled,
-            FailureKind::StartDisabled,
             FailureKind::Busy,
         ];
         kinds.extend(stopped.map(FailureKind::NotHeld));
@@ -2823,6 +2839,16 @@ mod tests {
                 lost,
             });
             let mut view = view(&observed, &memory, NOW);
+            // 화면은 따옴표 안을 버튼 이름으로 보고 따옴표 없이 굵게 그린다. 버튼이 아닌 따옴표는 하나뿐이다.
+            let mut names = Vec::new();
+            quoted_names(&serde_json::to_value(&view).unwrap(), &mut names);
+            for name in names {
+                assert!(
+                    BUTTON_NAMES.contains(&name.as_str())
+                        || format!("\"{name}\"") == view.labels.plain_quote,
+                    "{row} {kind:?}: {name}"
+                );
+            }
             let labels: Vec<String> = buttons(&mut view)
                 .map(|action| action.label.to_string())
                 .collect();
@@ -2960,8 +2986,11 @@ mod tests {
                     lost: None,
                 });
                 let mut view = view(&observed, &memory, NOW);
-                // 그려지지 않는 것이 서비스 시작의 상자뿐인 것은 위에서 봤다.
                 let Some(failure) = view.failure.clone() else {
+                    assert!(matches!(
+                        kind,
+                        FailureKind::Start | FailureKind::StartDisabled
+                    ));
                     continue;
                 };
                 // 화면은 펼친 "자세히"를 상자의 제목으로 기억한다. 함께 서는 두 상자의 제목이 같으면 안 된다.

@@ -426,8 +426,8 @@ impl Worker {
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
                 Ok(()) => {
                     self.memory.busy = None;
-                    self.memory.accepted = (sent == Sent::Connect)
-                        .then(|| Accepted::at(now(), self.command_pressed.blocked));
+                    self.memory.accepted =
+                        (sent == Sent::Connect).then(|| Accepted::at(now(), pressed.blocked));
                 }
                 Err(_) => {
                     self.memory.busy = None;
