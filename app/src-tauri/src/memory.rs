@@ -43,9 +43,29 @@ pub enum FailureKind {
     ReconnectRefused,
     Release,
     Cancel,
+    /// 해제나 취소(참이면 취소)가 실패로 답했는데 꺼졌고 차단도 없다. 해제는 된 것이다(디자인 잠정안 3.12).
+    Untidy(bool),
+    /// 받아들여진 연결이 연결 중도 보이지 않은 채 꺼짐으로 돌아왔다. 서비스의 문장은 없다.
+    ConnectStopped,
     Start,
+    /// 서비스가 "사용 안 함"으로 설정돼 시작되지 않았다.
+    StartDisabled,
     /// 서비스가 다른 연결이나 해제를 처리하는 중이라 거부했다.
     Busy,
+    /// 서비스가 VPN을 안전하게 끌 수 없어 멈췄다(driver_not_held). 손 복구를 권하지 않는다.
+    NotHeld(Stopped),
+    /// 서비스가 차단이 걸려 있는지 확인하지 못해 멈췄다(block_not_confirmed). 막혔다고 말할 수 없다.
+    NotConfirmed(Stopped),
+}
+
+/// driver_not_held나 block_not_confirmed로 멈춘 명령.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Release,
+    Cancel,
+    /// "해제 후 다시 연결"의 해제. 연결은 보내지 않았다.
+    ReleaseThenConnect,
+    Connect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +109,10 @@ pub struct Told {
     pub unconfigured_since: Option<u64>,
     /// "해제 후 다시 연결"에서 해제 뒤에 보낸 연결이 거부돼 꺼진 채 남았다. 한 번 알린다.
     pub reconnect_refused: bool,
+    /// 받아들여진 연결이 말없이 꺼짐으로 돌아왔다. 한 번 알린다.
+    pub connect_stopped: bool,
+    /// 이 앱이 보낸 명령의 실패 상자가 떴고 아직 알리지 않았다.
+    pub failure_untold: bool,
 }
 
 #[derive(Debug, Default)]
@@ -103,6 +127,9 @@ pub struct Memory {
     /// 서비스가 연결을 막 받았고 차단이 걸렸는지는 아직 모른다(pending: connect).
     /// 이 앱이 눌렀든 다른 창이나 명령줄이 시작했든 같다.
     pub starting: bool,
+    /// 이 앱이 보낸 연결을 서비스가 받아들였고, 그 뒤 꺼짐이 아닌 상태를 아직 보지 못했다.
+    /// 다음에 보내는 명령(취소 포함)에 지운다.
+    pub accepted: bool,
     /// 이번 조회에 서비스가 답하지 않았다. 본 것 없이 연결을 시작하는 중이면 화면은 "확인하는 중"이어도 답한 것이다.
     /// observe가 넣는다.
     pub unanswered: bool,
@@ -116,6 +143,9 @@ pub struct Memory {
     pub autostart_failed: Option<bool>,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
+    /// 직전에 답을 받은 조회가 새 연결의 앞(꺼짐, 연결하는 중, 연결을 시작하는 중)이었는지.
+    /// 답을 받지 못한 조회는 건너뛴다.
+    pub before_connect: bool,
     /// 서비스가 설정 파일을 읽지 못했을 때 알린 문장. 막힌 꺼짐 화면의 "자세히"에 쓴다.
     pub config_error: Option<String>,
     /// 서비스가 알려 준 연결 제한 시간. "최대 N초"와 "끝나지 않음" 판정에 쓴다.
@@ -139,11 +169,24 @@ impl Memory {
         let judging = self.unanswered && unanswered;
         self.unanswered = unanswered;
         let changed = previous.map(key) != Some(key(next));
-        // 버려진 다시 연결의 상자는 연결됨이 될 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
-        let kept = !matches!(next, Observed::Active(_))
+        // 버려진 다시 연결의 상자는 차단이 있는 연결 상태를 볼 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
+        let kept = !matches!(next, Observed::Active(active) if active.killswitch_active)
             && matches!(&self.failure, Some(failure) if matches!(failure.kind, FailureKind::Reconnect | FailureKind::ReconnectRefused));
         if changed && !judging && !kept {
             self.failure = None;
+        }
+        // 시작하는 중과 답하지 않은 조회는 지나가는 중이다. 그 밖에 처음 본 상태로 가른다.
+        if !self.starting
+            && !matches!(next, Observed::Unreachable(_))
+            && std::mem::take(&mut self.accepted)
+            && matches!(next, Observed::Off | Observed::OffBlocked(..))
+        {
+            self.failure = Some(Failure {
+                kind: FailureKind::ConnectStopped,
+                detail: String::new(),
+                lost: None,
+            });
+            self.told.connect_stopped = true;
         }
         // 서비스가 답하지 않은 조회에서는 해제의 기억(busy, leaving)을 건드리지 않는다. 상태가 바뀐 것이 아니다.
         let unreachable = self.unanswered;
@@ -162,6 +205,14 @@ impl Memory {
         {
             self.busy = None;
         }
+        let before_connect = self.before_connect;
+        self.before_connect = match next {
+            _ if self.starting => true,
+            Observed::Unreachable(_) => before_connect,
+            Observed::Off | Observed::OffBlocked(..) => true,
+            Observed::Active(active) => active.state == ActiveState::Connecting,
+            _ => false,
+        };
         match next {
             Observed::Active(active) => {
                 self.last_exit = Some(active.exit.clone());
@@ -190,13 +241,20 @@ impl Memory {
                         };
                         self.firewall_note = home && !self.home_connected;
                     }
+                    // 첫 집 연결의 연결됨에 한 번 켠다. 방금 시작한 연결일 때만이다: 스스로 돌아온 연결이나
+                    // 앱을 켰을 때 이미 연결돼 있던 것은 언제 연결됐는지 몰라 켜지 않는다.
+                    ActiveState::Connected if home && !self.home_connected => {
+                        self.firewall_note = before_connect;
+                        self.home_connected = true;
+                    }
                     ActiveState::Connected => {
-                        // 안내는 첫 집 연결의 연결 중에서 넘어온 연결됨에만 남는다.
-                        self.firewall_note &= matches!(
-                            previous_state,
-                            Some(ActiveState::Connecting | ActiveState::Connected)
-                        );
-                        self.home_connected |= home;
+                        // 켜진 안내는 연결됨이 이어지는 동안 남는다.
+                        // 판정 전의 응답 없음을 사이에 두고 돌아온 것은 상태가 바뀐 것이 아니다(명세 315행).
+                        self.firewall_note &=
+                            matches!(
+                                previous_state,
+                                Some(ActiveState::Connecting | ActiveState::Connected)
+                            ) || matches!(previous, Some(Observed::Unreachable(Reach::Checking)));
                     }
                     ActiveState::Recovering | ActiveState::Blocked => self.firewall_note = false,
                 }
@@ -233,7 +291,8 @@ impl Memory {
                 if !unreachable && (settled || !waiting_start) {
                     self.leaving = None;
                 }
-                self.firewall_note = false;
+                // 답을 받지 못한 조회로는 안내를 지우지 않는다. 돌아온 연결됨에서 판정 전이었는지로 가른다.
+                self.firewall_note &= matches!(next, Observed::Unreachable(_));
             }
         }
     }

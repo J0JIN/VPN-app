@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use memory::{Failure, FailureKind, Lost, Memory};
+use memory::{Failure, FailureKind, Lost, Memory, Stopped};
 use service::{ActiveState, Exits, Health, Refused, Reply, Unreachable};
 use view::{Config, Observed, Reach, View, Vpn};
 
@@ -34,8 +34,18 @@ const TICK: Duration = Duration::from_secs(1);
 const SLOW_POLL_TICKS: u32 = 5;
 /// 서비스는 0.5초 안에 다시 물으면 같은 답을 준다. 새 답을 받으려면 그보다 길게 쉰다.
 const FRESH_ANSWER_WAIT: Duration = Duration::from_millis(600);
-/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(55초)보다 조금 길다.
-const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 60;
+/// 해제의 답을 "끝나지 않음"의 시간보다 더 기다리는 시간. 서비스가 연결의 시작을 마치는 데 걸리는 가장 긴 시간(80초)보다 길다.
+/// 연결의 답을 기다리는 시간과 같게 둔다(같은 시작을 기다린다).
+const RELEASE_ANSWER_MARGIN_SECONDS: u64 = 95;
+
+/// 실패한 해제가 어떤 해제였는지.
+#[derive(Clone, Copy)]
+struct Release {
+    /// 연결을 시작하는 중에 누른 취소.
+    cancel: bool,
+    /// "해제 후 다시 연결"의 해제. 실패하면 예약한 연결이 버려진다.
+    then_connect: bool,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
@@ -199,12 +209,14 @@ struct Worker {
     releasing: bool,
     /// 보낸 해제가 연결의 취소였다. 답이 오기 전에 상태가 바뀌어도 상자의 말("취소하지 못했습니다")이 바뀌지 않게 보낼 때 정한다.
     release_is_cancel: bool,
+    /// 마지막으로 화면 값을 낼 때 메인 화면이 앞에 보이고 있었는지.
+    foreground: bool,
     /// 보낸 연결의 출구. 거부됐는데 이미 그 출구로 연결돼 있으면 알리지 않는다.
     connect_exit: String,
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
     reconnecting: bool,
     /// 닿지 않는 동안 끝난 명령의 실패. 처음 닿은 조회에서 알릴지 가른다.
-    deferred: Vec<(Sent, Refused, bool, Pressed)>,
+    deferred: Vec<(Sent, Refused, Release, Pressed)>,
     /// 명령을 보낼 때의 증거. 명령의 결과와 함께 간다.
     command_pressed: Pressed,
     release_pressed: Pressed,
@@ -231,6 +243,7 @@ impl Worker {
             commanding: false,
             releasing: false,
             release_is_cancel: false,
+            foreground: false,
             connect_exit: String::new(),
             reconnecting: false,
             deferred: Vec::new(),
@@ -318,8 +331,8 @@ impl Worker {
                 let _ = app.emit("view", &*latest);
             }
         }
-        let foreground = shell::foreground(app);
-        if let Some(toast) = view::toast(observed, &mut self.memory, foreground, now) {
+        self.foreground = shell::foreground(app);
+        if let Some(toast) = view::toast(observed, &mut self.memory, self.foreground, now) {
             shell::notify(app, &toast);
         }
     }
@@ -385,7 +398,11 @@ impl Worker {
             if sent != Sent::Disconnect && self.releasing {
                 continue;
             }
-            let cancel = sent == Sent::Disconnect && self.release_is_cancel;
+            // 실패하면 예약이 지워진다(forget). 그 전에 어떤 해제였는지 적어 둔다.
+            let release = Release {
+                cancel: sent == Sent::Disconnect && self.release_is_cancel,
+                then_connect: sent == Sent::Disconnect && self.then_connect.is_some(),
+            };
             match &result {
                 // 받아들여진 해제는 다른 상태를 볼 때까지 "해제하는 중"으로 둔다
                 // (끝난 해제 뒤에 "보호 중"을 다시 그리지 않는다).
@@ -399,14 +416,17 @@ impl Worker {
                 Err(Refused::Unknown) => {}
                 // 다시 조회한 상태가 그대로면 버튼이 되살아난다
                 // (차단됨에서 누른 다시 연결이 곧바로 차단됨으로 돌아온 경우에 해제를 누를 수 있어야 한다).
-                Ok(()) => self.memory.busy = None,
+                Ok(()) => {
+                    self.memory.busy = None;
+                    self.memory.accepted = sent == Sent::Connect;
+                }
                 Err(_) => {
                     self.memory.busy = None;
                     self.forget(sent);
                 }
             }
             if let Err(refused) = result {
-                refusals.push((sent, refused, cancel, pressed));
+                refusals.push((sent, refused, release, pressed));
             }
         }
         self.seen(asked);
@@ -414,19 +434,36 @@ impl Worker {
         // (서비스가 죽었다 다시 떠 그대로이면 명령이 되지 않은 것을 알려야 한다).
         let mut waiting = std::mem::take(&mut self.deferred);
         waiting.extend(refusals);
-        for (sent, refused, cancel, pressed) in waiting {
+        for (sent, refused, release, pressed) in waiting {
             if !self.memory.unanswered || sent == Sent::Start {
-                self.refused(sent, refused, cancel, &pressed);
+                self.refused(sent, refused, release, &pressed);
             } else {
-                self.deferred.push((sent, refused, cancel, pressed));
+                self.deferred.push((sent, refused, release, pressed));
             }
         }
         true
     }
 
-    fn refused(&mut self, sent: Sent, refused: Refused, cancel: bool, pressed: &Pressed) {
+    fn refused(&mut self, sent: Sent, refused: Refused, release: Release, pressed: &Pressed) {
+        let stopped = match (sent, release) {
+            (Sent::Connect, _) => Stopped::Connect,
+            (_, Release { cancel: true, .. }) => Stopped::Cancel,
+            (
+                _,
+                Release {
+                    then_connect: true, ..
+                },
+            ) => Stopped::ReleaseThenConnect,
+            (_, _) => Stopped::Release,
+        };
         let kind = match (&refused, sent) {
             (Refused::Busy, _) => FailureKind::Busy,
+            (Refused::NotHeld(_), Sent::Connect | Sent::Disconnect) => {
+                FailureKind::NotHeld(stopped)
+            }
+            (Refused::NotConfirmed(_), Sent::Connect | Sent::Disconnect) => {
+                FailureKind::NotConfirmed(stopped)
+            }
             // "해제 후 다시 연결"의 연결이 거부됐다. 해제는 끝났으니 "상태는 그대로"가 아니다. 버려진 다시 연결처럼 말한다(명세 15.12절).
             (Refused::Failed(_) | Refused::NoConfig(_) | Refused::Stale(_), Sent::Connect)
                 if self.reconnecting =>
@@ -435,8 +472,9 @@ impl Worker {
             }
             (Refused::NoConfig(_), Sent::Connect) => FailureKind::ConnectConfig,
             (_, Sent::Connect) => FailureKind::Connect,
-            (_, Sent::Disconnect) if cancel => FailureKind::Cancel,
+            (_, Sent::Disconnect) if release.cancel => FailureKind::Cancel,
             (_, Sent::Disconnect) => FailureKind::Release,
+            (Refused::Disabled(_), Sent::Start) => FailureKind::StartDisabled,
             (_, Sent::Start) => FailureKind::Start,
         };
         // 답을 받지 못한 명령은 조회한 상태가 누른 때와 같은지로 가른다.
@@ -458,7 +496,41 @@ impl Worker {
             pressed,
             self.memory.starting,
             &self.connect_exit,
+        ) || self.busy_unseen(sent, &refused);
+        // 해제가 실패해 예약한 연결이 버려졌다. 꺼짐이나 해제하는 중이라 해제의 실패는 말하지 않아도
+        // 버려진 연결은 말한다(누른 "해제 후 다시 연결"이 말없이 사라지지 않게).
+        let dropped = release.then_connect && !tell && refused != Refused::Unknown;
+        // 까닭 없는 실패로 답했는데 꺼졌고 차단도 없다. 해제는 됐지만 서비스의 글(누른 해제가 되돌려질 수
+        // 있다는 경고)은 보여야 한다(디자인 잠정안 3.12). 알림은 꺼짐의 알림이 맡는다.
+        // 답보다 먼저 버려진 예약의 상자(seen)가 떠 있으면 덮지 않는다.
+        let told_dropped = matches!(
+            &self.memory.failure,
+            Some(failure) if failure.kind == FailureKind::Reconnect
         );
+        let untidy = !tell
+            && !dropped
+            && sent == Sent::Disconnect
+            && matches!(refused, Refused::Failed(_))
+            && matches!(
+                &self.observed,
+                Some(Observed::Off | Observed::NoConfig { .. })
+            );
+        // 그 상자에는 서비스의 글만 싣는다(이미 실린 글은 두고).
+        if let (true, true, Refused::Failed(detail), Some(failure)) =
+            (untidy, told_dropped, &refused, &mut self.memory.failure)
+        {
+            if failure.detail.is_empty() {
+                failure.detail.clone_from(detail);
+            }
+        }
+        let untidy = untidy && !told_dropped;
+        let (tell, kind) = if dropped {
+            (true, FailureKind::Reconnect)
+        } else if untidy {
+            (true, FailureKind::Untidy(release.cancel))
+        } else {
+            (tell, kind)
+        };
         if tell && refused == Refused::Unknown {
             // 서비스에서는 명령이 계속되고 있을 수 있다. 다시 보내지 않는다.
             // 상자를 띄우면 이 앱의 해제는 끝난 것으로 본다. 뒤늦게 꺼지면 알린다.
@@ -486,10 +558,14 @@ impl Worker {
                     &self.observed,
                     Some(Observed::Off | Observed::NoConfig { .. })
                 );
+            self.memory.told.failure_untold = !untidy;
             self.memory.failure = Some(Failure {
                 kind,
                 detail: match refused {
                     Refused::Failed(detail)
+                    | Refused::NotHeld(detail)
+                    | Refused::NotConfirmed(detail)
+                    | Refused::Disabled(detail)
                     | Refused::Stale(detail)
                     | Refused::NoConfig(detail) => detail,
                     // 서비스의 문장이 없다.
@@ -498,6 +574,15 @@ impl Worker {
                 lost,
             });
         }
+    }
+
+    /// 바빠서 거부된 연결인데 "해제하는 중" 화면이 말해 주지 못한다(C2-R6). 메인 화면이 보이지 않으면
+    /// 누른 사람은 연결되는 줄 안다. 보이고 있으면 그 화면이 스스로 말한다.
+    fn busy_unseen(&self, sent: Sent, refused: &Refused) -> bool {
+        sent == Sent::Connect
+            && *refused == Refused::Busy
+            && !self.foreground
+            && self.observed == Some(Observed::Pending)
     }
 
     /// 되지 않은 명령을 이 앱이 시작한 일로 남기지 않는다(뒤에 다른 곳에서 된 것은 알려야 한다).
@@ -512,6 +597,7 @@ impl Worker {
     }
 
     fn fail(&mut self, kind: FailureKind) {
+        self.memory.told.failure_untold = true;
         self.memory.failure = Some(Failure {
             kind,
             detail: String::new(),
@@ -711,6 +797,7 @@ impl Worker {
     }
 
     fn send(&mut self, sent: Sent, run: impl FnOnce() -> Result<(), Refused> + Send + 'static) {
+        self.memory.accepted = false;
         let on = self.observed.as_ref().map(view::key).unwrap_or_default();
         match sent {
             Sent::Disconnect => {
@@ -785,6 +872,20 @@ fn current(shared: State<Shared>) -> View {
 
 #[tauri::command]
 fn act(app: AppHandle, shared: State<Shared>, name: String, argument: Option<String>) {
+    // 화면에서 온 조작의 이름과 시각만 남긴다(손 검증에서 누름이 있었는지 가른다). 인자는 적지 않는다.
+    // 알림 기록(shell::notify)과 같은 자리에 두고 같은 때에 지운다.
+    #[cfg(debug_assertions)]
+    if name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        use std::io::Write;
+        let log = std::env::temp_dir().join("homevpn-acts.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+        {
+            let _ = writeln!(file, "{}\t{name}", now());
+        }
+    }
     // 끝내기는 앱만 끝낸다. VPN과 차단은 서비스가 쥐고 있어 달라지지 않는다.
     if name == "quit" {
         app.exit(0);
@@ -808,6 +909,11 @@ fn main() {
         return;
     }
     registry::register_app_id(shell::APP_ID, shell::APP_NAME);
+    // WebView2는 이 변수로 디버그 포트를 연다. 변수가 든 환경에서 앱이 뜨면 이 PC의 다른 계정도 붙어 버튼을 누를 수 있다.
+    // 그 길만 막는다. 이 사용자의 권한으로 도는 프로그램은 어차피 파이프에 직접 명령을 보낼 수 있다.
+    // WebView2가 만들어지기 전, 스레드를 띄우기 전에 지운다.
+    #[cfg(not(debug_assertions))]
+    std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
     let (messages, received) = channel();
     // 첫 답을 받기 전의 모습.
     let waiting = view::view(
