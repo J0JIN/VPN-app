@@ -356,6 +356,7 @@ function render(): void {
     return box ? box.textContent!.replace(node.textContent!, '') : '';
   };
   const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
+  const onSummary = focused?.tagName === 'SUMMARY' ? holder(focused.parentElement!) : null;
   const open = sheet && view.sheets[sheet];
   const content = screen === 'detail' ? detailScreen() : screen === 'settings' ? settingsScreen() : mainScreen();
   // 겹친 창이 열려 있으면 뒤의 내용은 초점도 낭독도 받지 않는다.
@@ -372,7 +373,8 @@ function render(): void {
     : key || onTitle
       ? // 누른 버튼이 없어졌으면 그 화면의 첫 주 버튼, 없으면 제목. 제목에 가 있던 초점도 주 버튼이 생기면 그리로 간다.
         (same || null) ?? app.querySelector<HTMLElement>('.btn.pri:not([aria-disabled])') ?? app.querySelector<HTMLElement>('h1') ?? app.querySelector('button')
-      : null;
+      : // "자세히" 줄의 초점은 같은 상자가 다시 그려지면 그 줄로 되돌린다.
+        [...app.querySelectorAll('details')].find(node => holder(node) === onSummary)?.querySelector('summary');
   target?.focus({ preventScroll: true });
 }
 
