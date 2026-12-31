@@ -597,6 +597,14 @@ fn filter_action(engine: &Engine, index: usize) -> Result<Option<FWP_ACTION_TYPE
 mod tests {
     use super::*;
 
+    /// 차단과 허용이 함께 엉뚱한 계층으로 가면 연결도 되고 필터 수도 맞아 알아챌 수 없다. 값은 fwpmu.h의 것이다.
+    #[test]
+    fn tcp_packets_are_blocked_where_they_leave() {
+        let start = |layer| layer_key(layer).data1;
+        assert_eq!(start(Layer::TransportV4), 0x09e6_1aea);
+        assert_eq!(start(Layer::TransportV6), 0xe173_5bde);
+    }
+
     #[test]
     fn unreadable_filters_are_not_reported_as_absent() {
         let block = Ok(Some(FWP_ACTION_BLOCK));

@@ -1,5 +1,5 @@
 //! WFP 차단표의 규칙 목록. OS를 부르지 않고 만들어 단위 시험한다.
-//! 차단 규칙은 앞에 두어 필터 키 번호(0..BLOCK_RULES)를 고정한다. 차단표가 있는지는 그 키로 확인한다.
+//! 차단표가 있는지 확인하는 차단 규칙은 앞에 두어 필터 키 번호(0..BLOCK_RULES)를 고정한다. 나가는 TCP 패킷의 차단 둘은 확인하지 않고, 부팅용으로도 넣는 규칙 뒤에 둔다.
 
 use crate::plan::Destination;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
@@ -305,6 +305,7 @@ mod tests {
             .zip([Layer::TransportV4, Layer::TransportV6])
         {
             assert_eq!(rule.layer, layer);
+            assert_eq!(rule.weight, BLOCK_WEIGHT);
             assert_eq!(
                 rule.conditions,
                 [Condition::Protocol(TCP), Condition::NotLoopback]
@@ -396,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn home_rules_are_own_application_to_known_addresses() {
+    fn home_rules_go_only_to_known_addresses() {
         let address: SocketAddrV4 = "203.0.113.10:8443".parse().unwrap();
         let hosts: Vec<Ipv4Addr> = (1..=32).map(|host| Ipv4Addr::new(10, 2, 0, host)).collect();
         let mut rules = home_rules(&[
