@@ -2,8 +2,8 @@
 . '\\vboxsvr\hvshare\common.ps1'
 $HomeConfig = "$Data\home.json"
 $HomeAddress = '203.0.113.20'                # 집의 송신 IP. 실제 인터넷에는 없는 주소라 이 값이 보이면 집으로 나간 것이다
-$FiltersHomeBlocked = 26                     # 영구 18개와 부팅용 8개(common.ps1의 설명 참고)
-$FiltersHomeConnected = 29                   # 제어 서버, 고른 상대, 터널 허용이 더 있다
+$FiltersHomeBlocked = 28                     # 영구 20개와 부팅용 8개(common.ps1의 설명 참고)
+$FiltersHomeConnected = 33                   # 제어 서버 둘, 고른 상대 하나, 터널 허용 둘이 더 있다
 function New-HomeConfig([string]$Path, [hashtable]$Change = @{}) {
     New-Config $Path "$Data\private.key"
     $config = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
@@ -45,8 +45,8 @@ function Show-Connect {
     Note ("  connect: ${seconds}초, " + $(if ($holder.HasExited) { "종료 코드 $($holder.ExitCode)" } else { '실행 중' }) + "`n" + (($log -split "`n" | ForEach-Object { "    $_" }) -join "`n"))
 }
 function Get-Adapters { @(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ HomeVPN).Count }
-function Get-OutsidePermits { # 바깥 목적지를 허용하는 앱 필터의 이름
-    @(Get-WfpFilters | Where-Object { $_.Provider -eq $Provider -and $_.Name -match 'home (TCP|UDP|candidates)|WireGuard' } | ForEach-Object { $_.Name -replace 'homevpn permit ' } | Sort-Object)
+function Get-OutsidePermits { # 바깥 목적지를 허용하는 앱 필터의 이름. 짝이 되는 TCP 패킷 허용은 필터 수로 본다
+    @(Get-WfpFilters | Where-Object { $_.Provider -eq $Provider -and $_.Name -match 'home (TCP|UDP|candidates)$|WireGuard' } | ForEach-Object { $_.Name -replace 'homevpn permit ' } | Sort-Object)
 }
 function Check-Connected([string]$Name) {
     Invoke-HomeVpn $HomeConfig status, --json
