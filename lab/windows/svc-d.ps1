@@ -14,6 +14,7 @@ function Get-Everything { # 물어본 뒤에도 같아야 하는 것
 function Test-Answer([string]$Name, [int]$Expected, [string]$Program = $Exe) {
     $before = Get-Everything
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $global:LASTEXITCODE = -1   # 실행하지 못하면 앞 명령의 코드가 남는다
     $text = & { $ErrorActionPreference = 'Continue'; & $Program service check 2>&1 | ForEach-Object { "$_" } }   # homevpn은 stderr에 쓴다
     $code = $LASTEXITCODE
     $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 2)
@@ -57,7 +58,7 @@ foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "2 연결
 Use-StoppedService { Test-Answer '2 연결됨, 서비스 멈춤' 1 }
 $answer = Invoke-Agent user $asUser
 Check '2 연결됨, 권한 부족: 없다고 하지 않음' ($answer -match 'code=[12]') $answer
-$renamed = "$(Split-Path $Exe)\homevpn.check.old"
+$renamed = "$(Split-Path $Exe)\homevpn.check.exe"   # PowerShell 5.1은 .exe가 아니면 출력을 받으며 실행하지 못한다
 Use-StoppedService {
     Rename-Item $Exe $renamed -ErrorAction Stop
     try { Test-Answer '2 연결됨, 이름을 바꾼 실행 파일로 물음' 1 $renamed } finally { Rename-Item $renamed $Exe }
@@ -85,15 +86,25 @@ Disconnect-Home DISCONNECTED
 
 '== 5. 서비스의 연결 기록(살아 있는 다른 프로세스로 흉내 낸다)'
 $kept = if (Test-Path $record) { [IO.File]::ReadAllText($record) }
-$stand = Start-Process powershell.exe '-NoProfile -Command Start-Sleep 60' -WindowStyle Hidden -PassThru
-[IO.File]::WriteAllText($record, "{`"pid`":$($stand.Id),`"created`":$($stand.StartTime.ToFileTimeUtc()),`"exit`":`"home`"}")
-Test-Answer '5 기록이 가리키는 프로세스가 살아 있음' 1
-Stop-Process -Id $stand.Id -Force
-$stand.WaitForExit()
-Test-Answer '5 기록이 가리키는 프로세스가 끝남' 0
-[IO.File]::WriteAllText($record, '{')
-Test-Answer '5 기록이 깨짐: 확인하지 못함' 2
-if ($kept) { [IO.File]::WriteAllText($record, $kept) } else { Remove-Item $record }
+$stand = Start-Process powershell.exe '-NoProfile -Command Start-Sleep 300' -WindowStyle Hidden -PassThru
+$loose = "$Data\loose.txt"
+try {
+    [IO.File]::WriteAllText($record, "{`"pid`":$($stand.Id),`"created`":$($stand.StartTime.ToFileTimeUtc()),`"exit`":`"home`"}")
+    Test-Answer '5 기록이 가리키는 프로세스가 살아 있음' 1
+    Set-Content $loose 'x'
+    & icacls.exe $loose /grant '*S-1-1-0:F' | Out-Null
+    Test-Answer '5 설정 폴더의 권한이 어긋나도 기록을 봄' 1
+    Remove-Item $loose
+    Stop-Process -Id $stand.Id -Force
+    $stand.WaitForExit()
+    Test-Answer '5 기록이 가리키는 프로세스가 끝남' 0
+    [IO.File]::WriteAllText($record, '{')
+    Test-Answer '5 기록이 깨짐: 확인하지 못함' 2
+} finally {
+    if ($kept) { [IO.File]::WriteAllText($record, $kept) } else { Remove-Item $record }
+    Remove-Item $loose -ErrorAction SilentlyContinue
+    if (-not $stand.HasExited) { $stand.Kill() }
+}
 Test-Answer '5 기록을 되돌린 뒤' 0
 
 Stop-Agent user

@@ -1088,6 +1088,9 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(recorded_running(&config), Ok(false));
+        // 핸들까지 닫으면 그 번호의 프로세스가 없어진다.
+        drop(child);
+        assert_eq!(recorded_running(&config), Ok(false));
         std::fs::remove_dir_all(&config.state_dir).unwrap();
     }
 

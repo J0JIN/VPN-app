@@ -296,16 +296,19 @@ pub fn uninstall() -> Result<ExitCode, String> {
 /// 종료 코드: 0 남은 차단과 연결 프로세스가 없음, 1 있음, 2(Err) 확인하지 못함. 이 명령을 모르는 이전 판도 2로 끝난다.
 pub fn check() -> Result<ExitCode, String> {
     use_default_config();
-    let filters = net::killswitch_leftover();
-    // 서비스가 띄운 연결은 기록으로도 본다.
-    let starting = match trusted_config() {
-        Ok(config) => commands::recorded_running(&config),
-        Err(error) => {
-            crate::log(&format!("{error}. 서비스의 연결 기록은 보지 못함"));
-            Ok(false)
-        }
-    };
-    if any_found([filters, starting, net::holder_present()])? {
+    // 읽기만 하므로 trusted_config를 쓰지 않는다. 폴더의 권한이 어긋났다고 기록을 건너뛰면 도는 연결을 놓친다.
+    let config = crate::load_config()
+        .map_err(|error| crate::log(&format!("{error}. 서비스의 연결 기록은 보지 못함")))
+        .ok();
+    // 필터를 마지막에 본다. 먼저 보면 그 뒤에 차단을 걸고 끝난 연결을 놓친다.
+    let answers = [
+        config
+            .as_ref()
+            .map_or(Ok(false), commands::recorded_running),
+        net::holder_present(),
+        net::killswitch_leftover(),
+    ];
+    if any_found(answers)? {
         crate::log("차단이나 연결 프로세스가 남아 있음");
         return Ok(ExitCode::from(1));
     }
