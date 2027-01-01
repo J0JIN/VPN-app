@@ -50,7 +50,7 @@ Test-Answer '1 꺼짐' 0
 foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "1 꺼짐, 설정 $kind" 0 } }
 Use-StoppedService { Test-Answer '1 꺼짐, 서비스 멈춤' 0 }
 $answer = Invoke-Agent user $asUser
-Check '1 꺼짐, 권한 부족: 확인하지 못함' ($answer -match 'code=2') $answer
+Check '1 꺼짐, 권한 부족: 있다고 하지 않음' ($answer -match 'code=[02]') $answer   # Windows는 없는 필터를 권한과 상관없이 없다고 답한다
 
 '== 2. 연결됨'
 Connect-Home
@@ -104,15 +104,18 @@ Check '3 차단만 남음(시험이 유효함)' ((Get-OwnFilterCount) -eq $Filte
 Test-Answer '3 막힘' 1
 foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "3 막힘, 설정 $kind" 1 } }
 Use-StoppedService { Test-Answer '3 막힘, 서비스 멈춤' 1 }
+$answer = Invoke-Agent user $asUser
+Check '3 막힘, 권한 부족: 확인하지 못함' ($answer -match 'code=2') $answer
 
 '== 4. 필터 일부만 남음'
 $engine = [IntPtr]::Zero
 [void][Wfp.Native]::FwpmEngineOpen0([NullString]::Value, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
-$key = [Guid]'020139e2-3929-4d04-8da8-dbe574433c00'
+$key = [Guid]'020139e2-3929-4d04-8da8-dbe574433c04'   # 조건이 없는 00~03은 netsh에 나오지 않아 수로 확인할 수 없다
 $deleted = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
 [void][Wfp.Native]::FwpmEngineClose0($engine)
 Remove-Item "$Data\state\state.json"
-Check '4 일부만 남음(시험이 유효함)' ($deleted -eq 0 -and (Get-OwnFilterCount) -in 1..($FiltersHomeBlocked - 1))
+$left = Get-OwnFilterCount
+Check '4 일부만 남음(시험이 유효함)' ($deleted -eq 0 -and $left -eq $FiltersHomeBlocked - 1) "지우기 $deleted, 필터 $left"
 Test-Answer '4 필터 일부만 남음' 1
 Disconnect-Home DISCONNECTED
 
