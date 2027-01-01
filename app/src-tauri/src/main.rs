@@ -223,6 +223,9 @@ fn guide_file() -> Option<std::path::PathBuf> {
 /// 이 종류의 파일에 정해진 프로그램으로 연다. 여는 프로그램이 늦으면 그만큼 기다린다.
 fn open_file(path: &std::path::Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
     };
@@ -235,8 +238,20 @@ fn open_file(path: &std::path::Path) -> bool {
         nShow: 1, // SW_SHOWNORMAL
         ..Default::default()
     };
-    // SAFETY: 크기를 채운 구조체이고, 0으로 끝나는 경로는 호출이 끝날 때까지 살아 있다.
-    unsafe { ShellExecuteExW(&mut request) != 0 }
+    // SAFETY: 크기를 채운 구조체이고, 0으로 끝나는 경로는 호출이 끝날 때까지 살아 있다. COM은 성공한 초기화만 같은
+    // 스레드에서 되돌린다.
+    unsafe {
+        // 여는 프로그램에 따라 COM이 필요하다. 이미 다른 방식으로 준비된 스레드면 실패하지만 그대로 열 수 있다.
+        let prepared = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        ) >= 0;
+        let opened = ShellExecuteExW(&mut request) != 0;
+        if prepared {
+            CoUninitialize();
+        }
+        opened
+    }
 }
 
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.

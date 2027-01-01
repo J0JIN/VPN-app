@@ -187,7 +187,7 @@ fn action(label: &str, act: &'static str, kind: &'static str) -> Action {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Guide {
     pub action: Action,
-    /// 열지 못했을 때 버튼 아래에 두는 한 줄.
+    /// 열지 못했을 때 버튼 옆에 두는 글.
     pub failed: Option<&'static str>,
 }
 
@@ -721,7 +721,7 @@ fn guide(label: &str, kind: &'static str, memory: &Memory) -> Guide {
         },
         failed: memory
             .guide_failed
-            .then_some("사용 설명서를 열지 못했습니다."),
+            .then_some("열지 못했습니다. 설치 폴더를 보세요."),
     }
 }
 
@@ -2794,7 +2794,7 @@ mod tests {
         assert_eq!(button.failed, None);
 
         memory.guide_failed = true;
-        let line = Some("사용 설명서를 열지 못했습니다.");
+        let line = Some("열지 못했습니다. 설치 폴더를 보세요.");
         let failed = view(&observed, &memory, NOW);
         assert_eq!(failed.todo.unwrap().guide.unwrap().failed, line);
         let about = failed.settings.last().unwrap();
