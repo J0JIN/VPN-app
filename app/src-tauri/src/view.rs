@@ -128,6 +128,8 @@ const RECOVERING_BAND: &str = "인터넷 막힘 · 다시 이어지면 열립니
 const BLOCKED_BAND: &str = "인터넷 막힘 · 아래에서 풀 방법을 고르세요";
 const WAITING: &str = "서비스의 답을 기다리는 중…";
 const MISSING: &str = "서비스가 알려 주지 않음";
+const GUIDE: &str = "사용 설명서";
+const OPEN_GUIDE: &str = "사용 설명서 열기";
 const NO_PROTECTION_BAND: &str = "인터넷 사용 가능 · 보호 없음";
 const LEAKING_BAND: &str = "일부 인터넷이 보호 없이 나갈 수 있음";
 const RELEASE_HINT: &str = "해제하면 VPN 없이 지금 회선 그대로 나갑니다.";
@@ -159,7 +161,8 @@ fn bold(text: impl Into<String>) -> Span {
 pub struct Action {
     pub label: String,
     /// 화면 쪽이 아는 이름: connect, disconnect, reconnect, recheck, start, dismissNote(서비스나 기억을 바꿈),
-    /// askRelease, askCancel, openPicker, openDetail, closeSheet(화면 안에서만).
+    /// askRelease, askCancel, openPicker, openDetail, closeSheet(화면 안에서만),
+    /// openGuide(파일만 연다. 상태도 실패 상자도 건드리지 않는다).
     pub act: &'static str,
     pub argument: Option<String>,
     /// 화면 글자가 같은 버튼을 가르는 접근성 이름.
@@ -180,6 +183,14 @@ fn action(label: &str, act: &'static str, kind: &'static str) -> Action {
     }
 }
 
+/// 사용 설명서를 여는 버튼(명세 15.17절).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Guide {
+    pub action: Action,
+    /// 열지 못했을 때 버튼 옆에 두는 글.
+    pub failed: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Notice {
     pub title: Option<String>,
@@ -189,6 +200,8 @@ pub struct Notice {
     /// "자세히" 안에 접는 글. 번호 목록이 있으면 그 아래에 그린다.
     pub detail: Option<String>,
     pub action: Option<Action>,
+    /// 글 바로 아래, "자세히" 위에 그린다.
+    pub guide: Option<Guide>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -197,6 +210,7 @@ pub struct Row {
     pub value: String,
     pub muted: bool,
     pub toggle: Option<Toggle>,
+    pub guide: Option<Guide>,
 }
 
 /// 설정의 켜고 끄는 스위치.
@@ -357,6 +371,8 @@ pub struct View {
     pub band_icon: &'static str,
     /// 메인이 아닌 화면의 상태 띠에 쓰는 짧은 말.
     pub band_short: String,
+    /// 설명문이 사용 설명서를 가리킬 때 띠 바로 아래에 그린다.
+    pub guide: Option<Guide>,
     pub firewall: Option<Notice>,
     pub failure: Option<Notice>,
     pub todo: Option<Notice>,
@@ -659,6 +675,9 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
         }
     }
     view.failure = failure;
+    if memory.guide {
+        place_guide(&mut view, memory);
+    }
     if let Some(busy) = &view.busy {
         // 누른 버튼만 진행으로 두고 다른 버튼을 막는다. 해제 계열은 막지 않는다(막힌 사람이 풀 수 있어야 한다).
         let (act, argument) = (busy.act.clone(), busy.argument.clone());
@@ -694,7 +713,38 @@ pub fn view(observed: &Observed, memory: &Memory, now: u64) -> View {
     view
 }
 
-/// 메인 화면의 버튼 전부(겹친 창의 버튼은 빼고).
+fn guide(label: &str, kind: &'static str, memory: &Memory) -> Guide {
+    Guide {
+        action: Action {
+            name: (label != OPEN_GUIDE).then(|| OPEN_GUIDE.into()),
+            ..action(label, "openGuide", kind)
+        },
+        failed: memory
+            .guide_failed
+            .then_some("열지 못했습니다. 설치 폴더를 보세요."),
+    }
+}
+
+/// 설명서를 가리키는 글 아래에 버튼을 하나만 둔다. 상자의 글을 먼저 친다.
+fn place_guide(view: &mut View, memory: &Memory) {
+    let button = Some(guide(OPEN_GUIDE, "txt", memory));
+    for notice in [&mut view.failure, &mut view.todo].into_iter().flatten() {
+        // 접힌 글만 가리켜도 둔다. 접힌 채로 버튼이 보여야 한다.
+        let folded = notice.steps.iter().chain(&notice.detail);
+        if folded
+            .chain([&notice.text])
+            .any(|text| text.contains(GUIDE))
+        {
+            notice.guide = button;
+            return;
+        }
+    }
+    if view.sub.iter().any(|span| span.text.contains(GUIDE)) {
+        view.guide = button;
+    }
+}
+
+/// 메인 화면의 버튼 전부(겹친 창의 버튼과, 명령을 기다리는 동안에도 막지 않는 "사용 설명서 열기"는 빼고).
 fn buttons(view: &mut View) -> impl Iterator<Item = &mut Action> {
     let cards = view.cards.iter_mut().flat_map(|cards| &mut cards.items);
     let pick = view.exit_row.iter_mut().filter_map(|row| row.pick.as_mut());
@@ -1034,6 +1084,7 @@ fn main(
                     .filter(|sentence| !sentence.is_empty())
                     .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
                 action: None,
+                guide: None,
             }),
             actions: vec![
                 action("다시 확인", "recheck", ""),
@@ -1061,6 +1112,7 @@ fn main(
                     .filter(|sentence| !sentence.is_empty())
                     .map(|sentence| format!("{SERVICE_SAID}{sentence}")),
                 action: None,
+                guide: None,
             }),
             actions: vec![action("다시 확인", "recheck", ""), release],
             ..View::default()
@@ -1493,6 +1545,7 @@ fn failure_notice(failure: &Failure, screen: &Screen, late: bool, below: Below) 
             }
             .map(|state| format!("{STATE_SAID}{state}"))),
         action: None,
+        guide: None,
     }
 }
 
@@ -2314,7 +2367,13 @@ fn settings(memory: &Memory) -> Vec<Section> {
         },
         Section {
             title: "정보".into(),
-            rows: vec![row(concat!("HomeVPN ", env!("CARGO_PKG_VERSION")), "시험판")],
+            rows: [row(concat!("HomeVPN ", env!("CARGO_PKG_VERSION")), "시험판")]
+                .into_iter()
+                .chain(memory.guide.then(|| Row {
+                    guide: Some(guide("열기", "", memory)),
+                    ..row(GUIDE, "설치 절차와 손 복구 절차가 들어 있습니다.")
+                }))
+                .collect(),
             caption: None,
         },
     ]
@@ -2625,6 +2684,133 @@ mod tests {
                 ("toggleAutostart", on, line)
             );
         }
+    }
+
+    /// 화면 값에서 설명서 버튼이 있는 자리들.
+    fn guides(view: &View) -> Vec<&'static str> {
+        let in_notice =
+            |notice: &Option<Notice>| matches!(notice, Some(notice) if notice.guide.is_some());
+        [
+            ("실패 상자", in_notice(&view.failure)),
+            ("안내 상자", in_notice(&view.todo)),
+            ("방화벽 안내", in_notice(&view.firewall)),
+            ("띠 아래", view.guide.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(place, shown)| shown.then_some(place))
+        .collect()
+    }
+
+    fn release_failure() -> Option<Failure> {
+        Some(Failure {
+            kind: FailureKind::Release,
+            detail: String::new(),
+            lost: None,
+        })
+    }
+
+    #[test]
+    fn 설명서를_가리키는_글이_있는_화면에만_여는_버튼이_하나_있다() {
+        let missing = Observed::OffBlocked(Config::Missing, Vpn::Off);
+        let blocked = Observed::Active(active("home", ActiveState::Blocked));
+        for (observed, failure, expected) in [
+            (
+                Observed::NoConfig { unreadable: None },
+                None,
+                &["띠 아래"][..],
+            ),
+            (
+                Observed::NoConfig {
+                    unreadable: Some("3번째 줄".into()),
+                },
+                None,
+                &["띠 아래"],
+            ),
+            (missing.clone(), None, &["안내 상자"]),
+            // 안내 상자도 남아 있고 둘 다 설명서를 가리킨다.
+            (missing, release_failure(), &["실패 상자"]),
+            (
+                Observed::Unreachable(Reach::NotInstalled),
+                None,
+                &["안내 상자"],
+            ),
+            // 접힌 번호 목록만 가리킨다.
+            (Observed::Unreachable(Reach::Stopped), None, &["안내 상자"]),
+            (Observed::Unreachable(Reach::Hung), None, &["안내 상자"]),
+            (Observed::Unreachable(Reach::Checking), None, &[]),
+            (Observed::Off, None, &[]),
+            (blocked.clone(), None, &[]),
+            (blocked, release_failure(), &["실패 상자"]),
+        ] {
+            let mut memory = Memory {
+                guide: true,
+                failure,
+                ..memory()
+            };
+            let shown = view(&observed, &memory, NOW);
+            assert_eq!(guides(&shown), expected, "{observed:?}");
+            // 파일이 없으면 글은 그대로 두고 버튼만 없다.
+            memory.guide = false;
+            let hidden = view(&observed, &memory, NOW);
+            assert!(guides(&hidden).is_empty(), "{observed:?}");
+            assert!(!serde_json::to_string(&hidden).unwrap().contains(OPEN_GUIDE));
+        }
+    }
+
+    #[test]
+    fn 명세의_모든_화면에서_설명서_버튼은_글을_따라간다() {
+        for row in matrix_rows().map(|line| line.split('|').nth(1).unwrap().trim()) {
+            let (observed, mut memory) = input(row);
+            memory.guide = true;
+            let view = view(&observed, &memory, NOW);
+            let boxes = [&view.failure, &view.todo, &view.firewall];
+            let said = serde_json::to_string(&(boxes, &view.sub))
+                .unwrap()
+                .replace(OPEN_GUIDE, "")
+                .contains(GUIDE);
+            assert_eq!(guides(&view).len(), usize::from(said), "{row}");
+        }
+    }
+
+    #[test]
+    fn 설명서를_여는_버튼은_명령을_기다려도_막히지_않고_열지_못하면_한_줄이_붙는다() {
+        let observed = Observed::OffBlocked(Config::Missing, Vpn::Off);
+        let mut memory = Memory {
+            guide: true,
+            ..memory()
+        };
+        memory.pressed("connect", Some("home".into()), Some(&observed), NOW);
+        let waiting = view(&observed, &memory, NOW);
+        assert!(waiting.actions.iter().any(|action| action.disabled));
+        let button = waiting.todo.unwrap().guide.unwrap();
+        assert_eq!(
+            (
+                button.action.label.as_str(),
+                button.action.act,
+                button.action.disabled
+            ),
+            (OPEN_GUIDE, "openGuide", false)
+        );
+        assert_eq!(button.failed, None);
+
+        memory.guide_failed = true;
+        let line = Some("열지 못했습니다. 설치 폴더를 보세요.");
+        let failed = view(&observed, &memory, NOW);
+        assert_eq!(failed.todo.unwrap().guide.unwrap().failed, line);
+        let about = failed.settings.last().unwrap();
+        assert_eq!(about.title, "정보");
+        let button = about.rows[1].guide.as_ref().unwrap();
+        assert_eq!(about.rows[1].label, GUIDE);
+        assert_eq!(
+            (
+                button.action.label.as_str(),
+                button.action.name.as_deref(),
+                button.failed
+            ),
+            ("열기", Some(OPEN_GUIDE), line)
+        );
+        memory.guide = false;
+        assert_eq!(settings(&memory).last().unwrap().rows.len(), 1);
     }
 
     #[test]
@@ -3085,7 +3271,7 @@ mod tests {
             {
                 assert_eq!(step.contains("VPN 없이 열릴 수 있"), unconfirmed, "{note}");
             }
-            // 연결 버튼이 없는 화면에서 멈춘 연결의 상자에는 번호가 없어 그 경고도 없다(명세 15.19절의 3).
+            // 누를 연결 버튼이 없는 화면에서는 멈춘 연결의 상자에 할 일을 적지 않아, 거기 붙는 경고도 없다.
             assert_eq!(
                 said.contains("VPN 없이 열릴 수 있"),
                 unconfirmed && !failure.steps.is_empty(),
