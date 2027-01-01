@@ -258,6 +258,7 @@ fn configure(service: &Handle, user: &User) -> Result<(), String> {
 
 /// 서비스를 멈추고, 연결과 차단을 푼 뒤 등록을 지운다. 해제하지 못하면 등록을 남긴다.
 /// 차단을 남긴 채 지우면 인터넷이 막힌 PC에 풀 프로그램이 없게 된다.
+/// 종료 코드: 0 지움, 2(Err) 실패, 3 풀었지만 디스크에 저장하지 못해 등록을 남김. 0이 아니면 설치 프로그램은 파일을 지우지 않는다.
 pub fn uninstall() -> Result<ExitCode, String> {
     use_default_config();
     let manager = manager(SC_MANAGER_CONNECT)?;
@@ -271,16 +272,29 @@ pub fn uninstall() -> Result<ExitCode, String> {
     // 해제하는 동안 정한 사용자가 다시 시작하면 지운 뒤에도 서비스가 남아 연결을 받는다.
     set_start_type(&service, SERVICE_DISABLED)?;
     if let Err(error) = stop(&service).and_then(|()| release()) {
-        let restored = set_start_type(&service, SERVICE_AUTO_START);
-        let restored = restored.map_or_else(
-            |error| format!(" {error}. 서비스 시작 유형을 자동으로 바꾼 뒤"),
-            |()| String::new(),
-        );
         return Err(format!(
-            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{restored} HomeVPN 서비스를 시작해 앱에서 해제한 뒤 다시 service uninstall할 것"
+            "{error}. 차단이 남아 있을 수 있어 서비스 등록을 지우지 않음.{} HomeVPN 서비스를 시작해 앱에서 해제한 뒤 다시 service uninstall할 것",
+            restore_start_type(&service)
         ));
     }
-    checked("DeleteService", unsafe { DeleteService(service.0) })?;
+    if let Err(error) = net::save_killswitch() {
+        crate::log(&format!(
+            "차단은 풀었지만 디스크에 저장하지 못해 서비스 등록을 지우지 않음({error}). 서비스는 멈춰 있음. 곧바로 PC가 꺼지면 다시 켰을 때 막혀 있을 수 있음.{} 잠시 뒤 다시 service uninstall하고, 그래도 안 되면 Windows를 다시 시작한 뒤 할 것",
+            restore_start_type(&service)
+        ));
+        return Ok(ExitCode::from(3));
+    }
+    if let Err(error) = trusted_config().and_then(|config| commands::forget_record(&config)) {
+        crate::log(&format!(
+            "남은 연결 기록이 있는지 확인하거나 지우지 못함({error}). service check가 계속 2면 관리자 창에서 상태 폴더의 service-connect.json을 지울 것"
+        ));
+    }
+    checked("DeleteService", unsafe { DeleteService(service.0) }).map_err(|error| {
+        format!(
+            "{error}. 차단은 풀었지만 서비스 등록을 지우지 못함. 서비스는 멈춰 있음.{} 잠시 뒤 다시 service uninstall하고, 그래도 안 되면 Windows를 다시 시작한 뒤 할 것",
+            restore_start_type(&service)
+        )
+    })?;
     crate::log("서비스를 지움");
     match net::forget_kept_adapter() {
         Ok(true) => {}
@@ -292,28 +306,37 @@ pub fn uninstall() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// 설치 프로그램이 파일을 바꾸거나 지우기 전에 묻는다. 아무것도 바꾸지 않는다. 설정이 없거나 서비스가 멈춰 있어도 답한다.
-/// 종료 코드: 0 남은 차단과 연결 프로세스가 없음, 1 있음, 2(Err) 확인하지 못함. 이 명령을 모르는 이전 판도 2로 끝난다.
+/// 설치 프로그램이 파일을 바꾸거나 지우기 전에 묻는다. 설정이 없거나 서비스가 멈춰 있어도 답한다.
+/// 설정과 차단은 바꾸지 않고, 없다고 답하기 전에 이미 바뀐 차단 설정을 디스크에 내려쓰기만 한다.
+/// 종료 코드: 0 남은 차단과 연결 프로세스가 없음, 1 있음, 2(Err) 확인하거나 저장하지 못함. 이 명령을 모르는 이전 판도 2로 끝난다.
+/// 서비스가 멈춘 뒤의 답만 쓴다. 그래도 서비스가 멈추기 직전에 띄우고 기록하지 못한 연결은 보지 못할 수 있어, 사이를 두고 두 번 묻는다.
 pub fn check() -> Result<ExitCode, String> {
     use_default_config();
     // 읽기만 하므로 trusted_config를 쓰지 않는다. 폴더의 권한이 어긋났다고 기록을 건너뛰면 도는 연결을 놓친다.
     let config = crate::load_config()
         .map_err(|error| crate::log(&format!("{error}. 서비스의 연결 기록은 보지 못함")))
         .ok();
-    // 필터를 마지막에 본다. 먼저 보면 그 뒤에 차단을 걸고 끝난 연결을 놓친다.
-    let answers = [
-        config
-            .as_ref()
-            .map_or(Ok(false), commands::recorded_running),
+    if !anything_left(config.as_ref())? {
+        net::save_killswitch().map_err(|error| {
+            format!("남은 차단은 없지만 그것을 디스크에 저장하지 못함: {error}. 관리자 창이 아니면 관리자 창에서 다시 할 것")
+        })?;
+        // 저장하는 동안 연결이 시작됐을 수 있다.
+        if !anything_left(config.as_ref())? {
+            crate::log("남은 차단과 연결 프로세스가 없음");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    crate::log("차단이나 연결 프로세스가 남아 있음");
+    Ok(ExitCode::from(1))
+}
+
+/// 필터를 마지막에 본다. 먼저 보면 그 뒤에 차단을 걸고 끝난 연결을 놓친다.
+fn anything_left(config: Option<&crate::config::Config>) -> Result<bool, String> {
+    any_found([
+        config.map_or(Ok(false), commands::recorded_running),
         net::holder_present(),
         net::killswitch_leftover(),
-    ];
-    if any_found(answers)? {
-        crate::log("차단이나 연결 프로세스가 남아 있음");
-        return Ok(ExitCode::from(1));
-    }
-    crate::log("남은 차단과 연결 프로세스가 없음");
-    Ok(ExitCode::SUCCESS)
+    ])
 }
 
 /// 하나라도 있으면 나머지를 확인하지 못했어도 있는 것이다. 없다고는 모두 확인했을 때만 답한다.
@@ -325,6 +348,14 @@ fn any_found(answers: [Result<bool, String>; 3]) -> Result<bool, String> {
         .into_iter()
         .find_map(Result::err)
         .map_or(Ok(false), Err)
+}
+
+/// 등록을 남길 때 부팅하면 다시 뜨게 한다. 되돌리지 못하면 할 일을 돌려준다.
+fn restore_start_type(service: &Handle) -> String {
+    set_start_type(service, SERVICE_AUTO_START).map_or_else(
+        |error| format!(" {error}. 시작 유형이 '사용 안 함'으로 남아 자동으로 바꿔야 서비스를 시작할 수 있음."),
+        |()| String::new(),
+    )
 }
 
 fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<(), String> {

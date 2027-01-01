@@ -63,7 +63,7 @@ const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// 바꾼 필터를 디스크에 내려쓴다. Windows는 레지스트리에 바로 쓰지만 디스크에는 늦게 내리므로, 그 사이 전원이 끊기면
 /// 재부팅 뒤에 건 차단이 없거나 푼 차단이 되살아난다(가상 머신에서 확인).
-fn flush() -> Result<String, String> {
+pub fn flush() -> Result<String, String> {
     let started = Instant::now();
     within(FLUSH_WAIT, || flush_key(STORE))??;
     Ok(format!(
