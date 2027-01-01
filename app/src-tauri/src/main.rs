@@ -313,7 +313,8 @@ impl Worker {
                     let always = match message {
                         Message::Act { name, argument } => {
                             self.act(&name, argument);
-                            true
+                            // 설명서를 여는 동안 남는 실패 상자를 같은 값으로 다시 그리면 화면 낭독기가 또 읽는다.
+                            name != "openGuide"
                         }
                         Message::Done(sent, result) => {
                             self.done(sent, result);
@@ -321,8 +322,8 @@ impl Worker {
                         }
                         Message::Asked(asked) => self.answered(asked),
                         Message::Guide(opened) => {
-                            self.memory.guide_failed = !opened;
-                            true
+                            self.guide_opened(opened);
+                            false
                         }
                     };
                     self.publish(&app, always);
@@ -817,6 +818,10 @@ impl Worker {
         }
     }
 
+    fn guide_opened(&mut self, opened: bool) {
+        self.memory.guide_failed = !opened;
+    }
+
     fn act(&mut self, name: &str, argument: Option<String>) {
         // 서비스와 무관하다. 명령의 답을 기다리는 중에도 되고, 실패 상자와 예약한 연결을 건드리지 않는다.
         if name == "toggleAutostart" {
@@ -826,6 +831,8 @@ impl Worker {
             self.memory.autostart = registry::autostart();
             return;
         }
+        // 설명서를 열지 못한 줄은 다음 조작에 사라진다.
+        self.memory.guide_failed = false;
         if name == "openGuide" {
             let messages = self.messages.clone();
             std::thread::spawn(move || {

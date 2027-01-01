@@ -1437,6 +1437,16 @@ fn 설명서는_파일이_있을_때만_보이고_열지_못해도_실패_상자
     flow.act("openGuide", None);
     assert!(flow.failure().is_some());
     assert_eq!(flow.worker.then_connect.as_deref(), Some("home"));
-    let answer = received.recv_timeout(Duration::from_secs(10));
-    assert!(matches!(answer, Ok(Message::Guide(false))));
+    let Ok(Message::Guide(opened)) = received.recv_timeout(Duration::from_secs(10)) else {
+        panic!("여는 일의 답이 없다");
+    };
+    assert!(!opened);
+
+    flow.worker.guide_opened(opened);
+    assert!(flow.worker.memory.guide_failed);
+    // 다시 누르면 답이 오기 전에 앞의 줄부터 지운다.
+    flow.act("openGuide", None);
+    assert!(!flow.worker.memory.guide_failed);
+    flow.worker.guide_opened(true);
+    assert!(!flow.worker.memory.guide_failed);
 }
