@@ -3271,7 +3271,7 @@ mod tests {
             {
                 assert_eq!(step.contains("VPN 없이 열릴 수 있"), unconfirmed, "{note}");
             }
-            // 연결 버튼이 없는 화면에서 멈춘 연결의 상자에는 번호가 없어 그 경고도 없다(명세 15.19절의 3).
+            // 누를 연결 버튼이 없는 화면에서는 멈춘 연결의 상자에 할 일을 적지 않아, 거기 붙는 경고도 없다.
             assert_eq!(
                 said.contains("VPN 없이 열릴 수 있"),
                 unconfirmed && !failure.steps.is_empty(),
