@@ -233,7 +233,12 @@ fn with_namespace<T>(name: &str, work: impl FnOnce() -> T) -> Result<Option<T>, 
 
 /// connect나 disconnect를 하고 있는 프로세스가 없다고 확인했는지. 확인하지 못하면(권한 등) false.
 pub fn holder_missing() -> bool {
-    matches!(with_holder(|| ()), Ok(None))
+    holder_present() == Ok(false)
+}
+
+/// connect나 disconnect를 하고 있는 프로세스가 있는지. 없는 것과 확인하지 못한 것을 가른다.
+pub fn holder_present() -> Result<bool, String> {
+    with_holder(|| ()).map(|found| found.is_some())
 }
 
 pub fn temporary_path(path: &Path) -> std::path::PathBuf {

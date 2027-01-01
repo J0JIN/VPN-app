@@ -778,6 +778,9 @@ fn main() -> ExitCode {
             ["service", "uninstall"] => service::uninstall(),
             #[cfg(windows)]
             ["service", "run", sid] => service::run(sid),
+            // 설치 프로그램이 부른다.
+            #[cfg(windows)]
+            ["service", "check"] => service::check(),
             // 서비스가 자식으로 부른다. 설정을 읽지 않고 연결과 차단을 푼다. 상태 파일은 폴더를 받았을 때만 지운다.
             #[cfg(windows)]
             ["service", "release"] => service::release_without_config(None),
