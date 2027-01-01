@@ -3,9 +3,10 @@
 
 interface Span { text: string; bold: boolean }
 interface Action { label: string; act: string; argument: string | null; name: string | null; kind: string; disabled: boolean; focus: boolean }
-interface Notice { title: string | null; text: string; steps: string[]; detail: string | null; action: Action | null }
+interface Guide { action: Action; failed: string | null }
+interface Notice { title: string | null; text: string; steps: string[]; detail: string | null; action: Action | null; guide: Guide | null }
 interface Toggle { act: string; on: boolean; failed: string | null }
-interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null }
+interface Row { label: string; value: string; muted: boolean; toggle: Toggle | null; guide: Guide | null }
 interface Card { icon: string; name: string; description: string; action: Action }
 interface Sheet { label: string; title: string; text: Span[]; actions: Action[] }
 interface RouteNode { icon: string; label: string; note: string; exit: boolean; via: boolean }
@@ -20,6 +21,7 @@ interface View {
   band: string;
   band_icon: string;
   band_short: string;
+  guide: Guide | null;
   firewall: Notice | null;
   failure: Notice | null;
   todo: Notice | null;
@@ -162,8 +164,16 @@ function button(action: Action, extra = ''): HTMLElement {
   );
 }
 
+function failedLine(text: string | null | undefined): Node | null {
+  return text ? element('small', { class: 'failed', role: 'alert' }, text) : null;
+}
+
+function guideLink(guide: Guide | null): Node | null {
+  return guide && element('div', { class: 'guide' }, button(guide.action, 'more'), failedLine(guide.failed));
+}
+
 function notice(kind: string, content: Notice, alert = false): HTMLElement {
-  const text = element('span', {}, ...quoted(content.text), details(content.detail, content.steps));
+  const text = element('span', {}, ...quoted(content.text), guideLink(content.guide), details(content.detail, content.steps));
   const box = element(
     'div',
     { class: `reason ${kind}`, role: alert ? 'alert' : null },
@@ -230,6 +240,7 @@ function mainScreen(): HTMLElement[] {
       'div',
       { class: 'body' },
       element('div', { class: `net t-${view.tone}` }, icon(view.band_icon, 18), element('span', {}, view.band)),
+      guideLink(view.guide),
       view.firewall && notice(view.firewall.action ? 't-info note' : 't-info', view.firewall),
       view.failure && notice('t-bad', view.failure, true),
       view.todo && notice(`todo t-${view.tone}`, view.todo),
@@ -276,8 +287,9 @@ function sections(list: Section[], settings: boolean): Node[] {
           element(
             'div',
             { class: 'setrow' },
-            element('div', {}, element('b', {}, row.label), element('small', {}, row.value), row.toggle?.failed ? element('small', { class: 'failed', role: 'alert' }, row.toggle.failed) : null),
+            element('div', {}, element('b', {}, row.label), element('small', {}, row.value), failedLine(row.toggle?.failed ?? row.guide?.failed)),
             row.toggle ? element('button', { class: 'switch', role: 'switch', 'aria-checked': String(row.toggle.on), 'aria-label': row.label, [ACT]: row.toggle.act }, element('i')) : null,
+            row.guide && button(row.guide.action),
           ),
         )
       : [table(section.rows)]),
@@ -350,10 +362,11 @@ function render(): void {
   const onTitle = focused?.tagName === 'H1';
   const scroll = app.querySelector('.page, .body')?.scrollTop ?? 0;
   // 상자가 둘이면 순서가 바뀐다. 펼친 "자세히"는 그것이 든 상자의 제목과 접힌 글로 기억한다.
-  // 다른 글의 상자로 바뀌면 접힌 채 나온다.
+  // 다른 글의 상자로 바뀌면 접힌 채 나온다. 설명서를 열지 못해 붙은 줄로는 접히지 않는다.
   const holder = (node: Element) => {
     const box = node.closest('.reason');
-    return box ? box.textContent!.replace(node.textContent!, '') : '';
+    const guide = box?.querySelector('.guide')?.textContent ?? '';
+    return box ? box.textContent!.replace(node.textContent!, '').replace(guide, '') : '';
   };
   const opened = new Set([...app.querySelectorAll('details[open]')].map(holder));
   const onSummary = focused?.tagName === 'SUMMARY' ? holder(focused.parentElement!) : null;
@@ -407,7 +420,8 @@ function run(act: string, argument: string, opening = false): void {
   // 창을 여는 것(알림의 버튼, 트레이)은 조작이 아니다. 상자는 열어 볼 때까지 남는다(명세 15.12절).
   if (local && view.failure && !opening) command('touch', null);
   if (!hadSheet && sheet !== null) opener = [act, argument];
-  render();
+  // 설명서를 열 때는 화면이 그대로다. 다시 그리면 남아 있는 실패 상자를 화면 낭독기가 또 읽는다.
+  if (act !== 'openGuide') render();
   const target =
     hadSheet && sheet === null && opener
       ? find(...opener)
