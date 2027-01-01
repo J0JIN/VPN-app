@@ -404,6 +404,11 @@ pub fn remove_killswitch() -> Result<(), String> {
     wfp::remove()
 }
 
+/// 지금의 차단 설정(푼 것도)을 디스크에 저장한다. remove_killswitch는 저장하지 못해도 성공하므로 확실해야 하는 쪽이 부른다.
+pub fn save_killswitch() -> Result<(), String> {
+    wfp::flush().map(|_| ())
+}
+
 /// 다른 connect가 이미 있으면 그 터널과 차단표를 건드리지 않고 거부한다.
 pub fn claim_connection() -> Result<(), String> {
     if claim()? {

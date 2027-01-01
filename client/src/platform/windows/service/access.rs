@@ -126,8 +126,8 @@ fn sid_text(sid: PSID) -> String {
 }
 
 /// 거부할 때 할 일. 앱의 폴더가 아닌 곳이 걸렸을 수 있으므로 권한이나 소유자를 바꾸라고 하지 않는다.
-const COPY: &str = "Windows가 있는 드라이브에 docs/usage.md의 Windows 준비대로 폴더를 만들어 복사하고 설정의 경로를 고칠 것. 이미 그렇게 만든 폴더면 docs/usage.md의 Windows 준비 4번을 볼 것";
-const REINSTALL: &str = "Program Files 아래에 다시 설치할 것(docs/usage.md의 Windows 준비)";
+const COPY: &str = "Windows가 있는 드라이브의 HomeVPN 설정 폴더(C:\\ProgramData\\HomeVPN)에 복사하고 설정의 경로를 고칠 것. 이미 그 폴더면 사용 설명서의 '키와 등록'을 볼 것";
+const REINSTALL: &str = "HomeVPN을 다시 설치할 것";
 
 /// 관리자와 SYSTEM만 바꿀 수 있는 파일이나 폴더인지. 새로 생길 파일이 물려받을 권한도 본다.
 pub fn check_admin_only(path: &Path) -> Result<(), String> {
