@@ -1,0 +1,101 @@
+﻿# 서비스 시험 5: `service check`(설치 프로그램이 묻는 명령)가 상태마다 맞게 답하고 아무것도 바꾸지 않는지. 종료 코드 0 없음, 1 있음, 2 확인하지 못함.
+. '\\vboxsvr\hvshare\svc-common.ps1'
+Add-Type -Namespace Wfp -Name Native -MemberDefinition @'
+[DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] public static extern uint FwpmEngineOpen0(string server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+'@
+$record = "$Data\state\service-connect.json"
+function Get-Everything { # 물어본 뒤에도 같아야 하는 것
+    $service = Get-CimInstance Win32_Service -Filter "Name='HomeVPN'"
+    $files = Get-ChildItem $Data -Recurse -File | Where-Object Name -NotIn 'relay_bytes' | ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" }
+    "필터 $(Get-OwnFilterCount), 연결 $((Get-ConnectProcess).ProcessId -join ','), 쥔 어댑터 $(@(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ 'HomeVPN Keep').Count), 서비스 $($service.State)/$($service.StartMode)/$($service.ProcessId), $($files -join '; ')"
+}
+function Test-Answer([string]$Name, [int]$Expected, [string]$Program = $Exe) {
+    $before = Get-Everything
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $text = & { $ErrorActionPreference = 'Continue'; & $Program service check 2>&1 | ForEach-Object { "$_" } }   # homevpn은 stderr에 쓴다
+    $code = $LASTEXITCODE
+    $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 2)
+    Check $Name ($code -eq $Expected) "종료 코드 $code, ${seconds}초, $($text -join ' / ')"
+    $after = Get-Everything
+    Check "${Name}: 아무것도 바꾸지 않음" ($after -eq $before) $(if ($after -ne $before) { "$before => $after" })
+}
+function Connect-Home {
+    $answer = Ask '{"command":"connect","exit":"home"}'
+    Wait-PipeState CONNECTED
+    Check '연결됨(시험이 유효함)' ($answer -match '"ok":true' -and $seen[$seen.Count - 1] -eq 'CONNECTED/True') $answer
+}
+function Disconnect-Home([string]$Seen) { $answer = Ask "{`"command`":`"disconnect`",`"seen`":`"$Seen`"}"; Check '해제됨(시험이 유효함)' ($answer -match '"ok":true' -and (Get-OwnFilterCount) -eq 0) $answer }
+function Use-Config([string]$Kind, [scriptblock]$Work) { # 설정을 없애거나 깨뜨린 채 Work를 돌리고 되돌린다
+    Move-Item $ServiceConfig "$ServiceConfig.away" -ErrorAction Stop
+    try {
+        if ($Kind -eq '깨짐') { [IO.File]::WriteAllText($ServiceConfig, '{') }
+        & $Work
+    } finally { Move-Item "$ServiceConfig.away" $ServiceConfig -Force }
+}
+function Use-StoppedService([scriptblock]$Work) { Stop-Service HomeVPN -ErrorAction Stop; try { & $Work } finally { Start-Service HomeVPN } }
+
+Invoke-HomeVpn $ServiceConfig disconnect
+New-HomeConfig $ServiceConfig
+if (-not (Get-Service HomeVPN -ErrorAction SilentlyContinue)) { Invoke-HomeVpn $ServiceConfig service, install, $UserSid | ForEach-Object { Hide $_ } }
+(Get-Service HomeVPN).WaitForStatus('Running', '00:00:20')
+Start-Agent user
+$asUser = "& '$Exe' service check 2>&1 | Out-Null; `"code=`$LASTEXITCODE`""
+
+'== 1. 꺼짐'
+Test-Answer '1 꺼짐' 0
+foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "1 꺼짐, 설정 $kind" 0 } }
+Use-StoppedService { Test-Answer '1 꺼짐, 서비스 멈춤' 0 }
+$answer = Invoke-Agent user $asUser
+Check '1 꺼짐, 권한 부족: 확인하지 못함' ($answer -match 'code=2') $answer
+
+'== 2. 연결됨'
+Connect-Home
+Test-Answer '2 연결됨' 1
+foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "2 연결됨, 설정 $kind" 1 } }
+Use-StoppedService { Test-Answer '2 연결됨, 서비스 멈춤' 1 }
+$answer = Invoke-Agent user $asUser
+Check '2 연결됨, 권한 부족: 없다고 하지 않음' ($answer -match 'code=[12]') $answer
+$renamed = "$(Split-Path $Exe)\homevpn.check.old"
+Use-StoppedService {
+    Rename-Item $Exe $renamed -ErrorAction Stop
+    try { Test-Answer '2 연결됨, 이름을 바꾼 실행 파일로 물음' 1 $renamed } finally { Rename-Item $renamed $Exe }
+}
+
+'== 3. 막힘'
+if (-not @(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ 'HomeVPN Keep').Count) { throw '드라이버를 쥐는 어댑터가 없어 연결 프로세스를 끝내지 않음' }
+Stop-Process -Id (Get-ConnectProcess)[0].ProcessId -Force
+Start-Sleep 1
+Check '3 차단만 남음(시험이 유효함)' ((Get-OwnFilterCount) -eq $FiltersHomeBlocked -and -not (Get-ConnectProcess))
+Test-Answer '3 막힘' 1
+foreach ($kind in '없음', '깨짐') { Use-Config $kind { Test-Answer "3 막힘, 설정 $kind" 1 } }
+Use-StoppedService { Test-Answer '3 막힘, 서비스 멈춤' 1 }
+
+'== 4. 필터 일부만 남음'
+$engine = [IntPtr]::Zero
+[void][Wfp.Native]::FwpmEngineOpen0([NullString]::Value, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+$key = [Guid]'020139e2-3929-4d04-8da8-dbe574433c00'
+$deleted = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
+[void][Wfp.Native]::FwpmEngineClose0($engine)
+Remove-Item "$Data\state\state.json"
+Check '4 일부만 남음(시험이 유효함)' ($deleted -eq 0 -and (Get-OwnFilterCount) -in 1..($FiltersHomeBlocked - 1))
+Test-Answer '4 필터 일부만 남음' 1
+Disconnect-Home DISCONNECTED
+
+'== 5. 서비스의 연결 기록(살아 있는 다른 프로세스로 흉내 낸다)'
+$kept = if (Test-Path $record) { [IO.File]::ReadAllText($record) }
+$stand = Start-Process powershell.exe '-NoProfile -Command Start-Sleep 60' -WindowStyle Hidden -PassThru
+[IO.File]::WriteAllText($record, "{`"pid`":$($stand.Id),`"created`":$($stand.StartTime.ToFileTimeUtc()),`"exit`":`"home`"}")
+Test-Answer '5 기록이 가리키는 프로세스가 살아 있음' 1
+Stop-Process -Id $stand.Id -Force
+$stand.WaitForExit()
+Test-Answer '5 기록이 가리키는 프로세스가 끝남' 0
+[IO.File]::WriteAllText($record, '{')
+Test-Answer '5 기록이 깨짐: 확인하지 못함' 2
+if ($kept) { [IO.File]::WriteAllText($record, $kept) } else { Remove-Item $record }
+Test-Answer '5 기록을 되돌린 뒤' 0
+
+Stop-Agent user
+"합계: 실패 $failed"
+exit $failed

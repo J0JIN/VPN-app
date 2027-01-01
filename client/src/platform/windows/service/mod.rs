@@ -292,6 +292,38 @@ pub fn uninstall() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// 설치 프로그램이 파일을 바꾸거나 지우기 전에 묻는다. 아무것도 바꾸지 않는다. 설정이 없거나 서비스가 멈춰 있어도 답한다.
+/// 종료 코드: 0 남은 차단과 연결 프로세스가 없음, 1 있음, 2(Err) 확인하지 못함. 이 명령을 모르는 이전 판도 2로 끝난다.
+pub fn check() -> Result<ExitCode, String> {
+    use_default_config();
+    let filters = net::killswitch_leftover();
+    // 서비스가 띄운 연결은 기록으로도 본다.
+    let starting = match trusted_config() {
+        Ok(config) => commands::recorded_running(&config),
+        Err(error) => {
+            crate::log(&format!("{error}. 서비스의 연결 기록은 보지 못함"));
+            Ok(false)
+        }
+    };
+    if any_found([filters, starting, net::holder_present()])? {
+        crate::log("차단이나 연결 프로세스가 남아 있음");
+        return Ok(ExitCode::from(1));
+    }
+    crate::log("남은 차단과 연결 프로세스가 없음");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// 하나라도 있으면 나머지를 확인하지 못했어도 있는 것이다. 없다고는 모두 확인했을 때만 답한다.
+fn any_found(answers: [Result<bool, String>; 3]) -> Result<bool, String> {
+    if answers.contains(&Ok(true)) {
+        return Ok(true);
+    }
+    answers
+        .into_iter()
+        .find_map(Result::err)
+        .map_or(Ok(false), Err)
+}
+
 fn set_start_type(service: &Handle, start_type: SERVICE_START_TYPE) -> Result<(), String> {
     checked("서비스 시작 유형 바꾸기", unsafe {
         ChangeServiceConfigW(
@@ -443,6 +475,20 @@ fn forget_released_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_left_only_when_every_answer_is_no() {
+        let unknown = || Err("확인 못 함".to_string());
+        assert_eq!(any_found([Ok(false), Ok(false), Ok(false)]), Ok(false));
+        for place in 0..3 {
+            let mut answers = [Ok(false), Ok(false), Ok(false)];
+            answers[place] = unknown();
+            assert_eq!(any_found(answers), unknown());
+            let mut answers = [unknown(), unknown(), unknown()];
+            answers[place] = Ok(true);
+            assert_eq!(any_found(answers), Ok(true));
+        }
+    }
 
     #[test]
     fn the_state_is_forgotten_only_after_a_release_in_a_trusted_folder() {
