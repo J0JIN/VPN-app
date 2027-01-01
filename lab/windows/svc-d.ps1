@@ -4,6 +4,7 @@ Add-Type -Namespace Wfp -Name Native -MemberDefinition @'
 [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] public static extern uint FwpmEngineOpen0(string server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
 [DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
 [DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr process);
 '@
 $record = "$Data\state\service-connect.json"
 function Get-Everything { # 물어본 뒤에도 같아야 하는 것
@@ -63,6 +64,37 @@ Use-StoppedService {
     Rename-Item $Exe $renamed -ErrorAction Stop
     try { Test-Answer '2 연결됨, 이름을 바꾼 실행 파일로 물음' 1 $renamed } finally { Rename-Item $renamed $Exe }
 }
+
+'== 2b. 차단과 기록 없이 연결 프로세스만 있음'
+# 다른 단계에는 늘 차단이나 기록이 함께 있어 연결 프로세스를 보는 확인이 빠져도 통과한다. 프로세스를 멈춰 차단을 다시 걸지 못하게 하고 묻는다
+if (-not @(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ 'HomeVPN Keep').Count) { throw '드라이버를 쥐는 어댑터가 없어 연결 프로세스를 멈추지 않음' }
+$connection = Get-Process -Id (Get-ConnectProcess)[0].ProcessId
+$handle = $connection.Handle
+$engine = [IntPtr]::Zero
+$opened = [Wfp.Native]::FwpmEngineOpen0([NullString]::Value, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+if ($opened -ne 0) { throw "필터 엔진을 열지 못함: $opened" }
+$deleted = 0
+$refused = @()
+Move-Item $record "$record.away" -ErrorAction Stop
+try {
+    if ([N.P]::NtSuspendProcess($handle) -ne 0) { throw '연결 프로세스를 멈추지 못함' }
+    foreach ($index in 0..63) { # windows-unblock.ps1과 같은 키
+        $key = [Guid]('020139e2-3929-4d04-8da8-dbe574433c{0:x2}' -f $index)
+        $result = [Wfp.Native]::FwpmFilterDeleteByKey0($engine, [ref]$key)
+        if ($result -eq 0) { $deleted++ } elseif ($result -ne 2150760451) { $refused += '{0}:{1:X8}' -f $index, $result }   # 없는 필터
+    }
+    $global:LASTEXITCODE = -1
+    & { $ErrorActionPreference = 'Continue'; & $Exe service check 2>&1 | Out-Null }
+    $code = $LASTEXITCODE
+} finally {
+    [void][Wfp.Native]::NtResumeProcess($handle)
+    [void][Wfp.Native]::FwpmEngineClose0($engine)
+    Move-Item "$record.away" $record -Force
+}
+Check '2b 차단을 모두 지움(시험이 유효함)' ($deleted -ge $FiltersHomeBlocked -and -not $refused) "지운 필터 $deleted, 지우지 못한 것 $($refused -join ' ')"
+Check '2b 연결 프로세스만으로 1' ($code -eq 1) "종료 코드 $code"
+Start-Sleep 2
+Check '2b 다시 가게 하면 차단이 돌아옴' ((Get-OwnFilterCount) -ge $FiltersHomeBlocked -and -not $connection.HasExited) "필터 $(Get-OwnFilterCount)"
 
 '== 3. 막힘'
 if (-not @(Get-NetAdapter -IncludeHidden | Where-Object Name -EQ 'HomeVPN Keep').Count) { throw '드라이버를 쥐는 어댑터가 없어 연결 프로세스를 끝내지 않음' }
