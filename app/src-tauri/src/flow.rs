@@ -1416,3 +1416,27 @@ fn 차단이_있는_화면은_창이_보일_때만_자주_묻는다() {
         assert!(flow.worker.fast(), "{row}");
     }
 }
+
+// 설명서 파일을 실행 파일 옆에 실제로 만든다. 여는 시험과 나누면 함께 돌다가 브라우저가 뜬다.
+#[test]
+fn 설명서는_파일이_있을_때만_보이고_열지_못해도_실패_상자와_예약은_그대로다() {
+    let mut flow = flow();
+    let (messages, received) = channel();
+    flow.worker.messages = messages;
+    let file = std::env::current_exe().unwrap().with_file_name(GUIDE_FILE);
+    std::fs::write(&file, "").unwrap();
+    flow.poll(Svc::NoConfig);
+    std::fs::remove_file(&file).unwrap();
+    assert!(flow.view().guide.is_some());
+    flow.poll(Svc::NoConfig);
+    assert!(flow.view().guide.is_none());
+
+    flow.worker.fail(FailureKind::Connect);
+    flow.worker.then_connect = Some("home".into());
+    flow.worker.commanding = true;
+    flow.act("openGuide", None);
+    assert!(flow.failure().is_some());
+    assert_eq!(flow.worker.then_connect.as_deref(), Some("home"));
+    let answer = received.recv_timeout(Duration::from_secs(10));
+    assert!(matches!(answer, Ok(Message::Guide(false))));
+}

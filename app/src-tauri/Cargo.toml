@@ -22,11 +22,13 @@ tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "=2.5.5"
 tauri-winrt-notification = "=0.9.0"
 # client/와 같은 버전. 사용자 레지스트리(HKCU)를 읽고 쓰고(src/registry.rs), 파이프의 상대가 서비스인지 확인하고,
-# 서비스의 상태를 읽고 시작을 청하고, 기다리기를 그만둔 읽기를 끊는 데만 쓴다(src/service.rs).
+# 서비스의 상태를 읽고 시작을 청하고, 기다리기를 그만둔 읽기를 끊고(src/service.rs), 사용 설명서 파일을 여는 데만
+# 쓴다(src/main.rs).
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_UI_Shell",
 ] }

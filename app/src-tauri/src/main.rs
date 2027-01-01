@@ -62,6 +62,8 @@ enum Message {
     /// 보낸 명령에 서비스가 답했거나, 답을 기다리기를 그만뒀다.
     Done(Sent, Result<(), Refused>),
     Asked(Asked),
+    /// 사용 설명서를 열었는지.
+    Guide(bool),
 }
 
 /// 조회 한 번에 서비스에서 받아 온 것. 받아 오는 일은 따로 돌아(느린 서비스가 조작과 화면을 막지 않는다)
@@ -218,6 +220,25 @@ fn guide_file() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// 이 종류의 파일에 정해진 프로그램으로 연다. 여는 프로그램이 늦으면 그만큼 기다린다.
+fn open_file(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    };
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // 부른 스레드가 곧 끝나므로 다 열 때까지 돌아오지 않게 하고, Windows의 오류 창 대신 앱의 한 줄로 알린다.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: file.as_ptr(),
+        nShow: 1, // SW_SHOWNORMAL
+        ..Default::default()
+    };
+    // SAFETY: 크기를 채운 구조체이고, 0으로 끝나는 경로는 호출이 끝날 때까지 살아 있다.
+    unsafe { ShellExecuteExW(&mut request) != 0 }
+}
+
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
     latest: Arc<Mutex<View>>,
@@ -299,6 +320,10 @@ impl Worker {
                             false
                         }
                         Message::Asked(asked) => self.answered(asked),
+                        Message::Guide(opened) => {
+                            self.memory.guide_failed = !opened;
+                            true
+                        }
                     };
                     self.publish(&app, always);
                 }
@@ -799,6 +824,14 @@ impl Worker {
             let changed = registry::set_autostart(wanted);
             self.memory.autostart_failed = (!changed).then_some(wanted);
             self.memory.autostart = registry::autostart();
+            return;
+        }
+        if name == "openGuide" {
+            let messages = self.messages.clone();
+            std::thread::spawn(move || {
+                let opened = guide_file().is_some_and(|path| open_file(&path));
+                let _ = messages.send(Message::Guide(opened));
+            });
             return;
         }
         // 명령의 답을 기다리는 동안 누른 것은 버린다. 해제만은 연결의 답을 기다리는 중에도 보낸다
