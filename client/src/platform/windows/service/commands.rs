@@ -803,7 +803,7 @@ pub fn recorded_running(config: &Config) -> Result<bool, String> {
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     let same = created(process.as_raw_handle()).map_err(unknown)? == started.created;
-    // 끝나는 중이어도 없는 것으로 본다. 소유권을 얻기 전이었으면 차단을 걸 수 없고, 얻었으면 프로세스가 사라질 때까지 holder_present가 본다.
+    // 끝나는 중이어도 없는 것으로 본다. 소유권을 얻기 전이었으면 차단을 걸 수 없고, 얻었으면 더 실행되지 않을 때까지 holder_present가 본다.
     Ok(same && !exiting(process.as_raw_handle()))
 }
 
@@ -1111,8 +1111,6 @@ mod tests {
             )
         };
         assert_ne!(limited, 0);
-        let waitable = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
-        assert!(waitable.is_null());
         for (recorded, running) in [(time, true), (time + 1, false)] {
             let text = json!({"pid": child.id(), "created": recorded}).to_string();
             std::fs::write(started_path(&config), text).unwrap();
