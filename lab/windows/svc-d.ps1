@@ -142,6 +142,14 @@ try {
 }
 Test-Answer '5 기록을 되돌린 뒤' 0
 
+'== 6. 기록이 깨진 채 제거(등록이 없어지면 앱으로 벗어날 수 없다)'
+[IO.File]::WriteAllText($record, '{')
+Test-Answer '6 기록이 깨짐(시험이 유효함)' 2
+Invoke-HomeVpn $ServiceConfig service, uninstall
+Check '6 제거의 종료 코드 0, 등록과 기록이 없음' ($code -eq 0 -and -not (Get-Service HomeVPN -ErrorAction SilentlyContinue) -and -not (Test-Path $record))
+Test-Answer '6 제거한 뒤' 0
+Invoke-HomeVpn $ServiceConfig service, install, $UserSid | ForEach-Object { Hide $_ }
+
 Stop-Agent user
 "합계: 실패 $failed"
 exit $failed

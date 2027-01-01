@@ -807,6 +807,26 @@ pub fn recorded_running(config: &Config) -> Result<bool, String> {
     Ok(same && !exiting(process.as_raw_handle()))
 }
 
+/// 해제한 뒤 남은 연결 기록을 지운다. 깨졌거나 그 번호를 열 수 없는 기록을 두면 등록을 지운 뒤에도 check가 끝내 답하지 못한다.
+/// 기록한 연결이 아직 돌면 남긴다. 막 시작한 연결은 차단도 소유권도 없어 check가 이 기록으로만 볼 수 있다.
+/// 깨진 기록으로는 도는 연결을 찾을 수 없다. 그 연결은 앞의 해제가 끝냈고, 기록하지 못한 연결은 서비스가 바로 끝낸다.
+pub fn forget_record(
+    config: &Config,
+    trusted: impl FnOnce(&Path, &[PathBuf]) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = started_path(config);
+    if recorded_running(config) == Ok(true) {
+        return Err("기록한 연결이 아직 끝나지 않음".into());
+    }
+    trusted(&config.state_dir, std::slice::from_ref(&path))?;
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{} 삭제 실패: {error}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// process는 부르는 쪽이 쥔, pid의 핸들이다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
 /// 끝내기를 받아들였거나 이미 끝나는 중이지만 limit 안에 사라지지 않으면 false.
 fn end(pid: u32, process: RawHandle, limit: Duration) -> Result<bool, String> {
@@ -1118,6 +1138,37 @@ mod tests {
         }
         child.kill().unwrap();
         child.wait().unwrap();
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_record_is_forgotten_unless_its_connection_runs() {
+        let (config, _) = crate::tests::state_fixture("forget-record");
+        let path = started_path(&config);
+        let write = |text: &str| {
+            std::fs::create_dir_all(&config.state_dir).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        let anywhere = |_: &Path, _: &[PathBuf]| Ok(());
+        assert_eq!(forget_record(&config, anywhere), Ok(()));
+
+        write("{");
+        assert!(recorded_running(&config).is_err());
+        // 임시 폴더는 일반 사용자가 바꿀 수 있다.
+        assert!(forget_record(&config, super::super::check_state_dir).is_err());
+        assert!(path.exists());
+        assert_eq!(forget_record(&config, anywhere), Ok(()));
+        assert_eq!(recorded_running(&config), Ok(false));
+
+        let mut child = long_process();
+        let time = created(child.as_raw_handle()).unwrap();
+        write(&json!({"pid": child.id(), "created": time}).to_string());
+        assert!(forget_record(&config, anywhere).is_err());
+        assert_eq!(recorded_running(&config), Ok(true));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(forget_record(&config, anywhere), Ok(()));
+        assert!(!path.exists());
         std::fs::remove_dir_all(&config.state_dir).unwrap();
     }
 

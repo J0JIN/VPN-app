@@ -284,6 +284,13 @@ pub fn uninstall() -> Result<ExitCode, String> {
         ));
         return Ok(ExitCode::from(3));
     }
+    if let Err(error) =
+        trusted_config().and_then(|config| commands::forget_record(&config, check_state_dir))
+    {
+        crate::log(&format!(
+            "연결 기록을 남김({error}). service check가 계속 0이 아니면 이 까닭일 수 있음"
+        ));
+    }
     checked("DeleteService", unsafe { DeleteService(service.0) }).map_err(|error| {
         format!(
             "{error}. 차단은 풀었지만 서비스 등록을 지우지 못함. 서비스는 멈춰 있음.{} 잠시 뒤 다시 service uninstall하고, 그래도 안 되면 Windows를 다시 시작한 뒤 할 것",
@@ -304,6 +311,7 @@ pub fn uninstall() -> Result<ExitCode, String> {
 /// 설치 프로그램이 파일을 바꾸거나 지우기 전에 묻는다. 설정이 없거나 서비스가 멈춰 있어도 답한다.
 /// 설정과 차단은 바꾸지 않고, 없다고 답하기 전에 이미 바뀐 차단 설정을 디스크에 내려쓰기만 한다.
 /// 종료 코드: 0 남은 차단과 연결 프로세스가 없음, 1 있음, 2(Err) 확인하거나 저장하지 못함. 이 명령을 모르는 이전 판도 2로 끝난다.
+/// 서비스가 멈춘 뒤의 답만 안전하다. 도는 동안에는 서비스가 막 시작하는 연결을 보지 못할 수 있다.
 pub fn check() -> Result<ExitCode, String> {
     use_default_config();
     // 읽기만 하므로 trusted_config를 쓰지 않는다. 폴더의 권한이 어긋났다고 기록을 건너뛰면 도는 연결을 놓친다.
@@ -312,7 +320,7 @@ pub fn check() -> Result<ExitCode, String> {
         .ok();
     if !anything_left(config.as_ref())? {
         net::save_killswitch().map_err(|error| {
-            format!("남은 차단은 없지만 그것을 디스크에 저장하지 못함: {error}")
+            format!("남은 차단은 없지만 그것을 디스크에 저장하지 못함: {error}. 관리자 창이 아니면 관리자 창에서 다시 할 것")
         })?;
         // 저장하는 동안 연결이 시작됐을 수 있다.
         if !anything_left(config.as_ref())? {
