@@ -279,14 +279,14 @@ pub fn uninstall() -> Result<ExitCode, String> {
     }
     if let Err(error) = net::save_killswitch() {
         crate::log(&format!(
-            "차단은 풀었지만 디스크에 저장하지 못해 서비스 등록을 지우지 않음({error}). 서비스는 멈춰 있음. 곧바로 PC가 꺼지면 다시 켰을 때 막혀 있을 수 있음.{} 다시 service uninstall할 것",
+            "차단은 풀었지만 디스크에 저장하지 못해 서비스 등록을 지우지 않음({error}). 서비스는 멈춰 있음. 곧바로 PC가 꺼지면 다시 켰을 때 막혀 있을 수 있음.{} 잠시 뒤 다시 service uninstall하고, 그래도 안 되면 Windows를 다시 시작한 뒤 할 것",
             restore_start_type(&service)
         ));
         return Ok(ExitCode::from(3));
     }
     checked("DeleteService", unsafe { DeleteService(service.0) }).map_err(|error| {
         format!(
-            "{error}. 차단은 풀었지만 서비스 등록을 지우지 못함. 서비스는 멈춰 있음.{} 다시 service uninstall할 것",
+            "{error}. 차단은 풀었지만 서비스 등록을 지우지 못함. 서비스는 멈춰 있음.{} 잠시 뒤 다시 service uninstall하고, 그래도 안 되면 Windows를 다시 시작한 뒤 할 것",
             restore_start_type(&service)
         )
     })?;
@@ -347,7 +347,7 @@ fn any_found(answers: [Result<bool, String>; 3]) -> Result<bool, String> {
 /// 등록을 남길 때 부팅하면 다시 뜨게 한다. 되돌리지 못하면 할 일을 돌려준다.
 fn restore_start_type(service: &Handle) -> String {
     set_start_type(service, SERVICE_AUTO_START).map_or_else(
-        |error| format!(" {error}. 서비스 시작 유형을 자동으로 바꾼 뒤"),
+        |error| format!(" {error}. 시작 유형이 '사용 안 함'으로 남아 자동으로 바꿔야 서비스를 시작할 수 있음."),
         |()| String::new(),
     )
 }
