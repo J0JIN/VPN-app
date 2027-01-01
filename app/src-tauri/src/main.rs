@@ -209,6 +209,15 @@ fn blocked_unconnected(observed: &Observed) -> bool {
     }
 }
 
+/// 설치 프로그램이 앱과 같은 폴더에 넣는 사용 설명서. 인터넷이 막혔을 때 찾는 글이라 웹 주소를 열지 않는다.
+const GUIDE_FILE: &str = "사용 설명서.html";
+
+/// 실행 파일만 받은 경우에는 없다.
+fn guide_file() -> Option<std::path::PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name(GUIDE_FILE);
+    path.is_file().then_some(path)
+}
+
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
     latest: Arc<Mutex<View>>,
@@ -750,6 +759,7 @@ impl Worker {
             self.memory.autostart_failed = None;
         }
         self.memory.autostart = autostart;
+        self.memory.guide = guide_file().is_some();
         self.memory.observe(self.observed.as_ref(), &next, now);
         // 한참 뒤에 본 꺼짐에 연결을 보내지 않는다. 사용자가 잊은 뒤의 자동 연결이 된다.
         let late = now.saturating_sub(self.then_connect_since) > view::late_seconds(&self.memory);

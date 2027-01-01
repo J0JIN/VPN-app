@@ -184,6 +184,10 @@ pub struct Memory {
     pub autostart: bool,
     /// 방금 누른 스위치가 바란 대로 바뀌지 않았다. 값은 바라던 쪽(켜기면 참).
     pub autostart_failed: Option<bool>,
+    /// 앱과 같은 폴더에 사용 설명서 파일이 있다.
+    pub guide: bool,
+    /// 마지막으로 누른 "사용 설명서 열기"가 실패했다. 화면이 바뀌면 지운다.
+    pub guide_failed: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
     /// 직전에 답을 받은 조회가 새 연결의 앞(꺼짐, 연결하는 중, 연결을 시작하는 중)이었는지.
@@ -212,6 +216,7 @@ impl Memory {
         let judging = self.unanswered && unanswered;
         self.unanswered = unanswered;
         let changed = previous.map(key) != Some(key(next));
+        self.guide_failed &= !changed;
         // 버려진 다시 연결의 상자는 차단이 있는 연결 상태를 볼 때까지 남긴다. 사용자는 다시 보호될 것으로 알고 있다.
         let kept = !matches!(next, Observed::Active(active) if active.killswitch_active)
             && matches!(&self.failure, Some(failure) if matches!(failure.kind, FailureKind::Reconnect | FailureKind::ReconnectRefused));
@@ -505,6 +510,16 @@ mod tests {
         memory.observe(Some(&connected), &Observed::Off, 2);
         memory.observe(Some(&Observed::Off), &connecting, 3);
         assert!(!memory.firewall_note);
+    }
+
+    #[test]
+    fn 설명서를_열지_못한_줄은_화면이_바뀔_때까지_남는다() {
+        let mut memory = memory();
+        memory.guide_failed = true;
+        memory.observe(Some(&Observed::Off), &Observed::Off, 0);
+        assert!(memory.guide_failed);
+        memory.observe(Some(&Observed::Off), &active(ActiveState::Connecting), 1);
+        assert!(!memory.guide_failed);
     }
 
     #[test]
