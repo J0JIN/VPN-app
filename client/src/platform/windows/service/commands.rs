@@ -791,8 +791,8 @@ pub fn recorded_running(config: &Config) -> Result<bool, String> {
     };
     let started: Started =
         serde_json::from_str(&text).map_err(|error| unknown(error.to_string()))?;
-    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    let process = unsafe { OpenProcess(access, 0, started.pid) };
+    // 그 번호를 다시 쓴 Windows의 프로세스는 관리자에게도 조회만 허락할 수 있다. 기다릴 권한까지 청하면 확인하지 못한다.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, started.pid) };
     if process.is_null() {
         let error = std::io::Error::last_os_error();
         // 그 번호의 프로세스가 없다.
@@ -802,8 +802,9 @@ pub fn recorded_running(config: &Config) -> Result<bool, String> {
         return Err(unknown(error.to_string()));
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    let ended = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0;
-    Ok(!ended && created(process.as_raw_handle()).map_err(unknown)? == started.created)
+    let same = created(process.as_raw_handle()).map_err(unknown)? == started.created;
+    // 끝나는 중이어도 없는 것으로 본다. 소유권을 얻기 전이었으면 차단을 걸 수 없고, 얻었으면 프로세스가 사라질 때까지 holder_present가 본다.
+    Ok(same && !exiting(process.as_raw_handle()))
 }
 
 /// process는 부르는 쪽이 쥔, pid의 핸들이다. 쥐고 있는 동안에는 그 번호가 다른 프로세스에 다시 쓰이지 않는다.
@@ -918,6 +919,7 @@ fn stop_unresponsive(config: &Config) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::plan::Saved;
+    use windows_sys::Win32::Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION};
 
     #[test]
     fn reason_is_the_last_line_without_the_prefix() {
@@ -1091,6 +1093,33 @@ mod tests {
         // 핸들까지 닫으면 그 번호의 프로세스가 없어진다.
         drop(child);
         assert_eq!(recorded_running(&config), Ok(false));
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_only_allows_queries_is_still_told_apart() {
+        let (config, _) = crate::tests::state_fixture("recorded-query-only");
+        std::fs::create_dir_all(&config.state_dir).unwrap();
+        let mut child = long_process();
+        let time = created(child.as_raw_handle()).unwrap();
+        let query_only = net::security_attributes("D:(A;;0x1000;;;WD)").unwrap();
+        let limited = unsafe {
+            SetKernelObjectSecurity(
+                child.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                query_only.lpSecurityDescriptor,
+            )
+        };
+        assert_ne!(limited, 0);
+        let waitable = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
+        assert!(waitable.is_null());
+        for (recorded, running) in [(time, true), (time + 1, false)] {
+            let text = json!({"pid": child.id(), "created": recorded}).to_string();
+            std::fs::write(started_path(&config), text).unwrap();
+            assert_eq!(recorded_running(&config), Ok(running));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
         std::fs::remove_dir_all(&config.state_dir).unwrap();
     }
 
