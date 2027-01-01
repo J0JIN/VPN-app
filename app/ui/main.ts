@@ -420,7 +420,8 @@ function run(act: string, argument: string, opening = false): void {
   // 창을 여는 것(알림의 버튼, 트레이)은 조작이 아니다. 상자는 열어 볼 때까지 남는다(명세 15.12절).
   if (local && view.failure && !opening) command('touch', null);
   if (!hadSheet && sheet !== null) opener = [act, argument];
-  render();
+  // 설명서를 열 때는 화면이 그대로다. 다시 그리면 남아 있는 실패 상자를 화면 낭독기가 또 읽는다.
+  if (act !== 'openGuide') render();
   const target =
     hadSheet && sheet === null && opener
       ? find(...opener)

@@ -846,7 +846,7 @@ impl Worker {
             self.memory.autostart = registry::autostart();
             return;
         }
-        // 설명서를 열지 못한 줄은 다음 조작에 사라진다.
+        // 설명서를 열지 못한 줄은 서비스에 관한 다음 조작이나 다시 누를 때 사라진다.
         self.memory.guide_failed = false;
         if name == "openGuide" {
             let messages = self.messages.clone();

@@ -186,7 +186,7 @@ pub struct Memory {
     pub autostart_failed: Option<bool>,
     /// 앱과 같은 폴더에 사용 설명서 파일이 있다.
     pub guide: bool,
-    /// 마지막으로 누른 "사용 설명서 열기"가 실패했다. 다음 조작이나 서비스 상태가 바뀔 때 지운다.
+    /// 마지막으로 누른 "사용 설명서 열기"가 실패했다. 다음 조작("시작 시 실행"은 빼고)이나 서비스 상태가 바뀔 때 지운다.
     pub guide_failed: bool,
     // ponytail: 메모리에만 둔다. 앱을 다시 켜면 집 첫 연결 안내가 다시 나온다. 저장할 곳이 정해지면 옮긴다.
     pub home_connected: bool,
