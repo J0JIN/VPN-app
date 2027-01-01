@@ -195,6 +195,20 @@ struct Pressed {
     waited_start: bool,
 }
 
+/// 서비스의 답에 차단이 있고 연결됨이 아니다.
+fn blocked_unconnected(observed: &Observed) -> bool {
+    match observed {
+        Observed::Active(active) => {
+            active.killswitch_active && active.state != ActiveState::Connected
+        }
+        Observed::OffBlocked(..) => true,
+        Observed::Unconfigured {
+            killswitch_active, ..
+        } => *killswitch_active,
+        _ => false,
+    }
+}
+
 /// 서비스의 답을 모아 화면 값을 만든다. 조회도 명령도 따로 보내고 답을 메시지로 받는다.
 struct Worker {
     latest: Arc<Mutex<View>>,
@@ -213,6 +227,8 @@ struct Worker {
     release_is_cancel: bool,
     /// 마지막으로 화면 값을 낼 때 메인 화면이 앞에 보이고 있었는지.
     foreground: bool,
+    /// 마지막 박자에 창이 보이고 있었는지(초점은 보지 않는다).
+    visible: bool,
     /// 보낸 연결의 출구. 거부됐는데 이미 그 출구로 연결돼 있으면 알리지 않는다.
     connect_exit: String,
     /// 보낸 연결이 "해제 후 다시 연결"의 뒤쪽이다. 거부돼 꺼진 채 남으면 알림도 보낸다(명세 15.12절).
@@ -246,6 +262,7 @@ impl Worker {
             releasing: false,
             release_is_cancel: false,
             foreground: false,
+            visible: false,
             connect_exit: String::new(),
             reconnecting: false,
             deferred: Vec::new(),
@@ -282,7 +299,9 @@ impl Worker {
                         shell::press(&app, &label);
                     }
                     ticks_since_poll += 1;
-                    if self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
+                    // 숨어 있던 창은 느린 주기만큼 묵은 화면일 수 있다. 다시 보이면 바로 묻는다.
+                    let shown = self.shown(shell::visible(&app));
+                    if shown || self.fast() || ticks_since_poll >= SLOW_POLL_TICKS {
                         self.ask(false);
                         ticks_since_poll = 0;
                     }
@@ -293,6 +312,13 @@ impl Worker {
         }
     }
 
+    /// 창이 보이는지를 적고, 숨어 있다가 이제 보이게 됐는지 답한다.
+    fn shown(&mut self, visible: bool) -> bool {
+        let shown = visible && !self.visible;
+        self.visible = visible;
+        shown
+    }
+
     fn fast(&self) -> bool {
         // 받아들여진 연결이 어찌 됐는지 가르는 동안에도 자주 묻는다.
         if self.commanding
@@ -301,6 +327,10 @@ impl Worker {
             || self.memory.starting
             || self.memory.accepted.is_some()
         {
+            return true;
+        }
+        // 막혔다고 말하는 화면을 보고 있으면 앱 밖에서 풀린 차단을 늦지 않게 보인다.
+        if self.visible && self.observed.as_ref().is_some_and(blocked_unconnected) {
             return true;
         }
         match &self.observed {
